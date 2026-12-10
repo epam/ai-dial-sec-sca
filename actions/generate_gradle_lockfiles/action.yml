@@ -49,9 +49,8 @@ runs:
         log=$(mktemp)
         for pause in 30 90 0; do
           rm -f "$GRAPH_DIR"/*.json
-          ./gradlew --no-daemon --init-script "$GITHUB_ACTION_PATH/../../src/sca/gradle/lockfiles.init.gradle" -Pai.dial.sca.graphDir="$GRAPH_DIR" resolveAndLockAllConfigurations --write-locks 2>&1 | tee "$log"
-          [ "${PIPESTATUS[0]}" -eq 0 ] && break
-          if [ "$pause" -eq 0 ] || ! grep -qE 'status code (429|5[0-9][0-9])|Could not GET|Read timed out|Connect timed out|Connection reset|Remote host terminated' "$log"; then
+          ./gradlew --no-daemon --init-script "$GITHUB_ACTION_PATH/../../src/sca/gradle/lockfiles.init.gradle" -Pai.dial.sca.graphDir="$GRAPH_DIR" resolveAndLockAllConfigurations --write-locks 2>&1 | tee "$log" && break
+          if [ "$pause" -eq 0 ] || ! grep -qE 'status code (429|5[0-9][0-9])|Read timed out|Connect timed out|Connection reset|Remote host terminated' "$log"; then
             echo "::error::Gradle failed to resolve dependencies"; exit 1
           fi
           echo "Gradle: network failure, retry in $pause s" >&2
