@@ -45,12 +45,14 @@ runs:
         printf '%s' "$choice" | jq -r .reason
         export JAVA_HOME=$(printf '%s' "$choice" | jq -r .java_home)
         export PATH="$JAVA_HOME/bin:$PATH"
-        # 3 attempts with pauses of 30 s and 90 s, only when the log shows a repository outage or rate limit (429, 5xx, timeout)
+        # 3 attempts of at most 15 min with pauses of 30 s and 90 s, only when an attempt timed out or the log shows a repository outage or rate limit (429, 5xx, timeout)
         log=$(mktemp)
         for pause in 30 90 0; do
           rm -f "$GRAPH_DIR"/*.json
-          ./gradlew --no-daemon --init-script "$GITHUB_ACTION_PATH/../../src/sca/gradle/lockfiles.init.gradle" -Pai.dial.sca.graphDir="$GRAPH_DIR" resolveAndLockAllConfigurations --write-locks 2>&1 | tee "$log" && break
-          if [ "$pause" -eq 0 ] || ! grep -qE 'status code (429|5[0-9][0-9])|Read timed out|Connect timed out|Connection reset|Remote host terminated' "$log"; then
+          timeout "${GRADLE_ATTEMPT_TIMEOUT:-15m}" ./gradlew --no-daemon --init-script "$GITHUB_ACTION_PATH/../../src/sca/gradle/lockfiles.init.gradle" -Pai.dial.sca.graphDir="$GRAPH_DIR" resolveAndLockAllConfigurations --write-locks 2>&1 | tee "$log" && break
+          rc=${PIPESTATUS[0]}
+          [ "$rc" -eq 124 ] && echo "Gradle: attempt timed out after ${GRADLE_ATTEMPT_TIMEOUT:-15m}" >&2
+          if [ "$pause" -eq 0 ] || { [ "$rc" -ne 124 ] && ! grep -qE 'status code (429|5[0-9][0-9])|Read timed out|Connect timed out|Connection reset|Remote host terminated' "$log"; }; then
             echo "::error::Gradle failed to resolve dependencies"; exit 1
           fi
           echo "Gradle: network failure, retry in $pause s" >&2
