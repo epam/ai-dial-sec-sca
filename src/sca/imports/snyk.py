@@ -93,6 +93,7 @@ def convert(
     commit: str,
     snyk_version: str | None = None,
     now: datetime | None = None,
+    host: str | None = None,
 ) -> dict[str, Any]:
     """The report of the projects of one ``snyk test`` output (a list or one object)."""
     items = [projects] if isinstance(projects, dict) else projects
@@ -114,7 +115,7 @@ def convert(
         "schema_version": 4,
         "engine": env.get("SCA_RUN_ENGINE_REF") or None,
         "repo": repo,
-        "host": env.get("SCA_RUN_HOST", "github.com"),
+        "host": host or env.get("SCA_RUN_HOST", "github.com"),
         "commit_sha": commit,
         "default_branch": ref,
         "run_id": env.get("SCA_RUN_ID", ""),
@@ -155,9 +156,12 @@ def main(argv: Sequence[str] | None = None, prog: str | None = None) -> int:
     parser.add_argument("--commit", required=True, help="the scanned commit sha")
     parser.add_argument("--out", required=True, type=Path, help="the report.json to write")
     parser.add_argument("--snyk-version", help="the version of the Snyk CLI (tools.snyk)")
+    parser.add_argument("--host", help="the repository host (default SCA_RUN_HOST, else github.com)")
     args = parser.parse_args(argv)
     try:
-        report = convert(read_json(args.input), args.repo, args.ref, args.commit, args.snyk_version)
+        report = convert(
+            read_json(args.input), args.repo, args.ref, args.commit, args.snyk_version, host=args.host
+        )
     except (OSError, ValueError, CommandError) as error:
         print(f"error: cannot convert {args.input}: {error}", file=sys.stderr)
         return 2
