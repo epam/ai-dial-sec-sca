@@ -338,3 +338,10 @@ def test_a_scan_tag_run_matches_its_golden_report(tmp_path):
     out = without_rule_fields(merged_scan_tag(tmp_path), tmp_path)
     assert out == GOLDEN_SCAN_TAG.read_bytes()
     assert json.loads(GOLDEN_SCAN_TAG.read_bytes())["ignores_error"] is None
+
+
+def test_a_not_applicable_source_target_has_no_ignore_file_and_no_error(tmp_path):
+    report = add(tmp_path, None, targets=[{**src(), "status": "not_applicable"}])
+    (tmp_path / "trivy" / f"{SRC}.status.json").unlink()  # a skipped scan leaves no file
+    add_ignores(report, tmp_path)
+    assert (report["ignores"], report["ignores_error"]) == (None, None)
