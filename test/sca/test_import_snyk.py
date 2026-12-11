@@ -63,6 +63,18 @@ def test_the_cli_writes_the_report_of_a_single_object_input(tmp_path, capsys):
     assert "1 target(s), 2 record(s)" in capsys.readouterr().out
 
 
+def test_the_host_is_the_flag_then_sca_run_host_then_github(tmp_path, monkeypatch):
+    out = tmp_path / "report.json"
+    argv = ["import", "snyk", "--input", str(DIR / "npm.json"), "--repo", ARGS[0], "--ref", ARGS[1]]
+    argv += ["--commit", ARGS[2], "--out", str(out)]
+    for env, flag, host in [(None, [], "github.com"), ("a.example", [], "a.example"), ("a.example", ["--host", "gl.example"], "gl.example")]:
+        monkeypatch.delenv("SCA_RUN_HOST", raising=False)
+        if env:
+            monkeypatch.setenv("SCA_RUN_HOST", env)
+        assert sca_main([*argv, *flag]) == 0
+        assert load(out)["host"] == host
+
+
 def test_an_input_that_is_not_snyk_json_is_a_usage_error(tmp_path, capsys):
     bad = tmp_path / "bad.json"
     bad.write_text('"nope"', encoding="utf-8")

@@ -70,10 +70,12 @@ def read_ignores(
     for the source target of the default branch, or for the only source target (a run
     whose ``ref`` is a version). The status file is read directly, a failed Trivy scan
     with a successful checkout still yields the file. A run without any source target
-    (images only) has no file to read: ``(None, None)``.
+    (images only, or only ``not_applicable`` ones) has no file to read: ``(None, None)``.
     """
     sources = [
-        t for t in report["targets"] if (t["scanner"], t["kind"]) == ("trivy", "fs")
+        t
+        for t in report["targets"]
+        if (t["scanner"], t["kind"]) == ("trivy", "fs") and t.get("status") != "not_applicable"
     ]
     if not sources:
         return None, None
