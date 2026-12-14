@@ -122,3 +122,11 @@ def test_request_shape_and_graphql_errors():
     assert (method, url) == ("POST", "https://api.github.com/graphql")
     assert headers["Authorization"] == "Bearer secret"
     assert json.loads(body) == {"query": "query { viewer { login } }", "variables": {"a": 1}}
+
+
+def test_a_redirect_is_followed_without_the_token():
+    fake = FakeGitHub()
+    fake.run_artifacts[5] = [{"name": "a", "files": {"report.json": "{}"}}]
+    api, _ = client(fake)
+    assert api.send("GET", f"https://api.github.com/{REPO}/actions/artifacts/5000/zip").body.startswith(b"PK")
+    assert fake.signed_headers == [{}]

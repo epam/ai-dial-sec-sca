@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import json
 import re
+import zipfile
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
@@ -14,6 +17,7 @@ from sca.backport.ghapi import Response
 
 PER_PAGE = 30
 ZERO = "0" * 40
+SIGNED = "signed.example"  # host of the artifact download redirect
 
 
 def sha(*parts: object) -> str:
@@ -22,8 +26,10 @@ def sha(*parts: object) -> str:
 
 class FakeGitHub:
     """One repo. ``refs`` name -> sha (``heads/x``), ``commits`` sha -> {tree, parents, message,
-    author}, ``prs`` list of dicts; ``check_runs``, ``statuses``, ``rulesets``, ``artifacts``
-    are served as given. ``inject(match, *statuses)`` makes the next calls whose URL contains
+    author, files, date}, ``prs`` list of dicts; ``check_runs``, ``statuses``, ``rulesets``,
+    ``artifacts`` are served as given. ``runs`` are workflow runs (newest first), ``run_artifacts``
+    run id -> [{name, files}] (zip downloads redirect to ``SIGNED``), ``branch_rules`` branch ->
+    rules, ``protection`` branch -> classic required contexts, ``contents`` path -> text. ``inject(match, *statuses)`` makes the next calls whose URL contains
     ``match`` fail with those statuses (``(status, headers)`` for headers)."""
 
     def __init__(self, repo: str = "example/repo") -> None:
@@ -40,14 +46,22 @@ class FakeGitHub:
         self.artifacts: list[dict] = []
         self.calls: list[tuple[str, str]] = []
         self.injected: list[tuple[str, list]] = []
+        self.runs: list[dict] = []
+        self.run_artifacts: dict[int, list[dict]] = {}
+        self.branch_rules: dict[str, list[dict]] = {}
+        self.protection: dict[str, list[str]] = {}
+        self.contents: dict[str, str] = {}
+        self.signed_headers: list[Mapping[str, str]] = []
+        self.signed: dict[str, bytes] = {}
 
     def inject(self, match: str, *failures: int | tuple[int, Mapping[str, str]]) -> None:
         self.injected.append((match, list(failures)))
 
-    def add_commit(self, message: str, parents: list[str], tree: str = "", author: str = "dev", login: str | None = None) -> str:
+    def add_commit(self, message: str, parents: list[str], tree: str = "", author: str = "dev", login: str | None = None,
+                   files: list[str] | None = None, date: str = "2026-12-01T00:00:00Z") -> str:
         """``author`` is the git author name; ``login`` the GitHub user it maps to (default: the name)."""
-        commit = {"tree": tree, "parents": parents, "message": message,
-                  "author": {"name": author, "email": f"{author}@example.com", "date": "2026-12-01T00:00:00Z"}, "login": login or author}
+        commit = {"tree": tree, "parents": parents, "message": message, "login": login or author, "files": files or [], "date": date,
+                  "author": {"name": author, "email": f"{author}@example.com", "date": date}}
         self.commits[digest := sha(commit)] = commit
         return digest
 
@@ -68,6 +82,9 @@ class FakeGitHub:
                 status, extra = failure if isinstance(failure, tuple) else (failure, {})
                 return reply({"message": f"injected {status}"}, status, extra)
         parts = urlsplit(url)
+        if parts.netloc == SIGNED:
+            self.signed_headers.append(headers)
+            return Response(200, self.signed.pop(parts.path))
         path, query = parts.path, {k: v[0] for k, v in parse_qs(parts.query).items()}
         payload = json.loads(body) if body else None
         if path == "/graphql":
@@ -103,13 +120,40 @@ class FakeGitHub:
             return reply({"sha": m[1], "tree": {"sha": commit["tree"]}, "parents": [{"sha": p} for p in commit["parents"]],
                           "message": commit["message"], "author": commit["author"]})
         if method == "GET" and (m := re.fullmatch(r"commits/([0-9a-f]+)", path)):
-            if m[1] not in self.commits:
-                return missing()
-            commit = self.commits[m[1]]
-            return reply({"sha": m[1], "parents": [{"sha": p} for p in commit["parents"]], "author": {"login": commit["login"]},
-                          "commit": {"message": commit["message"], "author": commit["author"]}})
+            return reply({"sha": m[1], **self.commit_view(m[1])}) if m[1] in self.commits else missing()
+        if method == "GET" and (m := re.fullmatch(r"git/matching-refs/(.+)", path)):
+            found = [{"ref": f"refs/{n}", "object": {"sha": s}} for n, s in self.refs.items() if n.startswith(m[1])]
+            return paged(found, query, url)
         if method == "GET" and (m := re.fullmatch(r"compare/(.+)\.\.\.(.+)", path)):
-            return reply(self.compare(m[1], m[2]))
+            return reply(self.compare(m[1], m[2], query))
+        if method == "GET" and (m := re.fullmatch(r"contents/(.+)", path)):
+            if m[1] not in self.contents:
+                return missing()
+            return reply({"content": base64.b64encode(self.contents[m[1]].encode()).decode(), "encoding": "base64"})
+        if method == "GET" and (m := re.fullmatch(r"branches/(.+)", path)):
+            if f"heads/{m[1]}" not in self.refs:
+                return missing()
+            protection = {"required_status_checks": {"contexts": self.protection[m[1]]}} if m[1] in self.protection else {}
+            return reply({"name": m[1], "protection": protection})
+        if method == "GET" and (m := re.fullmatch(r"rules/branches/(.+)", path)):
+            return paged(self.branch_rules.get(m[1], []), query, url)
+        if method == "GET" and (m := re.fullmatch(r"actions/workflows/(.+)/runs", path)):
+            found = [r for r in self.runs if (r.get("conclusion") == "success" or query.get("status") != "success")
+                     and r.get("head_branch", query.get("branch")) == query.get("branch", r.get("head_branch"))]
+            return paged(found, query, url, "workflow_runs")
+        if method == "GET" and (m := re.fullmatch(r"actions/runs/(\d+)/artifacts", path)):
+            listed = [{"id": 1000 * int(m[1]) + i, "name": a["name"], "expired": a.get("expired", False),
+                       "archive_download_url": f"https://api.github.com/repos/{self.repo}/actions/artifacts/{1000 * int(m[1]) + i}/zip"}
+                      for i, a in enumerate(self.run_artifacts.get(int(m[1]), [])) if query.get("name") in (None, a["name"])]
+            return reply({"artifacts": listed, "total_count": len(listed)})
+        if method == "GET" and (m := re.fullmatch(r"actions/artifacts/(\d+)/zip", path)):
+            run, index = divmod(int(m[1]), 1000)
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as archive:
+                for name, content in self.run_artifacts[run][index]["files"].items():
+                    archive.writestr(name, content)
+            self.signed[f"/{m[1]}.zip"] = buffer.getvalue()
+            return Response(302, b"", {"location": f"https://{SIGNED}/{m[1]}.zip"})
         if method == "GET" and path == "pulls":
             head = query.get("head", "").split(":")[-1]
             state = query.get("state", "open")
@@ -141,13 +185,23 @@ class FakeGitHub:
             return paged(self.artifacts, query, url, "artifacts")
         return missing()
 
-    def compare(self, base: str, head: str) -> dict:
+    def commit_view(self, digest: str) -> dict:
+        """``GET commits/{sha}``: ``author.login`` (the user), ``commit.author`` (git), ``files``."""
+        commit = self.commits[digest]
+        return {"parents": [{"sha": p} for p in commit["parents"]], "author": {"login": commit["login"]},
+                "commit": {"message": commit["message"], "author": commit["author"], "committer": {"date": commit["date"]}},
+                "files": [{"filename": name} for name in commit["files"]]}
+
+    def compare(self, base: str, head: str, query: dict) -> dict:
+        base, head = (self.refs.get(f"heads/{name}") or self.refs.get(f"tags/{name}") or name for name in (base, head))
         known = set(self.ancestors(base))
         chain = self.ancestors(head)
         merge_base = next(sha_ for sha_ in chain if sha_ in known)
         ahead = [sha_ for sha_ in reversed(chain) if sha_ not in known]
-        return {"merge_base_commit": {"sha": merge_base},
-                "commits": [{"sha": sha_, "parents": [{"sha": p} for p in self.commits[sha_]["parents"]]} for sha_ in ahead]}
+        size, page = int(query.get("per_page", PER_PAGE)), int(query.get("page", 1))
+        status = "identical" if base == head else "behind" if head in self.ancestors(base) else "ahead" if base in known and merge_base == base else "diverged"
+        return {"merge_base_commit": {"sha": merge_base}, "status": status, "total_commits": len(ahead),
+                "commits": [{"sha": sha_, **self.commit_view(sha_)} for sha_ in ahead[(page - 1) * size : page * size]]}
 
     def graphql(self, payload: dict) -> dict:
         """``updateRefs``: every update needs the ref at its ``beforeOid`` (the lease; all zeros = the ref

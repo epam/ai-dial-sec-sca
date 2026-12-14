@@ -1,0 +1,47 @@
+from datetime import date
+
+from worlds import World, vuln
+
+from sca.backport import need
+from sca.backport.findings import Record
+from sca.backport.state import parse_marker
+
+SHA = "a" * 40
+
+
+def test_hashes_are_stable_under_key_and_list_order_and_see_every_part():
+    base = {"base_sha": SHA, "base_digests": {"a": "1", "b": "2"}, "fixable_ids": ["CVE-2", "CVE-1"], "candidates": ["y", "x"], "policy": {"p": 1, "q": [1]}}
+    one = need.need(**base)
+    two = need.need(**{**base, "base_digests": {"b": "2", "a": "1"}, "fixable_ids": ["CVE-1", "CVE-2"], "candidates": ["x", "y"], "policy": {"q": [1], "p": 1}})
+    assert one == two and len(one["hash"]) == 64 and one["fixable_ids"] == ["CVE-1", "CVE-2"]
+    for key, other in [("base_sha", "b" * 40), ("base_digests", {}), ("fixable_ids", []), ("candidates", []), ("policy", {})]:
+        assert need.need(**{**base, key: other})["hash"] != one["hash"]
+    assert need.digest({"b": 1, "a": 2}) == need.digest({"a": 2, "b": 1})
+
+
+def test_tier_key_ignores_os_ids_and_the_policy():
+    key = need.tier_key(SHA, {}, ["CVE-1"], ["x"])
+    assert key == need.tier_key(SHA, {}, ["CVE-1"], ["x"]) and key != need.tier_key(SHA, {"i": "d"}, ["CVE-1"], ["x"])
+    w = World()
+    first = w.run()["1.2"]
+    w.set_report(("1.2.3", [vuln("CVE-1"), vuln("OS-1", cls="os", fixed="1")]))
+    second = w.run()["1.2"]
+    assert first.tier_key == second.tier_key and first.need["hash"] != second.need["hash"]
+
+
+def test_priority():
+    rec = lambda cls, sev, fixable=True: Record("x", "p", cls, sev, False, fixable)
+    assert need.priority([rec("lang", "CRITICAL")]) == "critical"
+    assert need.priority([rec("os", "CRITICAL"), rec("lang", "HIGH")]) == "critical"
+    assert need.priority([rec("os", "CRITICAL")], own_scan=True) == "routine"
+    assert need.priority([rec("lang", "CRITICAL", fixable=False), rec("lang", "HIGH")]) == "routine"
+
+
+def test_triggers_in_order():
+    marker = parse_marker(f'<!-- sca-backport: {{"v":2,"hash":"{"0" * 64}","tier_key":"{"0" * 64}","base_sha":"{SHA}","findings_source":"artifact","level":0,'
+                          '"codes":[],"leftovers":[],"leftovers_more":0,"fixable_ids":["A"],"held":[{"sha":"s","until":"2026-12-14"}]} -->')
+    today = date(2026, 12, 14)
+    got = need.triggers(["A", "B"], marker, "b" * 40, today, new_candidate=True, force=True, ci_red=True)
+    assert got == ["fixable", "dev-commit", "hold-expired", "base-moved", "ci-red", "on-demand"]
+    assert need.triggers(["A"], None, SHA, today, new_candidate=False, force=False, ci_red=False) == ["fixable"]
+    assert need.triggers([], None, SHA, today, new_candidate=False, force=False, ci_red=False) == []

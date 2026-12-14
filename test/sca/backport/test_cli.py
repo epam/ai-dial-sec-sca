@@ -1,9 +1,13 @@
+import argparse
 import json
 from pathlib import Path
 
 import jsonschema
 import pytest
-from sca.backport.cli import JOBS
+from worlds import NOW, REPO, TODAY, World
+
+from sca.backport.cli import JOBS, run_evaluate
+from sca.backport.ghapi import GitHub
 from sca.cli import main
 
 SCHEMAS = Path(__file__).resolve().parents[3] / "schema"
@@ -17,7 +21,7 @@ def test_help_lists_the_subcommands(capsys):
     assert all(job in out for job in JOBS) and "sca backport" in out
 
 
-@pytest.mark.parametrize("job", JOBS)
+@pytest.mark.parametrize("job", [job for job in JOBS if job != "evaluate"])
 def test_jobs_are_not_implemented_yet(job, capsys):
     assert main(["backport", job]) == 1
     assert "not implemented yet" in capsys.readouterr().err
@@ -69,3 +73,42 @@ def test_git_fixture(git_repo):
     git_repo.commit("two", {"a.txt": "2"}, author="Other")
     assert git_repo.git("log", "--format=%an", "-n1") == "Other"
     assert git_repo.git("rev-parse", "main") == first
+
+
+def test_evaluate_writes_one_entry_per_line_and_nothing_to_github(tmp_path, capsys):
+    w = World(lines=("1.3", "1.2"))
+    w.fake.contents[".github/sca-backport.toml"] = f'enabled = true\nschedule = "{TODAY}"\n'
+    args = argparse.Namespace(repo=REPO, lines=None, force=False, dev_branch="development", scan_workflow="sca-scan.yml",
+                              scan_artifact="sca-report", scan_max_age_hours=48, ci_stale_hours=24, policy=None, app_slug=None, output=tmp_path / "e.json")
+    assert run_evaluate(args, GitHub("t", w.fake), NOW) == 0
+    document = json.loads((tmp_path / "e.json").read_text())
+    assert [(e["line"], e["effect"], e["triggers"]) for e in document["lines"]] == [("1.3", "run", ["fixable"]), ("1.2", "run", ["fixable"])]
+    assert document["findings"] == {"state": "ok", "run_id": 7} and capsys.readouterr().out == "1.3\trun\n1.2\trun\n"
+    assert {m for m, _ in w.fake.calls} == {"GET"}
+    del w.fake.contents[".github/sca-backport.toml"]  # no policy file: not opted in
+    assert run_evaluate(args, GitHub("t", w.fake), NOW) == 0 and json.loads((tmp_path / "e.json").read_text())["lines"] == []
+    w.fake.contents[".github/sca-backport.toml"] = "schedule = 5"
+    assert run_evaluate(args, GitHub("t", w.fake), NOW) == 1
+
+
+def args_for(tmp_path, **over):
+    base = {"repo": REPO, "lines": None, "force": False, "dev_branch": "development", "scan_workflow": "sca-scan.yml",
+            "scan_artifact": "sca-report", "scan_max_age_hours": 48, "ci_stale_hours": 24, "policy": None, "app_slug": None,
+            "output": tmp_path / "e.json"}
+    return argparse.Namespace(**{**base, **over})
+
+
+def test_a_missing_token_or_dev_branch_is_a_clean_error(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    assert run_evaluate(args_for(tmp_path)) == 2
+    assert "no token" in capsys.readouterr().err
+    w = World()
+    del w.fake.refs["heads/development"]
+    assert run_evaluate(args_for(tmp_path), GitHub("t", w.fake), NOW) == 1
+    assert "dev branch development" in capsys.readouterr().err
+    w = World()
+    w.fake.contents[".github/sca-backport.toml"] = "enabled = true"
+    w.fake.inject("actions/workflows", 500)
+    assert run_evaluate(args_for(tmp_path), GitHub("t", w.fake), NOW) == 1
+    assert capsys.readouterr().err.startswith("failed:")
