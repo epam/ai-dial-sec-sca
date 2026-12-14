@@ -11,7 +11,7 @@ GOLDEN = Path(__file__).resolve().parents[1] / "golden"
 
 
 def fetch(w, hours=48):
-    return findings.fetch(GitHub("t", w.fake), REPO, "sca-scan.yml", "sca-report", timedelta(hours=hours), NOW)
+    return findings.fetch(GitHub("t", w.fake), REPO, "sca-scan.yml", "sca-report", "development", timedelta(hours=hours), NOW)
 
 
 def test_the_artifact_is_downloaded_without_the_token_and_the_line_records_are_read():
@@ -46,6 +46,28 @@ def test_a_line_takes_the_newest_ok_release_version_only():
     data["versions"][0]["status"] = "failed"
     w.fake.run_artifacts[7] = [{"name": "sca-report", "files": {"report.json": json.dumps(data)}}]
     assert fetch(w).line("1.2").version == "1.2.3"
+
+
+def test_a_line_takes_the_highest_version_not_the_first_in_the_report():
+    w = World()
+    w.set_report(("1.2.3", [vuln("CVE-3")]), ("1.2.10", [vuln("CVE-10")]), ("1.2.9", [vuln("CVE-9")]))
+    assert fetch(w).line("1.2").version == "1.2.10"
+
+
+def test_scan_runs_of_pull_requests_and_other_branches_are_not_the_source():
+    w = World()
+    good = w.fake.runs[0] | {"id": 7, "event": "schedule", "head_branch": "development"}
+    w.fake.runs = [{"id": 9, "conclusion": "success", "updated_at": good["updated_at"], "event": "pull_request", "head_branch": "development"},
+                   {"id": 8, "conclusion": "success", "updated_at": good["updated_at"], "event": "push", "head_branch": "feature"}, good]
+    assert fetch(w).run_id == 7
+
+
+def test_a_broken_artifact_is_missing():
+    w = World()
+    w.fake.run_artifacts[7] = [{"name": "sca-report", "files": {"other.json": "{}"}}]
+    assert fetch(w).state == "missing"
+    w.fake.run_artifacts[7] = [{"name": "sca-report", "files": {"report.json": "not json"}}]
+    assert fetch(w).state == "missing"
 
 
 def test_image_digests_of_the_version_targets():

@@ -10,7 +10,7 @@ from typing import Any
 
 from . import candidates, ci, need, state, window
 from .findings import Findings
-from .ghapi import GitHub
+from .ghapi import GitHub, GitHubError
 from .policy import Policy
 
 # effects: nothing to do, close the open PR, refresh the PR body only, run the lanes, or the findings
@@ -31,7 +31,7 @@ class Run:
     requested: tuple[str, ...] | None = None  # the ``lines`` input
     force: bool = False
     app_slug: str | None = None  # the App bot identity ``<app-slug>[bot]`` of the fixer's own commits
-    base_digests: Mapping[str, str] = field(default_factory=dict)  # registry digests of the FROM tags (image lane)
+    base_digests: Mapping[str, Mapping[str, str]] = field(default_factory=dict)  # per line: registry digests of the FROM tags (image lane)
 
 
 @dataclass
@@ -47,6 +47,7 @@ class Result:
     tier_key: str | None = None
     ci: dict[str, Any] | None = None
     pr: int | None = None
+    error: str | None = None  # why the line is ``failed``
 
     def end(self, code: str, effect: str = NONE) -> Result:
         self.code, self.effect = code, effect
@@ -54,17 +55,27 @@ class Result:
         return self
 
 
-def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None) -> Result:
+def gate(run: Run, result: Result, immediate: bool) -> Result:
+    """No findings: the own scan (a later milestone) runs only when the line would run anyway (step 7)."""
+    if not (immediate or need.is_scheduled(run.policy.schedule, run.now.date())):
+        return result.end("skip: not-scheduled")
+    result.effect = OWN_SCAN
+    return result
+
+
+def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, line_tags: list[str]) -> Result:
     result = Result(line)
     policy, today = run.policy, run.now.date()
     pr = state.newest_pr(run.gh, run.repo, line)
     open_pr = pr if pr and pr.state == "open" else None
     result.pr = pr.number if pr else None
-    # 1 window
-    code = None if in_window else "line: outside-window"
-    code = code or policy.line_code(line, today, run.requested)
-    if code:
+    # 1 window: only a line that left it closes its PR; a line the ``lines`` input leaves out is not evaluated
+    if code := None if in_window else "line: outside-window":
         return result.end(code, CLOSE_PR if open_pr else NONE)
+    if code := policy.line_code(line, today):
+        return result.end(code, CLOSE_PR if open_pr else NONE)
+    if policy.line_code(line, today, run.requested):
+        return result.end("line: excluded")
     # 2 branch
     if base_sha is None:
         return result.end("line: no-branch")
@@ -76,29 +87,32 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None) ->
     found = run.findings.line(line)
     result.findings_source = "artifact" if found else "own-scan"
     # 5 a closed or merged newest PR (10.3)
+    baseline: list[str] = []
     if pr and not open_pr:
-        if not pr.merged and pr.marker is None and not run.force:
-            return result.end("pr: closed")
-        if not pr.merged and pr.marker is not None:
-            if found is None:
-                result.effect = OWN_SCAN
-                return result
-            if not set(found.fixable()) - set(pr.marker.fixable_ids):
+        if pr.merged:  # until the release that contains it, its ids are delivered
+            if pr.marker and not state.released(run.gh, run.repo, pr.merge_sha, line_tags):
+                baseline = pr.marker.fixable_ids
+        elif pr.marker is None:
+            if not run.force:
                 return result.end("pr: closed")
+        elif found is None:
+            return gate(run, result, run.force)
+        elif not set(found.fixable()) - set(pr.marker.fixable_ids):
+            return result.end("pr: closed")
     # 6 triggers
-    if found is None:
-        result.effect = OWN_SCAN
-        return result
     marker = open_pr.marker if open_pr else None
-    fixable, lang = found.fixable(), found.fixable("lang")
-    cands = candidates.find(run.gh, run.repo, base_sha, run.dev_sha)
-    result.priority = need.priority(found.records)
-    result.need = need.need(base_sha, run.base_digests, fixable, cands.eligible, policy.hashed(line))
-    result.tier_key = need.tier_key(base_sha, run.base_digests, lang, cands.eligible)
-    new_candidate, ci_red = False, False
+    fixable = found.fixable() if found else []
+    digests = run.base_digests.get(line, {})
+    cands = candidates.find(run.gh, run.repo, base_sha, run.dev_sha) if found else None
+    if found:
+        result.priority = need.priority(found.records)
+        result.need = need.need(base_sha, digests, fixable, cands.eligible, policy.hashed(line))
+        result.tier_key = need.tier_key(base_sha, digests, found.fixable("lang"), cands.eligible)
+    on_branch: set[str] = set()
+    ci_red = False
     if open_pr:
         branch = state.branch_commits(run.gh, run.repo, base_sha, state.BRANCH.format(line=line))
-        new_candidate = bool(fixable) and bool(set(cands.eligible) - candidates.named([c["commit"]["message"] for c in branch]))
+        on_branch = candidates.named([c["commit"]["message"] for c in branch])
         names = ci.required(run.gh, run.repo, f"release-{line}")
         head = ci.read(run.gh, run.repo, names, open_pr.head_sha, run.now, run.ci_stale)
         base = ci.read(run.gh, run.repo, names, base_sha, run.now, run.ci_stale)
@@ -112,13 +126,15 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None) ->
             result.codes.append("line: human-commit")
         ci_red = (head.state == ci.RED and base.state != ci.RED and marker.level != 4
                   and not human and result.tier_key == marker.tier_key)
-    else:
-        new_candidate = bool(fixable) and bool(cands.eligible)
-    result.triggers = need.triggers(fixable, marker, base_sha, today, new_candidate=new_candidate, force=run.force, ci_red=ci_red)
-    if not result.triggers:
-        return result.end("skip: no-trigger")
+    # a closing candidate needs package data (clone): by paths, any eligible one not on the branch; a cap leaves it open
+    new_candidate = bool(fixable) and (cands.capped or bool(set(cands.eligible) - on_branch)) if found else False
+    result.triggers = need.triggers(fixable, marker, base_sha, today, new_candidate=new_candidate, force=run.force, ci_red=ci_red, baseline=baseline)
     # 7 schedule
     immediate = set(result.triggers) & set(need.IMMEDIATE)
+    if found is None:
+        return gate(run, result, bool(immediate))
+    if not result.triggers:
+        return result.end("skip: no-trigger")
     if not immediate and result.priority != "critical" and not need.is_scheduled(policy.schedule, today):
         return result.end("skip: not-scheduled")
     # 8 unchanged
@@ -130,9 +146,16 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None) ->
 
 
 def evaluate(run: Run) -> list[Result]:
-    """One result per line: the window, then the lines outside it that still have an open backport PR."""
+    """One result per line: the window, then the lines outside it that still have an open backport PR.
+    A failure of one line (``failed``) does not stop the others (N.2)."""
     heads = {r["ref"].removeprefix("refs/heads/"): r["object"]["sha"] for r in run.gh.pages(f"repos/{run.repo}/git/matching-refs/heads/release-")}
     tags = [r["ref"].removeprefix("refs/tags/") for r in run.gh.pages(f"repos/{run.repo}/git/matching-refs/tags/")]
     in_window = window.window(window.stable_lines(heads, tags))
     outside = sorted(set(state.open_lines(run.gh, run.repo)) - set(in_window), key=lambda l: tuple(map(int, l.split("."))), reverse=True)
-    return [evaluate_line(run, line, line in in_window, heads.get(f"release-{line}")) for line in in_window + outside]
+    results = []
+    for line in in_window + outside:
+        try:
+            results.append(evaluate_line(run, line, line in in_window, heads.get(f"release-{line}"), window.line_tags(tags, line)))
+        except (GitHubError, ValueError) as error:
+            results.append(Result(line, error=str(error)).end("failed"))
+    return results

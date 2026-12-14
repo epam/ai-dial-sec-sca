@@ -39,10 +39,29 @@ def add_evaluate_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def run_evaluate(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | None = None) -> int:
+    try:
+        return evaluate_command(args, gh, now)
+    except GitHubError as error:
+        print(f"failed: {error}", file=sys.stderr)
+        return 1
+
+
+def evaluate_command(args: argparse.Namespace, gh: GitHub | None, now: datetime | None) -> int:
     """Read-only: writes ``evaluate.json`` (one entry per line with its code), prints ``line code``."""
-    gh = gh or GitHub(os.environ.get("GH_TOKEN") or os.environ["GITHUB_TOKEN"])
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if gh is None and not token:
+        print("failed: no token, set GH_TOKEN or GITHUB_TOKEN", file=sys.stderr)
+        return 2
+    if not args.repo:
+        print("failed: no repo, give --repo or set GITHUB_REPOSITORY", file=sys.stderr)
+        return 2
+    gh = gh or GitHub(token)
     now = now or datetime.now(UTC)
-    dev = gh.get(f"repos/{args.repo}/git/ref/heads/{args.dev_branch}")["object"]["sha"]
+    try:
+        dev = gh.get(f"repos/{args.repo}/git/ref/heads/{args.dev_branch}")["object"]["sha"]
+    except GitHubError as error:
+        print(f"failed: dev branch {args.dev_branch}: {error}", file=sys.stderr)
+        return 1
     try:
         if args.policy:
             text = args.policy.read_text()
@@ -60,7 +79,7 @@ def run_evaluate(args: argparse.Namespace, gh: GitHub | None = None, now: dateti
         return 1
     document = {"repo": args.repo, "dev": {"ref": args.dev_branch, "sha": dev}, "enabled": pol.enabled, "lines": []}
     if pol.enabled:
-        found = findings.fetch(gh, args.repo, args.scan_workflow, args.scan_artifact, timedelta(hours=args.scan_max_age_hours), now)
+        found = findings.fetch(gh, args.repo, args.scan_workflow, args.scan_artifact, args.dev_branch, timedelta(hours=args.scan_max_age_hours), now)
         document["findings"] = {"state": found.state, "run_id": found.run_id}
         lines = tuple(args.lines.split(",")) if args.lines else None
         results = evaluate.evaluate(evaluate.Run(

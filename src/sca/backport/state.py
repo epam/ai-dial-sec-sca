@@ -6,9 +6,11 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 from .ghapi import GitHub
+from .policy import LINE
 
 BRANCH = "sca-backport/release-{line}"
 PREFIX = "sca-backport/release-"
@@ -41,6 +43,14 @@ def integer(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def iso_date(value: Any) -> bool:
+    try:
+        date.fromisoformat(value)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def parse_marker(body: str | None) -> Marker | None:
     """The marker of the last line of a PR body; None when missing or invalid (``pr: marker-lost``)."""
     lines = (body or "").rstrip().splitlines()
@@ -60,7 +70,7 @@ def parse_marker(body: str | None) -> Marker | None:
         and all(isinstance(x, dict) and isinstance(x.get("id"), str) and isinstance(x.get("reason"), str) for x in m["leftovers"])
         and integer(m.get("leftovers_more")) and m["leftovers_more"] >= 0
         and isinstance(m.get("held"), list)
-        and all(isinstance(x, dict) and isinstance(x.get("sha"), str) and isinstance(x.get("until"), str) for x in m["held"])
+        and all(isinstance(x, dict) and isinstance(x.get("sha"), str) and iso_date(x.get("until")) for x in m["held"])
     )
     return Marker(**{k: m[k] for k in Marker.__dataclass_fields__}) if ok else None
 
@@ -73,11 +83,12 @@ class Pr:
     labels: frozenset[str]
     marker: Marker | None
     head_sha: str | None
+    merge_sha: str | None = None
 
 
 def pr_of(raw: dict) -> Pr:
     return Pr(raw["number"], raw["state"], bool(raw.get("merged_at")), frozenset(l["name"] for l in raw.get("labels", ())),
-              parse_marker(raw.get("body")), raw["head"].get("sha"))
+              parse_marker(raw.get("body")), raw["head"].get("sha"), raw.get("merge_commit_sha"))
 
 
 def newest_pr(gh: GitHub, repo: str, line: str) -> Pr | None:
@@ -88,9 +99,17 @@ def newest_pr(gh: GitHub, repo: str, line: str) -> Pr | None:
 
 
 def open_lines(gh: GitHub, repo: str) -> list[str]:
-    """The lines that have an open backport PR."""
-    return [raw["head"]["ref"].removeprefix(PREFIX) for raw in gh.pages(f"repos/{repo}/pulls?state=open&per_page=100")
-            if raw["head"]["ref"].startswith(PREFIX)]
+    """The lines that have an open backport PR (a head ``sca-backport/release-X.Y``; others are ignored)."""
+    found = (raw["head"]["ref"].removeprefix(PREFIX) for raw in gh.pages(f"repos/{repo}/pulls?state=open&per_page=100")
+             if raw["head"]["ref"].startswith(PREFIX))
+    return [line for line in found if LINE.fullmatch(line)]
+
+
+def released(gh: GitHub, repo: str, merge_sha: str | None, line_tags: list[str]) -> bool:
+    """The merge commit is reachable from the newest ``X.Y.Z`` tag of the line (10.3, Merged)."""
+    if not merge_sha or not line_tags:
+        return False
+    return gh.get(f"repos/{repo}/compare/{line_tags[-1]}...{merge_sha}?per_page=1")["status"] in ("behind", "identical")
 
 
 def branch_commits(gh: GitHub, repo: str, base: str, head: str) -> list[dict]:

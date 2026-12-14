@@ -5,8 +5,9 @@ from datetime import timedelta
 import pytest
 from worlds import OTHER_DAY, TODAY, World, vuln
 
-from sca.backport import candidates
+from sca.backport import candidates, state
 from sca.backport.evaluate import CLOSE_PR, NONE, OWN_SCAN, REFRESH_BODY, RUN
+from sca.backport.ghapi import GitHub
 
 ON_DAY = f'schedule = "{TODAY}"'
 OFF_DAY = f'schedule = "{OTHER_DAY}"'
@@ -207,3 +208,84 @@ def test_findings_in_a_closed_pr_check_need_the_own_scan_too():
     w.pr("1.2", state="closed", body=w.marker("1.2"))
     w.set_report(age=timedelta(hours=60))
     assert outcome(w) == (None, OWN_SCAN)
+
+
+def test_a_line_the_lines_input_leaves_out_is_never_closed():
+    w = World(lines=("1.3", "1.2"))
+    w.branch("1.3")
+    w.pr("1.3", body=w.marker("1.3"))
+    results = w.run(ON_DAY, requested=("1.2",))
+    assert (results["1.3"].code, results["1.3"].effect) == ("line: excluded", NONE)
+    assert results["1.2"].effect == RUN
+
+
+def test_one_failing_line_does_not_stop_the_others():
+    w = World(lines=("1.3", "1.2"))
+    w.fake.inject(f"compare/{w.base['1.3']}", 500)
+    results = w.run(ON_DAY)
+    assert (results["1.3"].code, results["1.3"].effect) == ("failed", NONE) and "HTTP 500" in results["1.3"].error
+    assert results["1.2"].effect == RUN
+
+
+def test_a_cap_leaves_the_dev_commit_trigger_open(monkeypatch):
+    w = World()
+    w.dev_commit(files=["pom.xml"])
+    monkeypatch.setattr(candidates, "MAX_COMMITS", 0)
+    w.branch("1.2")
+    w.pr("1.2", body=w.marker("1.2"))  # same ids, current hash
+    result = w.run(ON_DAY)["1.2"]
+    assert (result.effect, result.triggers) == (RUN, ["dev-commit"])
+
+
+def test_base_digests_are_per_line():
+    w = World(lines=("1.3", "1.2"))
+    results = w.run(ON_DAY, base_digests={"1.2": {"img": "sha256:a"}})
+    assert results["1.2"].need["base_digests"] == {"img": "sha256:a"} and results["1.3"].need["base_digests"] == {}
+    assert results["1.2"].tier_key != results["1.3"].tier_key
+
+
+def test_only_backport_heads_of_a_line_count_as_open_lines():
+    w = World()
+    for ref in ("sca-backport/release-1.1", "sca-backport/release-abc", "sca-backport/release-1.2.3", "other/release-1.0"):
+        w.fake.prs.append({"number": len(w.fake.prs) + 1, "state": "open", "head": {"ref": ref}})
+    assert state.open_lines(GitHub("t", w.fake), "example/repo") == ["1.1"]
+
+
+STALE = {"age": timedelta(hours=60)}
+
+
+def test_an_unusable_artifact_does_not_bypass_the_schedule():
+    w = World()
+    moved = w.marker("1.2", base_sha="f" * 40)  # the marker of an open PR whose Base moved: an immediate trigger
+    w.set_report(("1.2.3", [vuln("CVE-1")]), **STALE)
+    assert outcome(w, policy=OFF_DAY) == ("skip: not-scheduled", NONE)
+    assert outcome(w, policy=ON_DAY) == (None, OWN_SCAN)
+    assert outcome(w, policy=OFF_DAY, force=True) == (None, OWN_SCAN)  # on-demand is immediate
+    w.branch("1.2")
+    w.pr("1.2", body=moved)
+    assert outcome(w, policy=OFF_DAY) == (None, OWN_SCAN)
+
+
+def merged_world(tag_after_merge):
+    w = World()
+    merge = w.fake.add_commit("merge of the backport", [w.base["1.2"]])
+    w.fake.refs["tags/1.2.0"] = w.fake.add_commit("release", [merge]) if tag_after_merge else w.base["1.2"]
+    w.pr("1.2", state="closed", merged=True, body=w.marker("1.2"), merge_sha=merge)
+    return w
+
+
+def test_a_merged_pr_is_the_baseline_until_the_release_that_contains_it():
+    w = merged_world(tag_after_merge=False)  # the newest tag does not contain the merge commit
+    assert outcome(w) == ("skip: no-trigger", NONE)
+    w = merged_world(tag_after_merge=True)  # released: no baseline, the fixable id is due again
+    result = w.run(ON_DAY)["1.2"]
+    assert (result.effect, result.triggers) == (RUN, ["fixable"])
+    w = merged_world(tag_after_merge=False)
+    w.set_report(("1.2.3", [vuln("CVE-1"), vuln("CVE-2")]))  # a new id is a trigger even before the release
+    assert w.run(ON_DAY)["1.2"].triggers == ["fixable"]
+
+
+def test_a_merged_pr_without_a_tag_of_the_line_is_not_released():
+    w = merged_world(tag_after_merge=False)
+    del w.fake.refs["tags/1.2.0"]
+    assert outcome(w) == ("skip: no-trigger", NONE)

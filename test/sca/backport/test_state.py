@@ -21,7 +21,7 @@ def test_a_valid_marker_is_parsed_from_the_last_line():
 @pytest.mark.parametrize("change", [
     {"v": 1}, {"level": 1}, {"level": True}, {"hash": "xyz"}, {"tier_key": "B" * 64}, {"base_sha": 1}, {"codes": "a"},
     {"fixable_ids": [1]}, {"leftovers": [{"id": "x"}] }, {"leftovers": [{"id": "x", "reason": "y"}] * 21}, {"leftovers_more": -1},
-    {"held": [{"sha": "x"}]}, {"held": "no"},
+    {"held": [{"sha": "x"}]}, {"held": "no"}, {"held": [{"sha": "x", "until": "2026-13-45"}]}, {"held": [{"sha": "x", "until": 20261220}]},
 ])
 def test_an_invalid_marker_is_none(change):
     assert state.parse_marker(body({**GOOD, **change})) is None

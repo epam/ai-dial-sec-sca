@@ -17,6 +17,12 @@ def stable_lines(branches: Iterable[str], tags: Iterable[str]) -> list[str]:
     return sorted(found, key=lambda line: tuple(map(int, line.split("."))), reverse=True)
 
 
+def line_tags(tags: Iterable[str], line: str) -> list[str]:
+    """The stable tags ``line.Z`` of ``line``, oldest first."""
+    found = [t for t in tags if (m := STABLE_TAG.fullmatch(t)) and m[1] == line]
+    return sorted(found, key=lambda tag: tuple(map(int, tag.split("."))))
+
+
 def window(lines: list[str]) -> list[str]:
     """The newest ``SIZE`` of ``lines`` (newest first); the policy only narrows it further."""
     return lines[:SIZE]

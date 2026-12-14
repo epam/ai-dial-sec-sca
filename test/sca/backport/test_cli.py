@@ -89,3 +89,26 @@ def test_evaluate_writes_one_entry_per_line_and_nothing_to_github(tmp_path, caps
     assert run_evaluate(args, GitHub("t", w.fake), NOW) == 0 and json.loads((tmp_path / "e.json").read_text())["lines"] == []
     w.fake.contents[".github/sca-backport.toml"] = "schedule = 5"
     assert run_evaluate(args, GitHub("t", w.fake), NOW) == 1
+
+
+def args_for(tmp_path, **over):
+    base = {"repo": REPO, "lines": None, "force": False, "dev_branch": "development", "scan_workflow": "sca-scan.yml",
+            "scan_artifact": "sca-report", "scan_max_age_hours": 48, "ci_stale_hours": 24, "policy": None, "app_slug": None,
+            "output": tmp_path / "e.json"}
+    return argparse.Namespace(**{**base, **over})
+
+
+def test_a_missing_token_or_dev_branch_is_a_clean_error(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    assert run_evaluate(args_for(tmp_path)) == 2
+    assert "no token" in capsys.readouterr().err
+    w = World()
+    del w.fake.refs["heads/development"]
+    assert run_evaluate(args_for(tmp_path), GitHub("t", w.fake), NOW) == 1
+    assert "dev branch development" in capsys.readouterr().err
+    w = World()
+    w.fake.contents[".github/sca-backport.toml"] = "enabled = true"
+    w.fake.inject("actions/workflows", 500)
+    assert run_evaluate(args_for(tmp_path), GitHub("t", w.fake), NOW) == 1
+    assert capsys.readouterr().err.startswith("failed:")

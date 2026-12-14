@@ -10,8 +10,9 @@ import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import cmp_to_key
 
-from sca.rules import line_of, norm
+from sca.rules import compare, line_of, norm
 
 from .ghapi import GitHub
 
@@ -52,10 +53,10 @@ class Findings:
         has no usable version for it (the own scan is then due)."""
         if self.state != OK:
             return None
-        for version in self.report["versions"]:
-            if version["kind"] == "release" and version["status"] == "ok" and line_of(version["ref"]) == tuple(map(int, line.split("."))):
-                return line_findings(self.report, version)
-        return None
+        key = tuple(map(int, line.split(".")))
+        found = [v for v in self.report["versions"] if v["kind"] == "release" and v["status"] == "ok" and line_of(v["ref"]) == key]
+        newest = max(found, key=cmp_to_key(lambda a, b: compare(a["ref"], b["ref"])), default=None)
+        return line_findings(self.report, newest) if newest else None
 
 
 def is_fixable(vuln: Mapping) -> bool:
@@ -76,8 +77,10 @@ def line_findings(report: Mapping, version: Mapping) -> LineFindings:
     return LineFindings(version["ref"], records, images)
 
 
-def fetch(gh: GitHub, repo: str, workflow: str, artifact: str, max_age: timedelta, now: datetime) -> Findings:
-    runs = gh.get(f"repos/{repo}/actions/workflows/{workflow}/runs?status=success&per_page=1")["workflow_runs"]
+def fetch(gh: GitHub, repo: str, workflow: str, artifact: str, branch: str, max_age: timedelta, now: datetime) -> Findings:
+    """The latest successful run on ``branch`` that is not a pull request run."""
+    answer = gh.get(f"repos/{repo}/actions/workflows/{workflow}/runs?status=success&branch={branch}&per_page=20")
+    runs = [r for r in answer["workflow_runs"] if not r.get("event", "").startswith("pull_request")]
     if not runs:
         return Findings(MISSING)
     run = runs[0]
@@ -86,6 +89,9 @@ def fetch(gh: GitHub, repo: str, workflow: str, artifact: str, max_age: timedelt
     found = [a for a in gh.get(f"repos/{repo}/actions/runs/{run['id']}/artifacts?name={artifact}")["artifacts"] if not a["expired"]]
     if not found:
         return Findings(MISSING, run["id"])
-    with zipfile.ZipFile(io.BytesIO(gh.send("GET", found[0]["archive_download_url"]).body)) as archive:
-        report = json.loads(archive.read("report.json"))
+    try:
+        with zipfile.ZipFile(io.BytesIO(gh.send("GET", found[0]["archive_download_url"]).body)) as archive:
+            report = json.loads(archive.read("report.json"))
+    except (zipfile.BadZipFile, KeyError, ValueError):
+        return Findings(MISSING, run["id"])
     return Findings(OK if report.get("schema_version") == SCHEMA else MISSING, run["id"], report)

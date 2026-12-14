@@ -55,17 +55,17 @@ class World:
         self.fake.refs[f"heads/sca-backport/release-{line}"] = head
         return head
 
-    def pr(self, line, body="no marker", state="open", labels=(), merged=False, head=None):
+    def pr(self, line, body="no marker", state="open", labels=(), merged=False, head=None, merge_sha=None):
         number = len(self.fake.prs) + 1
         self.fake.prs.append({"number": number, "state": state, "body": body, "labels": [{"name": n} for n in labels],
-                              "merged_at": "2026-12-01T00:00:00Z" if merged else None,
+                              "merged_at": "2026-12-01T00:00:00Z" if merged else None, "merge_commit_sha": merge_sha,
                               "head": {"ref": f"sca-backport/release-{line}", "sha": head or self.fake.refs.get(f"heads/sca-backport/release-{line}")},
                               "base": {"ref": f"release-{line}"}})
 
     def run(self, policy="", **kwargs):
         gh = GitHub("t", self.fake)
         params = {"gh": gh, "repo": REPO, "policy": parse("enabled = true\n" + policy),
-                  "findings": findings.fetch(gh, REPO, "sca-scan.yml", "sca-report", timedelta(hours=48), NOW),
+                  "findings": findings.fetch(gh, REPO, "sca-scan.yml", "sca-report", "development", timedelta(hours=48), NOW),
                   "app_slug": "app", "dev_branch": "development", "dev_sha": self.dev, "now": NOW, "ci_stale": timedelta(hours=24)}
         return {r.line: r for r in evaluate.evaluate(evaluate.Run(**{**params, **kwargs}))}
 

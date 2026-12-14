@@ -138,7 +138,8 @@ class FakeGitHub:
         if method == "GET" and (m := re.fullmatch(r"rules/branches/(.+)", path)):
             return paged(self.branch_rules.get(m[1], []), query, url)
         if method == "GET" and (m := re.fullmatch(r"actions/workflows/(.+)/runs", path)):
-            found = [r for r in self.runs if r.get("conclusion") == "success" or query.get("status") != "success"]
+            found = [r for r in self.runs if (r.get("conclusion") == "success" or query.get("status") != "success")
+                     and r.get("head_branch", query.get("branch")) == query.get("branch", r.get("head_branch"))]
             return paged(found, query, url, "workflow_runs")
         if method == "GET" and (m := re.fullmatch(r"actions/runs/(\d+)/artifacts", path)):
             listed = [{"id": 1000 * int(m[1]) + i, "name": a["name"], "expired": a.get("expired", False),
@@ -192,13 +193,14 @@ class FakeGitHub:
                 "files": [{"filename": name} for name in commit["files"]]}
 
     def compare(self, base: str, head: str, query: dict) -> dict:
-        base, head = (self.refs.get(f"heads/{name}", name) for name in (base, head))
+        base, head = (self.refs.get(f"heads/{name}") or self.refs.get(f"tags/{name}") or name for name in (base, head))
         known = set(self.ancestors(base))
         chain = self.ancestors(head)
         merge_base = next(sha_ for sha_ in chain if sha_ in known)
         ahead = [sha_ for sha_ in reversed(chain) if sha_ not in known]
         size, page = int(query.get("per_page", PER_PAGE)), int(query.get("page", 1))
-        return {"merge_base_commit": {"sha": merge_base}, "total_commits": len(ahead),
+        status = "identical" if base == head else "behind" if head in self.ancestors(base) else "ahead" if base in known and merge_base == base else "diverged"
+        return {"merge_base_commit": {"sha": merge_base}, "status": status, "total_commits": len(ahead),
                 "commits": [{"sha": sha_, **self.commit_view(sha_)} for sha_ in ahead[(page - 1) * size : page * size]]}
 
     def graphql(self, payload: dict) -> dict:
