@@ -17,6 +17,7 @@ from .gradle import Poms
 from .majors import diff
 
 BRANCH = "sca-backport-work"
+LANE = "Backport-lane: deps"
 RETRY = ("skip: conflict",)  # lock regeneration failures (``skip: lock``) join it with the lock steps
 
 
@@ -73,20 +74,30 @@ def apply(g: Git, pick: Pick, changes: list[Change], records: list[Record]) -> N
         pick.code, pick.detail, pick.locks = code, detail, []
 
     merge = ("-m", "1") if len(g("show", "-s", "--format=%P", sha).split()) > 1 else ()
-    g.raw("cherry-pick", "-n", *merge, sha, check=False)
+    done = g.raw("cherry-pick", "-n", *merge, sha, check=False)
+    unmerged = g.lines("diff", "--name-only", "--diff-filter=U")
+    if done.returncode and not (done.returncode == 1 and unmerged):
+        skip("failed")
+        raise RuntimeError(f"git cherry-pick {sha}: {done.stderr.decode('utf-8', 'replace')[-500:]}")
     if not full:
         restore_non_dependency(g, prev)
     unmerged = g.lines("diff", "--name-only", "--diff-filter=U")
-    if any(not is_lock(f) for f in unmerged):
+    lock_only = all(is_lock(f) for f in pick.files if is_dep(f))
+    if any(not is_lock(f) for f in unmerged) or (unmerged and lock_only):
         return skip("skip: conflict", tuple(unmerged))
-    for path in unmerged:  # a conflict only in lockfiles: keep the Base side, regenerate later
-        g("checkout", "--ours", "--", path)
-        g("add", "--", path)
+    for path in unmerged:  # a conflict only in lockfiles of a mixed pick: keep the Base side, regenerate later
+        if g.lines("ls-tree", "--name-only", prev, "--", path):
+            g("checkout", "--ours", "--", path)
+            g("add", "--", path)
+        else:
+            g("rm", "-q", "-f", "--", path)
     if g.raw("diff", "--cached", "--quiet", prev, check=False).returncode == 0:
         return skip("skip: empty")
     changed = g.lines("diff", "--cached", "--name-only", "--no-renames", prev)
-    message = f"{g('show', '-s', '--format=%B', sha)}\n\n(cherry picked from commit {sha})" if full else f"{pick.subject}\n\n(dependency part of commit {sha})"
-    g("commit", "-q", "--allow-empty-message", "--author", g("show", "-s", "--format=%an <%ae>", sha), "-m", message)
+    original = g("show", "-s", "--format=%an <%ae>", sha)
+    body = g("show", "-s", "--format=%B", sha) if full else pick.subject
+    trailer = f"(cherry picked from commit {sha})" if full else f"(dependency part of commit {sha})"
+    g("commit", "-q", "--allow-empty-message", "--author", original, "-m", f"{body}\n\n{trailer}\n{LANE}\nCo-authored-by: {original}")
     pick.code, pick.new_sha, pick.locks = f"picked: {'full' if full else 'part'}", g("rev-parse", "HEAD"), unmerged
     pick.lock_only = all(is_lock(f) for f in changed)
     pick.closes = closes(changes, records)
@@ -122,4 +133,8 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
     for pick in picks:  # one more pass on top of the result
         if pick.code in RETRY:
             attempt(pick)
+    order = g.lines("rev-list", "--reverse", f"{base_sha}..HEAD")  # the picks are listed in the order of their commits (the trailers)
+    slots = [i for i, p in enumerate(picks) if p.new_sha]
+    for slot, pick in zip(slots, sorted((picks[i] for i in slots), key=lambda p: order.index(p.new_sha))):
+        picks[slot] = pick
     return Stack(base_sha, dev_sha, merge_base, g("rev-parse", "HEAD"), picks)

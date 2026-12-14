@@ -1,5 +1,6 @@
 """The holds of a pick (5.1, 5.3, 5.5) that need no registry data of their own: ``pm-config``, ``wrapper``,
-``major``, ``new-direct-dep`` and ``build-logic``. ``min-age``, ``new-id`` and ``new-source`` are later."""
+``unsupported-lock``, ``major``, ``new-source`` (manifest lines only), ``new-direct-dep`` and ``build-logic``.
+``min-age``, ``new-id`` and the lockfile entries of ``new-source`` are later."""
 
 from __future__ import annotations
 
@@ -12,7 +13,14 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
 from .change import Diff
-from .files import is_dep, is_pm_config, matches, properties, wrapper_ok
+from .files import (
+    is_dep,
+    is_pm_config,
+    matches,
+    properties,
+    unsupported_lock,
+    wrapper_ok,
+)
 from .gitrepo import Git
 from .gradle import parse_xml
 
@@ -23,6 +31,7 @@ FORCE = re.compile(r"^\s*force\b")  # a pin line of ``resolutionStrategy {}``
 GRADLE_FILES = ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
 POM_DECLARATIONS = ("dependencies", "dependencyManagement")
 VERSION_STRING = (re.compile(r"""((?:['"][\w.\-]+:[\w.\-]+):)[^'":\s)]+"""), re.compile(r"""(\bversion\s*\(?\s*['"])[^'"]+"""))
+SOURCE_LINE = re.compile(r"^\s*(?:(?:-i|--index-url|--extra-index-url|--find-links|-f)\b|(?:-e\s+)?(?:(?:git|hg|svn|bzr)\+|[a-z][a-z0-9+.\-]*://)|[\w.\-]+(?:\[[^\]]*\])?\s*@\s*\S)")
 REFERENCE = re.compile(r"\$\{([\w.\-]+)\}|\$(\w+)")
 
 
@@ -68,11 +77,13 @@ def mask(line: str) -> str:
     return line
 
 
-def referenced(text: str) -> set[str]:
-    """Property names used as ``${name}`` or ``$name`` on the lines of ``dependencies {}`` and ``plugins {}`` blocks."""
+def references(text: str) -> tuple[set[str], set[str]]:
+    """Property names a Gradle file uses on its allowed lines (``dependencies {}``, ``plugins {}``, ``force`` pins) and elsewhere."""
     lines = text.splitlines()
-    pins = [flag and bool(FORCE.match(line)) for line, flag in zip(lines, inside(lines, ("resolutionStrategy",)))]
-    return {a or b for line, flag, pin in zip(lines, inside(lines), pins) if flag or pin for a, b in REFERENCE.findall(line)}
+    inner, outer = set(), set()
+    for line, flag in zip(lines, allowed_lines(lines)):
+        (inner if flag else outer).update(a or b for a, b in REFERENCE.findall(line))
+    return inner, outer
 
 
 def allowed_lines(lines: list[str]) -> list[bool]:
@@ -101,19 +112,23 @@ def flat(element: ET.Element, prefix: str = "") -> list[tuple[str, str]]:
 
 
 def pom_ok(before: str, after: str) -> bool:
-    """Only dependency declarations, the parent version and the properties they reference may change."""
+    """Only dependency declarations, the parent version and the properties the old pom references from declarations alone may change."""
     try:
         old, new = parse_xml(before), parse_xml(after)
     except ET.ParseError:
         return False
-    used = {a or b for root in (old, new) for tag in (*POM_DECLARATIONS, "parent") for e in root.findall(tag) for t in e.itertext() for a, b in REFERENCE.findall(t)}
-    allowed = tuple(f"/project/{tag}" for tag in POM_DECLARATIONS) + ("/project/parent/version",) + tuple(f"/project/properties/{name}" for name in used)
-    rest = lambda root: [item for item in flat(root, "") if not item[0].startswith(allowed)]
+    texts = lambda elements: {a or b for e in elements for t in e.itertext() for a, b in REFERENCE.findall(t)}
+    areas = {tag for tag in (*POM_DECLARATIONS, "parent")}
+    inner = texts(e for tag in areas for e in old.findall(tag))
+    outer = texts(e for e in old if e.tag not in areas)
+    exact = {f"/project/{tag}" for tag in POM_DECLARATIONS} | {"/project/parent/version"} | {f"/project/properties/{name}" for name in inner - outer}
+    covered = lambda path: path in exact or any(path.startswith(f"{p}/") for p in exact)
+    rest = lambda root: [item for item in flat(root, "") if not covered(item[0])]
     return rest(old) == rest(new)
 
 
 def package_ok(path: str, before: str, after: str, tree: dict[str, str]) -> bool:
-    """The allow-list of 5.5 rule 4 for one changed file; ``tree`` maps Gradle build files to their text (for property references)."""
+    """The allow-list of 5.5 rule 4 for one changed file; ``tree`` maps the Gradle build files of the OLD tree to their text (for property references)."""
     name = posixpath.basename(path)
     try:
         if name == "package.json":
@@ -133,8 +148,12 @@ def package_ok(path: str, before: str, after: str, tree: dict[str, str]) -> bool
             return pom_ok(before, after)
         if name == "gradle.properties":
             old, new = properties(before), properties(after)
-            names = set().union(*(referenced(t) for t in tree.values()))
-            return {k for k in old.keys() | new.keys() if old.get(k) != new.get(k)} <= names
+            inner, outer = set(), set()
+            for text in tree.values():
+                i, o = references(text)
+                inner, outer = inner | i, outer | o
+            outer |= {a or b for v in old.values() for a, b in REFERENCE.findall(v)}
+            return {k for k in old.keys() | new.keys() if old.get(k) != new.get(k)} <= inner - outer
         if matches(name, GRADLE_FILES):
             return gradle_ok(before, after)
     except ValueError:
@@ -156,20 +175,45 @@ def pm_config_changed(g: Git, sha: str, files: list[str]) -> list[str]:
     return found
 
 
+def manifest_sources(path: str, text: str) -> set[str]:
+    """The lines of a requirements file, or the sources of a Pipfile, that name a place packages come from."""
+    if posixpath.basename(path) == "Pipfile":
+        try:
+            table = load(tomllib.loads, text)
+        except ValueError:
+            return {text}
+        packages = {**table.get("packages", {}), **table.get("dev-packages", {})}
+        return {json.dumps(s, sort_keys=True) for s in table.get("source", [])} | {f"{n} index={v['index']}" for n, v in packages.items() if isinstance(v, dict) and "index" in v}
+    return {line.strip() for line in text.splitlines() if SOURCE_LINE.match(line)}
+
+
+def new_source(g: Git, sha: str, paths: list[str]) -> list[str]:
+    """Manifests that add or change an index option, a URL or VCS requirement, or a Pipfile source (5.5 rule 6)."""
+    found = []
+    for path in paths:
+        if matches(path, ("requirements*.txt", "constraints*.txt", "Pipfile")) and manifest_sources(path, g.show(sha, path)) - manifest_sources(path, g.show(f"{sha}^1", path)):
+            found.append(path)
+    return found
+
+
 def judge(g: Git, sha: str, files: list[str], diff: Diff) -> Hold | None:
     """The hold of commit ``sha`` (all its changed paths in ``files``), or None. First match wins: pm-config,
-    wrapper, major, new-direct-dep, build-logic."""
+    wrapper, unsupported-lock, major, new-source, new-direct-dep, build-logic."""
     parent = f"{sha}^1"
     if found := pm_config_changed(g, sha, files):
         return Hold("pm-config", tuple(found))
     paths = [p for p in files if is_dep(p)]
     if bad := [p for p in paths if posixpath.basename(p) == "gradle-wrapper.properties" and not wrapper_ok(g.show(parent, p), g.show(sha, p))]:
         return Hold("wrapper", tuple(bad))
+    if bad := [p for p in paths if unsupported_lock(p, g.show(sha, p))]:
+        return Hold("unsupported-lock", tuple(bad))
     if held := diff.held():
         return Hold("major", tuple(held))
+    if found := new_source(g, sha, paths):
+        return Hold("new-source", tuple(found))
     if diff.added:
         return Hold("new-direct-dep", tuple(diff.added))
-    tree = {p: g.show(sha, p) for p in g.lines("ls-tree", "-r", "--name-only", sha) if matches(p, GRADLE_FILES)} if "gradle.properties" in map(posixpath.basename, paths) else {}
+    tree = {p: g.show(parent, p) for p in g.lines("ls-tree", "-r", "--name-only", parent) if matches(p, GRADLE_FILES)} if "gradle.properties" in map(posixpath.basename, paths) else {}
     if bad := [p for p in paths if not package_ok(p, g.show(parent, p), g.show(sha, p), tree)]:
         return Hold("build-logic", tuple(bad))
     return None

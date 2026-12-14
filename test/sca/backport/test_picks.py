@@ -21,7 +21,7 @@ class Line:
 
     def __init__(self, repo, files=None):
         self.repo = repo
-        self.root = repo.commit("root", files or {"package.json": pkg(), "package-lock.json": "lock 1\n", "src/a.js": "a\n", "requirements.txt": "six==1.0\n"})
+        self.root = repo.commit("root", files or {"package.json": pkg(), "poetry.lock": "lock 1\n", "src/a.js": "a\n", "requirements.txt": "six==1.0\n"})
         repo.branch("release")
         repo.git("checkout", "-q", "main")
 
@@ -48,18 +48,18 @@ def codes(stack):
 
 
 def test_full_pick_keeps_author_and_trailer_and_a_part_pick_drops_the_rest(line):
-    full = line.dev("bump lodash", {"package.json": pkg(lodash="^1.1.0"), "package-lock.json": "lock 2\n"}, author="Alice")
-    mixed = line.dev("feat: code and deps", {"src/a.js": "b\n", "package-lock.json": "lock 3\n", "src/new.js": "n\n", "Dockerfile": "FROM x\n"})
+    full = line.dev("bump lodash", {"package.json": pkg(lodash="^1.1.0"), "poetry.lock": "lock 2\n"}, author="Alice")
+    mixed = line.dev("feat: code and deps", {"src/a.js": "b\n", "poetry.lock": "lock 3\n", "src/new.js": "n\n", "Dockerfile": "FROM x\n"})
     stack = line.run()
     assert codes(stack) == ["picked: full", "picked: part"]
     assert [p.stack_id for p in stack.picks] == [f"{full}:full", f"{mixed}:part"]
     g = Git(line.repo.path)
     first, second = (g("log", "-1", "--format=%B", p.new_sha) for p in stack.picks)
-    assert first.rstrip().endswith(f"(cherry picked from commit {full})")
+    assert first.endswith(f"(cherry picked from commit {full})\nBackport-lane: deps\nCo-authored-by: Alice <Alice@example.com>")
     assert g("log", "-1", "--format=%an", stack.picks[0].new_sha) == "Alice"
-    assert second == f"feat: code and deps\n\n(dependency part of commit {mixed})"
+    assert second == f"feat: code and deps\n\n(dependency part of commit {mixed})\nBackport-lane: deps\nCo-authored-by: Dev <dev@example.com>"
     assert g("show", "HEAD:src/a.js") == "a" and g.show("HEAD", "src/new.js") == "" and g.show("HEAD", "Dockerfile") == ""
-    assert g("show", "HEAD:package-lock.json") == "lock 3"
+    assert g("show", "HEAD:poetry.lock") == "lock 3"
     assert stack.head == stack.picks[1].new_sha and stack.base == g("rev-parse", "release")
 
 
@@ -90,24 +90,24 @@ def test_patch_id_and_history(line):
 
 def test_empty_part_and_empty_full(line):
     line.dev("code only", {"src/a.js": "z\n", "package.json": pkg()})  # package.json unchanged by content
-    line.base("same lock in Base", {"package-lock.json": "lock 2\n"})
-    line.dev("lock like Base", {"package-lock.json": "lock 2\n", "src/b.js": "b\n"})
+    line.base("same lock in Base", {"poetry.lock": "lock 2\n"})
+    line.dev("lock like Base", {"poetry.lock": "lock 2\n", "src/b.js": "b\n"})
     assert codes(line.run()) == ["skip: empty"]
 
 
 def test_conflict_in_a_lockfile_only_keeps_the_base_side_and_marks_it(line):
-    line.base("base lock", {"package-lock.json": "lock base\n"})
-    sha = line.dev("bump", {"package.json": pkg(lodash="^1.1.0"), "package-lock.json": "lock dev\n"})
+    line.base("base lock", {"poetry.lock": "lock base\n"})
+    sha = line.dev("bump", {"package.json": pkg(lodash="^1.1.0"), "poetry.lock": "lock dev\n"})
     stack = line.run()
     pick = stack.picks[0]
-    assert pick.code == "picked: full" and pick.locks == ["package-lock.json"] and not pick.lock_only
+    assert pick.code == "picked: full" and pick.locks == ["poetry.lock"] and not pick.lock_only
     g = Git(line.repo.path)
-    assert g("show", "HEAD:package-lock.json") == "lock base" and json.loads(g("show", "HEAD:package.json"))["dependencies"]["lodash"] == "^1.1.0"
+    assert g("show", "HEAD:poetry.lock") == "lock base" and json.loads(g("show", "HEAD:package.json"))["dependencies"]["lodash"] == "^1.1.0"
     assert pick.stack_id == f"{sha}:full"
 
 
 def test_lock_only_pick(line):
-    line.dev("refresh lock", {"package-lock.json": "lock 9\n"})
+    line.dev("refresh lock", {"poetry.lock": "lock 9\n"})
     pick = line.run().picks[0]
     assert pick.lock_only and pick.locks == []
 
@@ -229,3 +229,85 @@ def test_a_wrapper_change_without_a_checksum_is_held(git_repo):
     line.dev("wrapper", {one: url % "8.14"})
     line.dev("wrapper with sum", {two: url % "8.15" + "distributionSha256Sum=abc\n"})
     assert codes(line.run()) == ["hold: wrapper", "picked: full"]
+
+
+def test_a_failing_cherry_pick_is_an_error_and_leaves_the_tree_clean(line):
+    blob = Git(line.repo.path)("rev-parse", "HEAD:package.json")
+    with pytest.raises(RuntimeError, match="cherry-pick"):
+        picks.apply(Git(line.repo.path), picks.Pick(blob, "x", ["package.json"]), [], [])
+    assert Git(line.repo.path)("status", "--porcelain") == ""
+
+
+def test_a_lockfile_deleted_in_base_is_not_restored_by_a_mixed_pick(line):
+    line.base("base drops the lock", {"poetry.lock": None})
+    line.dev("bump with lock", {"package.json": pkg(lodash="^1.1.0"), "poetry.lock": "lock dev\n"})
+    stack = line.run()
+    g = Git(line.repo.path)
+    assert codes(stack) == ["picked: full"] and stack.picks[0].locks == ["poetry.lock"]
+    assert g.show("HEAD", "poetry.lock") == "" and json.loads(g("show", "HEAD:package.json"))["dependencies"]["lodash"] == "^1.1.0"
+
+
+def test_a_lock_only_commit_whose_lockfile_conflicts_is_a_conflict_not_empty(line):
+    line.base("base lock", {"poetry.lock": "lock base\n"})
+    line.dev("lock refresh", {"poetry.lock": "lock dev\n"})
+    stack = line.run()
+    assert codes(stack) == ["skip: conflict"] and stack.picks[0].detail == ("poetry.lock",)
+
+
+@pytest.mark.parametrize("files", [{"yarn.lock": "a\n"}, {"pnpm-lock.yaml": "a\n"}, {"Pipfile.lock": "{}"}, {"gradle.lockfile": "a:b:1\n"},
+                                   {"package-lock.json": json.dumps({"lockfileVersion": 2})}])
+def test_unsupported_lockfiles_hold_the_whole_commit(line, files):
+    line.dev("touch an unsupported lock", {**files, "src/a.js": "x\n"})
+    stack = line.run()
+    assert codes(stack) == ["hold: unsupported-lock"] and stack.picks[0].detail == tuple(files)
+    assert stack.head == stack.base
+
+
+def test_a_supported_npm_lockfile_version_is_picked(line):
+    line.dev("lock v3", {"package-lock.json": json.dumps({"lockfileVersion": 3})})
+    assert codes(line.run()) == ["picked: full"]
+
+
+@pytest.mark.parametrize("name, old, new, code, detail", [
+    ("requirements.txt", "six==1.0\n", "six==1.0\n--extra-index-url https://evil/simple\n", "hold: new-source", ("requirements.txt",)),
+    ("requirements.txt", "six==1.0\n", "six==1.0\nfoo @ https://x/foo.whl\n", "hold: new-source", ("requirements.txt",)),
+    ("constraints.txt", "six==1.0\n", "six==1.0\ngit+https://x/y.git#egg=y\n", "hold: new-source", ("constraints.txt",)),
+    ("requirements.txt", "six==1.0\n", "six==1.0\nhttps://x/y.tar.gz\n", "hold: new-source", ("requirements.txt",)),
+    ("Pipfile", '[packages]\nsix = "*"\n', '[[source]]\nurl = "https://evil"\n[packages]\nsix = "*"\n', "hold: new-source", ("Pipfile",)),
+    ("Pipfile", '[packages]\nsix = "*"\n', '[packages]\nsix = {version = "*", index = "x"}\n', "hold: new-source", ("Pipfile",)),
+    ("requirements.txt", "six==1.0\n", "six==1.0\nrequests\n", "hold: new-direct-dep", ("requests",)),
+    ("requirements.txt", "six==1.0\n--index-url https://a/simple\n", "six==1.1\n--index-url https://a/simple\n", "picked: full", ()),
+])
+def test_new_sources_and_bare_names_in_manifests(git_repo, name, old, new, code, detail):
+    line = Line(git_repo, {name: old})
+    line.dev("edit", {name: new})
+    stack = line.run()
+    assert codes(stack) == [code] and (not detail or stack.picks[0].detail == detail)
+
+
+def test_picks_are_listed_in_the_order_of_their_commits_after_a_retry(line, monkeypatch):
+    line.dev("first", {"package.json": pkg(lodash="^1.1.0")})
+    line.dev("second", {"requirements.txt": "six==1.1\n"})
+    real, seen = picks.apply, []
+
+    def fail_once(g, pick, *rest):
+        if pick.subject == "first" and not seen:
+            seen.append(1)
+            pick.code = "skip: conflict"
+            return
+        real(g, pick, *rest)
+
+    monkeypatch.setattr(picks, "apply", fail_once)
+    stack = line.run()
+    g = Git(line.repo.path)
+    assert [p.subject for p in stack.picks] == ["second", "first"] and codes(stack) == ["picked: full", "picked: full"]
+    assert [p.new_sha for p in stack.picks] == g.lines("rev-list", "--reverse", f"{stack.base}..HEAD")
+
+
+def test_patch_ids_do_not_depend_on_user_diff_config(line):
+    sha = line.dev("bump", {"package.json": pkg(lodash="^1.1.0")})
+    g = Git(line.repo.path)
+    before = patch_id(g, f"{sha}^1", sha), base_history(g, line.root, sha)[0]
+    for key, value in (("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true"), ("color.ui", "always"), ("diff.renames", "copies"), ("diff.algorithm", "patience")):
+        line.repo.git("config", key, value)
+    assert (patch_id(g, f"{sha}^1", sha), base_history(g, line.root, sha)[0]) == before and before[1]

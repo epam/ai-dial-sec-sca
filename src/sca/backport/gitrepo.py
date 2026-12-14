@@ -41,13 +41,17 @@ def clone(url: str, path: Path | str) -> Git:
     return Git(path)
 
 
+DIFF = ("diff-tree", "-p", "-r", "--no-renames", "--no-color", "--no-ext-diff")  # plumbing: no user diff config applies
+
+
 def patch_id(g: Git, old: str, new: str) -> str | None:
-    out = g.raw("patch-id", "--stable", input=g.raw("diff", old, new).stdout).stdout.decode().split()
+    out = g.raw("patch-id", "--stable", input=g.raw(*DIFF, old, new).stdout).stdout.decode().split()
     return out[0] if out else None
 
 
 def base_history(g: Git, merge_base: str, base: str) -> tuple[set[str], set[str]]:
     """The patch-ids of the commits in ``merge_base..base`` and the dev shas their messages name in a pick trailer."""
-    log = g.raw("log", "--no-merges", "-p", "--format=commit %H", f"{merge_base}..{base}").stdout
+    commits = g.lines("rev-list", "--no-merges", f"{merge_base}..{base}")
+    log = g.raw(*DIFF, "--stdin", input="".join(f"{c}\n" for c in commits).encode()).stdout
     ids = {line.split()[0] for line in g.raw("patch-id", "--stable", input=log).stdout.decode().splitlines() if line.strip()}
     return ids, named([g("log", "--format=%B", f"{merge_base}..{base}")])

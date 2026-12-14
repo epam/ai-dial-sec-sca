@@ -112,3 +112,32 @@ def test_existing_force_pins_may_change_their_version_only():
 
 def test_properties_referenced_from_force_pins_count_as_referenced():
     assert package_ok("gradle.properties", "netty_version=1\n", "netty_version=2\n", {"build.gradle": CORE})
+
+
+POM_PROPS = ("<project><parent><groupId>g</groupId><version>1</version></parent><properties><repo>1</repo><repo.url>http://a</repo.url><shared>1</shared></properties>"
+             "<dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId><version>${repo}</version></dependency>"
+             "<dependency><groupId>g</groupId><artifactId>b</artifactId><version>${shared}</version></dependency></dependencies>%s</project>")
+
+
+def test_a_pom_property_matches_by_exact_name_not_by_prefix():
+    pom = POM_PROPS % ""
+    assert pom_ok(pom, pom.replace("<repo>1<", "<repo>2<"))
+    assert not pom_ok(pom, pom.replace("http://a", "http://evil"))  # ``repo.url`` is not ``repo``
+
+
+def test_a_pom_property_the_old_file_uses_outside_declarations_cannot_change():
+    old = POM_PROPS % "<repositories><repository><url>${repo.url}</url></repository></repositories>"
+    assert not pom_ok(old, old.replace("http://a", "http://evil"))
+    assert not pom_ok(POM_PROPS % "<name>${shared}</name>", (POM_PROPS % "<name>${shared}</name>").replace("<shared>1", "<shared>2"))
+
+
+def test_a_reference_added_by_the_commit_does_not_make_a_property_changeable():
+    old = POM_PROPS % ""
+    new = (POM_PROPS % "<repositories><repository><url>${repo.url}</url></repository></repositories>").replace("http://a", "http://evil")
+    assert not pom_ok(old, new)
+
+
+def test_gradle_properties_used_outside_dependency_lines_in_the_old_tree_cannot_change():
+    build = GRADLE + "ext {\n    note = \"${otherVersion}\"\n}\n"
+    assert not package_ok("gradle.properties", "otherVersion=1\n", "otherVersion=2\n", {"build.gradle": build})
+    assert not package_ok("gradle.properties", "a=${b}\nb=1\n", "a=${b}\nb=2\n", {"build.gradle": "dependencies {\n    implementation 'g:a:${b}'\n}\n"})

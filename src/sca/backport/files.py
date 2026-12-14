@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import json
 import posixpath
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
@@ -20,6 +21,9 @@ LOCKFILES = (
     "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock",
     "Pipfile.lock", "*.lockfile",
 )
+UNSUPPORTED_LOCKS = ("yarn.lock", "pnpm-lock.yaml", "Pipfile.lock", "*.lockfile")
+NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json")
+NPM_LOCK_VERSION = 3
 PM_CONFIG = (".npmrc", "poetry.toml", "uv.toml")
 WRAPPER_HOST = "services.gradle.org"
 WRAPPER_URL, WRAPPER_SHA = "distributionUrl", "distributionSha256Sum"
@@ -37,6 +41,18 @@ def is_dep(path: str) -> bool:
 
 def is_lock(path: str) -> bool:
     return matches(path, LOCKFILES)
+
+
+def unsupported_lock(path: str, text: str) -> bool:
+    """A lockfile format the backport does not regenerate (5.4): other managers, or an npm lockfile that is not version 3."""
+    if matches(path, UNSUPPORTED_LOCKS):
+        return True
+    if matches(path, NPM_LOCKS) and text.strip():
+        try:
+            return json.loads(text).get("lockfileVersion") != NPM_LOCK_VERSION
+        except (ValueError, AttributeError):
+            return True
+    return False
 
 
 def is_pm_config(path: str) -> bool:

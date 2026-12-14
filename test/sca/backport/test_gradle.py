@@ -61,7 +61,8 @@ def test_catalog_and_pom_declarations():
     catalog = '[versions]\nokhttp = "4.12.0"\n[libraries]\nokhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }\n[plugins]\nboot = { id = "org.springframework.boot", version = "3.5.1" }\n'
     changed = catalog.replace("4.12.0", "5.0.0").replace("3.5.1", "3.5.9")
     result = diff({"gradle/libs.versions.toml": catalog}, {"gradle/libs.versions.toml": changed}, Poms(FakeRegistry(NOW)))
-    assert {c.pkg: c.major for c in result.changes} == {"com.squareup.okhttp3:okhttp": True, "plugin:org.springframework.boot": False}
+    assert [(c.pkg, c.major, c.note) for c in result.changes] == [("com.squareup.okhttp3:okhttp", True, ""), ("plugin:org.springframework.boot", False, ""),
+                                                                  ("plugin:org.springframework.boot", True, "bom unreadable")]  # the catalog Boot plugin is a BOM
     xml = lambda parent, jackson: (f'<project xmlns="http://maven.apache.org/POM/4.0.0"><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>{parent}</version></parent>'
                                    f'<properties><j>{jackson}</j></properties><dependencies><dependency><groupId>com.fasterxml.jackson.core</groupId><artifactId>jackson-databind</artifactId><version>${{j}}</version></dependency></dependencies></project>')
     registry = FakeRegistry(NOW)  # the parent pom is unreadable: reported, not guessed
@@ -131,3 +132,50 @@ def test_poms_are_read_once_per_coordinate(registry):
 
 def test_a_one_line_tool_block_is_a_tool_version():
     assert declared({"build.gradle": "checkstyle { toolVersion = '10.0' }\n"}).versions == {"tool:checkstyle": {"10.0"}}
+
+
+def test_a_catalog_platform_alias_is_a_bom(registry):
+    catalog = '[versions]\nnetty = "%s"\n[libraries]\nnetty-bom = { module = "io.netty:netty-bom", version.ref = "netty" }\nflyway = { module = "org.flywaydb:flyway-core" }\n'
+    build = "dependencies {\n    implementation platform(libs.netty.bom)\n    implementation libs.flyway\n}\n"
+    registry.poms["io.netty", "netty-bom", "4.1.100"] = pom(("org.flywaydb", "flyway-core", "11.0"))
+    registry.poms["io.netty", "netty-bom", "5.0.0"] = pom(("org.flywaydb", "flyway-core", "12.0"))
+    side = lambda v: {"gradle/libs.versions.toml": catalog % v, "build.gradle": build}
+    assert declared(side("4.1.100")).boms == {"io.netty:netty-bom"}
+    held = diff(side("4.1.100"), side("5.0.0"), Poms(registry)).held()
+    assert [(c.pkg, c.old, c.new) for c in held if c.pkg == "org.flywaydb:flyway-core"] == [("org.flywaydb:flyway-core", ("11.0",), ("12.0",))]
+
+
+def test_spring_dependency_management_mavenbom_is_a_bom():
+    d = declared({"build.gradle": "dependencyManagement {\n    imports {\n        mavenBom 'org.springframework.cloud:spring-cloud-dependencies:2024.0.0'\n    }\n}\n"})
+    assert d.boms == {"org.springframework.cloud:spring-cloud-dependencies"} and d.versions["org.springframework.cloud:spring-cloud-dependencies"] == {"2024.0.0"}
+
+
+def test_managed_versions_inherit_through_the_parent_chain_and_a_child_overrides(registry):
+    """The shape of spring-boot-starter-parent: no entries of its own, the BOM is its parent."""
+    registry.poms["org.springframework.boot", "spring-boot-dependencies", "3.5.1"] = pom(("org.flywaydb", "flyway-core", "${flyway.version}"), ("g", "kept", "1.0"), props={"flyway.version": "11.1.0"})
+    registry.poms["org.springframework.boot", "spring-boot-dependencies", "4.0.0"] = pom(("org.flywaydb", "flyway-core", "${flyway.version}"), ("g", "kept", "1.0"), props={"flyway.version": "12.0.0"})
+    for v in ("3.5.1", "4.0.0"):
+        registry.poms["org.springframework.boot", "spring-boot-starter-parent", v] = pom(("g", "kept", "2.0"), parent=("org.springframework.boot", "spring-boot-dependencies", v))
+    assert managed(Poms(registry), "org.springframework.boot", "spring-boot-starter-parent", "3.5.1") == {"org.flywaydb:flyway-core": "11.1.0", "g:kept": "2.0"}
+    project = lambda v: (f'<project xmlns="http://maven.apache.org/POM/4.0.0"><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>{v}</version></parent>'
+                         "<dependencies><dependency><groupId>org.flywaydb</groupId><artifactId>flyway-core</artifactId></dependency></dependencies></project>")
+    held = diff({"pom.xml": project("3.5.1")}, {"pom.xml": project("4.0.0")}, Poms(registry)).held()
+    assert [(c.pkg, c.old, c.new) for c in held if c.note.startswith("bom ")] == [("org.flywaydb:flyway-core", ("11.1.0",), ("12.0.0",))]
+
+
+def test_a_bom_with_several_versions_in_a_tree_is_compared_for_each(registry):
+    build = "dependencies {\n    implementation platform('io.netty:netty-bom:%s')\n    implementation platform('io.netty:netty-bom:%s')\n    implementation 'org.flywaydb:flyway-core'\n}\n"
+    registry.poms["io.netty", "netty-bom", "1"] = pom(("org.flywaydb", "flyway-core", "11.0"))
+    registry.poms["io.netty", "netty-bom", "2"] = pom(("org.flywaydb", "flyway-core", "11.5"))
+    registry.poms["io.netty", "netty-bom", "3"] = pom(("org.flywaydb", "flyway-core", "12.0"))
+    held = diff({"build.gradle": build % ("1", "2")}, {"build.gradle": build % ("1", "3")}, Poms(registry)).held()
+    assert [(c.pkg, c.old, c.new) for c in held if c.note.startswith("bom ")] == [("org.flywaydb:flyway-core", ("11.0", "11.5"), ("11.0", "12.0"))]
+
+
+def test_a_block_ends_at_its_closing_brace():
+    build = "checkstyle {\n    toolVersion = '1'\n}\nother {\n}\nversion = '2.0'\nspotless {\n    version = '3'\n}\n"
+    assert declared({"build.gradle": build}).versions == {"tool:checkstyle": {"1"}}
+
+
+def test_a_version_with_a_property_and_a_suffix_is_read():
+    assert declared({"build.gradle": 'dependencies { implementation "g:a:${v}-jre" }\nforce "g:b:${x.y}"\n', "gradle.properties": "v=1.0\n"}).versions == {"g:a": {"1.0-jre"}, "g:b": {"${x.y}"}}

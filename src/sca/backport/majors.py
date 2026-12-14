@@ -20,7 +20,7 @@ from .gradle import diff as jvm_diff
 MANIFESTS = ("package.json", "pyproject.toml", "Pipfile", "requirements*.txt", "constraints*.txt")
 NPM_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
 CLAUSE = re.compile(r"^(>=|<=|===|==|~=|!=|=|<|>|\^|~)?v?(\d[\w.+\-*]*|\*|[xX])?$")
-REQUIREMENT = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*([=<>~!].*?)\s*(?:;|#|\\|\s--|$)")
+REQUIREMENT = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*([=<>~!].*?)?\s*(?:;|#|\\|\s--|$)")
 PY_REQUIREMENT = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(.*)")
 
 
@@ -36,7 +36,7 @@ def specs(path: str, text: str) -> dict[str, str]:
         elif name.endswith(".txt"):
             for line in text.splitlines():
                 if m := REQUIREMENT.match(line):
-                    out[norm(m.group(1))] = m.group(2)
+                    out[norm(m.group(1))] = m.group(2) or ""
         else:
             table = tomllib.loads(text)
             poetry = (table.get("tool") or {}).get("poetry") or {}

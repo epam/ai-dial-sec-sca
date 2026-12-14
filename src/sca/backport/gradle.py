@@ -8,7 +8,7 @@ import tomllib
 import xml.etree.ElementTree as ET
 from typing import NamedTuple
 
-from .change import Change, Diff, changed, major_of
+from .change import Change, Diff, changed
 
 JVM_FILE = re.compile(r"(^|/)(build\.gradle(\.kts)?|settings\.gradle(\.kts)?|gradle\.properties|libs\.versions\.toml|pom\.xml)$")
 DEPTH = 4  # parent chain and import recursion
@@ -16,8 +16,10 @@ TOOLS = ("jacoco", "checkstyle", "pmd", "spotbugs", "lombok")  # blocks whose ``
 BOM_PLUGINS = {"org.springframework.boot": "org.springframework.boot:spring-boot-dependencies"}
 CONFIGURATION = (r"(?:implementation|api|compileOnly|runtimeOnly|testImplementation|testRuntimeOnly|testCompileOnly|annotationProcessor|"
                  r"testAnnotationProcessor|classpath|developmentOnly|compile|runtime|testCompile|[a-zA-Z]+Implementation|[a-zA-Z]+Api)")
-RE_COORD = re.compile(r"\b" + CONFIGURATION + r"""\s*\(?\s*(?P<bom>(?:enforcedPlatform|platform)\s*\(\s*)?['"]([\w.\-]+):([\w.\-]+)(?::([^'":\s)]+))?(?::[\w\-.]+)?['"]""")
-RE_VCOORD = re.compile(r"""['"]([\w.\-]+):([\w.\-]+):(\d[^'":\s)]*|\$\{?\w+\}?[^'":\s)]*)(?::[\w\-.]+)?['"]""")  # a versioned coordinate anywhere: force, strictly, constraints
+RE_COORD = re.compile(r"\b" + CONFIGURATION + r"""\s*\(?\s*(?P<bom>(?:enforcedPlatform|platform)\s*\(\s*)?['"]([\w.\-]+):([\w.\-]+)(?::((?:[\w.+\-]|\$\{[^}'\"]+\}|\$\w+)+))?(?::[\w\-.]+)?['"]""")
+RE_VCOORD = re.compile(r"""['"]([\w.\-]+):([\w.\-]+):((?:[\w.+\-]|\$\{[^}'\"]+\}|\$\w+)+)(?::[\w\-.]+)?['"]""")  # a versioned coordinate anywhere: force, strictly, constraints
+RE_MAVEN_BOM = re.compile(r"""\bmavenBom\s*\(?\s*['"]([\w.\-]+):([\w.\-]+):""")  # io.spring.dependency-management
+RE_CATALOG_BOM = re.compile(r"\b(?:enforcedPlatform|platform)\s*\(\s*([A-Za-z]\w*(?:\.\w+)+)")  # platform(libs.some.bom)
 RE_PLUGIN = re.compile(r"""\bid\s*\(?\s*['"]([\w.\-]+)['"]\s*\)?\s*version\s*\(?\s*['"]([^'"]+)['"]""")
 RE_TOOL = re.compile(r"""^\s*(toolVersion|version)\s*=\s*['"]([^'"]+)['"]""")
 RE_BLOCK = re.compile(r"^(\w+)\s*\{")
@@ -35,7 +37,7 @@ def subst(text: str | None, props: dict[str, str]) -> str | None:
     return RE_SUB.sub(lambda m: props.get(m.group(1) or m.group(2), m.group(0)), text) if text else text
 
 
-def parse_gradle(files: dict[str, str], out: Declared) -> None:
+def parse_gradle(files: dict[str, str], out: Declared, aliases: dict[str, str]) -> None:
     props = {}
     for path, text in files.items():
         if path.endswith("gradle.properties"):
@@ -52,6 +54,8 @@ def parse_gradle(files: dict[str, str], out: Declared) -> None:
         for line in text.splitlines():
             if m := RE_BLOCK.match(line):
                 block = m.group(1)
+            elif line.startswith("}"):
+                block = ""
             if m := RE_PLUGIN.search(line):
                 add(f"plugin:{m.group(1)}", subst(m.group(2), props))
                 if m.group(1) in BOM_PLUGINS:
@@ -60,6 +64,11 @@ def parse_gradle(files: dict[str, str], out: Declared) -> None:
                 add(f"tool:{m.group(1)}", subst(m.group(2), props))
             elif (m := RE_TOOL.match(line)) and block in TOOLS:
                 add(f"tool:{block}", subst(m.group(2), props))
+            if m := RE_MAVEN_BOM.search(line):
+                out.boms.add(f"{m.group(1)}:{m.group(2)}")
+            for m in RE_CATALOG_BOM.finditer(line):
+                if m.group(1) in aliases:
+                    out.boms.add(aliases[m.group(1)])
             seen = set()
             for m in RE_COORD.finditer(line):
                 group, artifact, version = m.group(2, 3, 4)
@@ -72,7 +81,8 @@ def parse_gradle(files: dict[str, str], out: Declared) -> None:
                     add(f"{m.group(1)}:{m.group(2)}", subst(m.group(3), props))
 
 
-def parse_catalog(text: str, out: Declared) -> None:
+def parse_catalog(name: str, text: str, out: Declared, aliases: dict[str, str]) -> None:
+    """Versions of a catalog ``name`` (``libs`` for ``libs.versions.toml``); ``aliases`` maps ``libs.some.alias`` to the key."""
     table = tomllib.loads(text)
     versions = table.get("versions", {})
 
@@ -81,12 +91,17 @@ def parse_catalog(text: str, out: Declared) -> None:
             return (value.get("ref") and versions.get(value["ref"])) or value.get("require") or value.get("strictly") or value.get("prefer")
         return value if isinstance(value, str) else None
 
-    for lib in (table.get("libraries") or {}).values():
+    dotted = lambda alias: re.sub(r"[-_]", ".", alias)
+    for alias, lib in (table.get("libraries") or {}).items():
         if isinstance(lib, dict):
-            out.versions.setdefault(lib.get("module") or f"{lib.get('group')}:{lib.get('name')}", set()).add(resolve(lib.get("version")) if "version" in lib else None)
-    for plugin in (table.get("plugins") or {}).values():
+            key = lib.get("module") or f"{lib.get('group')}:{lib.get('name')}"
+            out.versions.setdefault(key, set()).add(resolve(lib.get("version")) if "version" in lib else None)
+            aliases[f"{name}.{dotted(alias)}"] = key
+    for alias, plugin in (table.get("plugins") or {}).items():
         if isinstance(plugin, dict) and "id" in plugin:
             out.versions.setdefault(f"plugin:{plugin['id']}", set()).add(resolve(plugin.get("version")))
+            if plugin["id"] in BOM_PLUGINS:
+                out.boms.add(f"plugin:{plugin['id']}")
 
 
 def parse_xml(text: str) -> ET.Element:
@@ -115,16 +130,16 @@ def parse_pom(text: str, out: Declared) -> None:
 
 
 def declared(files: dict[str, str]) -> Declared:
-    out = Declared({}, set())
+    out, aliases = Declared({}, set()), {}
     for path, text in files.items():
         try:
-            if path.endswith("libs.versions.toml"):
-                parse_catalog(text, out)
+            if path.endswith(".versions.toml"):
+                parse_catalog(path.rsplit("/", 1)[-1].removesuffix(".versions.toml"), text, out, aliases)
             elif path.endswith("pom.xml"):
                 parse_pom(text, out)
         except (ValueError, ET.ParseError):
             continue
-    parse_gradle(files, out)
+    parse_gradle(files, out, aliases)
     return out
 
 
@@ -153,12 +168,21 @@ def inherited(poms: Poms, root: ET.Element, depth: int) -> dict[str, str]:
     return {**props, **pom_properties(root)}
 
 
+def entries(poms: Poms, root: ET.Element, depth: int) -> dict[tuple[str, str, str], ET.Element]:
+    """The dependencyManagement entries of a pom, its parent chain's first, a child's entry replacing the parent's."""
+    parent = root.find("parent")
+    out = entries(poms, poms.get(*coordinate(parent)), depth + 1) if parent is not None and depth < DEPTH else {}
+    for dep in root.findall("dependencyManagement/dependencies/dependency"):
+        out[dep.findtext("groupId") or "", dep.findtext("artifactId") or "", dep.findtext("scope") or ""] = dep
+    return out
+
+
 def managed(poms: Poms, group: str, artifact: str, version: str, depth: int = 0) -> dict[str, str]:
-    """``group:artifact`` -> the version a BOM manages (own entries and the import-scope poms below it)."""
+    """``group:artifact`` -> the version a BOM manages (inherited and own entries, the import-scope poms below it)."""
     root = poms.get(group, artifact, version)
     props = inherited(poms, root, depth)
     out = {}
-    for dep in root.findall("dependencyManagement/dependencies/dependency"):
+    for dep in entries(poms, root, depth).values():
         dep_group, dep_artifact, dep_version = (subst(dep.findtext(name) or "", props) for name in ("groupId", "artifactId", "version"))
         if dep.findtext("scope") == "import" and dep.findtext("type") == "pom":
             if depth < DEPTH:
@@ -175,23 +199,27 @@ def bom_coordinate(key: str) -> tuple[str, str]:
 
 
 def bom_changes(before: Declared, after: Declared, poms: Poms) -> list[Change]:
-    """A changed BOM: the coordinates the repo declares without a version are compared at their managed versions."""
+    """A changed BOM: the coordinates the repo declares without a version are compared at their managed versions
+    (every version the BOM has in either tree)."""
     direct = {k for k, v in after.versions.items() if None in v and not k.startswith(("plugin:", "tool:", "parent:"))}
     out = []
     for key in sorted(before.boms | after.boms):
         old, new = before.versions.get(key, set()) - {None}, after.versions.get(key, set()) - {None}
-        if old == new or len(old) != 1 or len(new) != 1:
+        if old == new or not old or not new:
             continue
         group, artifact = bom_coordinate(key)
         try:
-            managed_old, managed_new = managed(poms, group, artifact, *old), managed(poms, group, artifact, *new)
+            managed_old = [managed(poms, group, artifact, v) for v in sorted(old)]
+            managed_new = [managed(poms, group, artifact, v) for v in sorted(new)]
         except (LookupError, ET.ParseError):
-            out.append(Change(key, tuple(old), tuple(new), True, "bom unreadable"))
+            out.append(Change(key, tuple(sorted(old)), tuple(sorted(new)), True, "bom unreadable"))
             continue
-        for name in sorted(direct & managed_old.keys() & managed_new.keys()):
-            a, b = major_of(managed_old[name]), major_of(managed_new[name])
-            if managed_old[name] != managed_new[name] and None not in (a, b) and a != b:
-                out.append(Change(name, (managed_old[name],), (managed_new[name],), True, f"bom {group}:{artifact}"))
+        for name in sorted(direct):
+            old_versions, new_versions = {m[name] for m in managed_old if name in m}, {m[name] for m in managed_new if name in m}
+            if old_versions and new_versions and old_versions != new_versions:
+                change = changed(name, old_versions, new_versions, f"bom {group}:{artifact}")
+                if change.major and change.note != "unparsable":
+                    out.append(change)
     return out
 
 
