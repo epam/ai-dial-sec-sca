@@ -18,6 +18,7 @@ COMMANDS = {
     "import": ("sca.imports.cli", "convert the report of another scanner (import snyk)"),
     "java": ("sca.java", "choose the JDK that runs the Gradle wrapper of a checkout"),
     "tools": ("sca.tools.cli", "install the tools of the scan (tools install)"),
+    "backport": ("sca.backport.cli", "security backport to the release lines (evaluate, run, publish, summary)"),
 }
 
 
