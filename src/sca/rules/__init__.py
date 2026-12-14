@@ -1,4 +1,4 @@
-"""The rules the SCA scan engine and the fix planner share: the package key, the
+"""The rules the SCA scan engine and the report model share: the package key, the
 version order, the upgrade target and the fixed-in-development state of a record.
 One implementation of each. Standard library only; no side effects on import.
 """

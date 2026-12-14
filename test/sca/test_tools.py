@@ -219,7 +219,7 @@ def test_another_platform_is_an_error(monkeypatch, system, machine) -> None:
         tools_cli.current_platform()
 
 
-@pytest.mark.parametrize("command", ["targets", "osv", "merge", "plan", "tools"])
+@pytest.mark.parametrize("command", ["targets", "osv", "merge", "tools"])
 def test_a_command_shows_its_own_program_name(command, capsys) -> None:
     with pytest.raises(SystemExit) as stop:
         cli.main([command, "--help"])

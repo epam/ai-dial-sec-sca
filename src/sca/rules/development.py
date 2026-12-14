@@ -2,7 +2,7 @@
 
 What the development version's data says about a record of a release version: fixed,
 removed, open, or incomplete when development was not scanned where the record
-lives. The one definition; the planner and the scan engine both use it.
+lives. The one definition; the scan engine uses it.
 """
 
 from __future__ import annotations
