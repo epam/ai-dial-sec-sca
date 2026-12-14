@@ -31,6 +31,63 @@ def test_update_refs_lease_rejects_a_stale_oid():
     assert fake.refs["heads/sca-backport/release-1.0"] == second
 
 
+ZERO = "0" * 40
+
+
+def test_update_refs_zero_oid_creates_and_a_move_needs_a_fast_forward_or_force():
+    fake, api = world()
+    first = fake.add_commit("one", [])
+    second = fake.add_commit("two", [first])
+    other = fake.add_commit("other", [])  # not a descendant of first
+    api.graphql(UPDATE, refs(ZERO, first))
+    assert fake.refs["heads/sca-backport/release-1.0"] == first
+    with pytest.raises(GitHubError, match="Expected"):
+        api.graphql(UPDATE, refs(ZERO, second))  # the ref exists: create refused
+    with pytest.raises(GitHubError, match="fast-forward"):
+        api.graphql(UPDATE, refs(first, other))
+    assert fake.refs["heads/sca-backport/release-1.0"] == first
+    forced = refs(first, other)
+    forced["input"]["refUpdates"][0]["force"] = True
+    api.graphql(UPDATE, forced)
+    assert fake.refs["heads/sca-backport/release-1.0"] == other
+
+
+def test_a_lease_failure_keeps_the_graphql_errors():
+    fake, api = world()
+    first = fake.add_commit("one", [])
+    with pytest.raises(GitHubError) as error:
+        api.graphql(UPDATE, refs(first, first))
+    assert error.value.errors[0]["path"] == ["updateRefs"]
+
+
+def test_duplicate_pr_is_the_github_validation_error():
+    fake, api = world()
+    pull = {"title": "t", "head": "b", "base": "release-1.0"}
+    api.request("POST", f"{REPO}/pulls", pull)
+    with pytest.raises(GitHubError, match="Validation Failed") as error:
+        api.request("POST", f"{REPO}/pulls", pull)
+    assert error.value.status == 422 and "already exists for example:b" in error.value.errors[0]["message"]
+
+
+def test_pulls_filter_by_state_and_come_newest_first():
+    fake, api = world()
+    for state in ("closed", "open", "closed"):
+        fake.prs.append({"number": len(fake.prs) + 1, "state": state, "head": {"ref": "b"}})
+    numbers = lambda query: [p["number"] for p in api.pages(f"{REPO}/pulls?{query}")]
+    assert numbers("head=o:b") == [2] and numbers("state=all&head=o:b") == [3, 2, 1] and numbers("state=closed") == [3, 1]
+
+
+def test_commit_shapes_follow_github():
+    fake, api = world()
+    sha = fake.add_commit("msg", [], author="Ann", login="ann[bot]")
+    git = api.get(f"{REPO}/git/commits/{sha}")
+    assert git["author"]["name"] == "Ann" and git["message"] == "msg" and "login" not in git["author"]
+    rest = api.get(f"{REPO}/commits/{sha}")
+    assert rest["author"] == {"login": "ann[bot]"} and rest["commit"]["author"]["name"] == "Ann"
+    created = api.request("POST", f"{REPO}/git/commits", {"message": "m", "tree": "t", "parents": [], "author": {"name": "bot", "email": "e", "date": "d"}})
+    assert fake.commits[created["sha"]]["author"]["name"] == "bot"
+
+
 def test_existing_ref_and_existing_pr_are_422():
     fake, api = world()
     sha = fake.add_commit("one", [])

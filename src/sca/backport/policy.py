@@ -12,7 +12,7 @@ from typing import Any
 
 PATH = ".github/sca-backport.toml"
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
-DEFAULT_REGISTRIES = ("registry.npmjs.org", "pypi.org", "files.pythonhosted.org")
+DEFAULT_REGISTRIES = ("files.pythonhosted.org", "pypi.org", "registry.npmjs.org")  # sorted: the hashed form
 TOOLCHAIN = ("node", "python", "java")
 LINE = re.compile(r"[0-9]+\.[0-9]+")
 
@@ -54,11 +54,11 @@ class Policy:
             },
         }
 
-    def line_code(self, line: str, today: date) -> str | None:
-        """``line: eol`` or ``line: excluded`` when the policy takes ``line`` out of the
-        window (an eol line is still in the window on its eol day)."""
+    def line_code(self, line: str, today: date, requested: Iterable[str] | None = None) -> str | None:
+        """``line: eol`` or ``line: excluded`` when the policy, or the ``lines`` input (``requested``),
+        takes ``line`` out of the window (an eol line is still in the window on its eol day)."""
         entry = self.lines.get(line, LinePolicy())
-        if entry.exclude:
+        if entry.exclude or (requested is not None and line not in requested):
             return "line: excluded"
         return "line: eol" if entry.eol and today > entry.eol else None
 
@@ -66,11 +66,7 @@ class Policy:
         """The lines of the window that stay: not past eol, not excluded, and (the ``lines``
         input) only those requested; the input never extends the window."""
         wanted = None if requested is None else set(requested)
-        return [
-            line
-            for line in window
-            if self.line_code(line, today) is None and (wanted is None or line in wanted)
-        ]
+        return [line for line in window if self.line_code(line, today, wanted) is None]
 
 
 def typed(table: Mapping[str, Any], key: str, kind: type, where: str, default: Any) -> Any:
@@ -111,7 +107,7 @@ def parse(text: str) -> Policy:
     schedule = typed(table, "schedule", str, "", "mon")
     if schedule not in WEEKDAYS:
         raise PolicyError(f"schedule: expected one of {', '.join(WEEKDAYS)}, got {schedule!r}")
-    registries = typed(table, "allowed_registries", list, "", list(DEFAULT_REGISTRIES))
+    registries = typed(table, "allowed_registries", list, "", [])
     if not all(isinstance(host, str) and host for host in registries):
         raise PolicyError(f"allowed_registries: expected a list of host names, got {registries!r}")
     lines = typed(table, "lines", dict, "", {})
@@ -122,6 +118,6 @@ def parse(text: str) -> Policy:
         dry_run=typed(table, "dry_run", bool, "", False),
         assist=typed(table, "assist", bool, "", False),
         schedule=schedule,
-        allowed_registries=tuple(registries),
+        allowed_registries=tuple(sorted({*DEFAULT_REGISTRIES, *registries})),  # RK2: "add per repo"
         lines={line: parse_line(line, entry) for line, entry in lines.items()},
     )

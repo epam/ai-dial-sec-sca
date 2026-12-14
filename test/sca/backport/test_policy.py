@@ -33,7 +33,7 @@ def test_defaults():
 def test_full():
     policy = parse(FULL)
     assert (policy.enabled, policy.dry_run, policy.assist, policy.schedule) == (True, True, True, "fri")
-    assert policy.allowed_registries == ("pypi.org", "download.pytorch.org")
+    assert policy.allowed_registries == ("download.pytorch.org", "files.pythonhosted.org", "pypi.org", "registry.npmjs.org")  # defaults + given, deduped, sorted
     assert policy.lines["0.3"].eol == date(2026, 6, 30) and policy.lines["0.3"].toolchain["java"] == "21"
     assert policy.lines["0.2"].exclude and policy.lines["0.2"].eol is None
 
@@ -69,7 +69,7 @@ def test_hashed_policy_has_the_repo_fields_and_only_the_entry_of_the_line():
     hashed = policy.hashed("0.3")
     assert hashed == {
         "enabled": True, "dry_run": True, "assist": True, "schedule": "fri",
-        "allowed_registries": ["download.pytorch.org", "pypi.org"],
+        "allowed_registries": ["download.pytorch.org", "files.pythonhosted.org", "pypi.org", "registry.npmjs.org"],
         "line": {"eol": "2026-06-30", "exclude": False, "toolchain": {"java": "21", "node": "22", "python": "3.12"}},
     }
     assert policy.hashed("0.2")["line"] == {"eol": None, "exclude": True, "toolchain": {}}
@@ -88,3 +88,15 @@ def test_window_narrowing():
     assert policy.narrow(["0.4", "0.3"], date(2026, 6, 1)) == ["0.4", "0.3"]
     assert policy.narrow(["0.4", "0.3"], date(2026, 6, 1), ["0.3"]) == ["0.3"]
     assert policy.narrow(["0.4", "0.3"], date(2026, 6, 1), ["0.3", "0.1"]) == ["0.3"]  # never an extension
+
+
+def test_allowed_registries_add_to_the_defaults_deduped():
+    assert parse('allowed_registries = ["b.example", "pypi.org", "b.example"]').allowed_registries == (
+        "b.example", "files.pythonhosted.org", "pypi.org", "registry.npmjs.org")
+
+
+def test_the_lines_input_excludes_what_it_leaves_out():
+    policy = parse("")
+    today = date(2026, 12, 14)
+    assert policy.line_code("1.2", today, ["1.3"]) == "line: excluded"
+    assert policy.line_code("1.2", today, ["1.2"]) is None and policy.line_code("1.2", today) is None

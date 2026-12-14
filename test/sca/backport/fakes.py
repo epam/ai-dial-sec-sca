@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 from sca.backport.ghapi import Response
 
 PER_PAGE = 30
+ZERO = "0" * 40
 
 
 def sha(*parts: object) -> str:
@@ -43,8 +44,10 @@ class FakeGitHub:
     def inject(self, match: str, *failures: int | tuple[int, Mapping[str, str]]) -> None:
         self.injected.append((match, list(failures)))
 
-    def add_commit(self, message: str, parents: list[str], tree: str = "", author: str = "dev") -> str:
-        commit = {"tree": tree, "parents": parents, "message": message, "author": author}
+    def add_commit(self, message: str, parents: list[str], tree: str = "", author: str = "dev", login: str | None = None) -> str:
+        """``author`` is the git author name; ``login`` the GitHub user it maps to (default: the name)."""
+        commit = {"tree": tree, "parents": parents, "message": message,
+                  "author": {"name": author, "email": f"{author}@example.com", "date": "2026-12-01T00:00:00Z"}, "login": login or author}
         self.commits[digest := sha(commit)] = commit
         return digest
 
@@ -90,19 +93,32 @@ class FakeGitHub:
             self.trees[digest := sha(payload)] = payload
             return reply({"sha": digest}, 201)
         if method == "POST" and path == "git/commits":
-            digest = self.add_commit(payload["message"], payload["parents"], payload["tree"])
+            author = payload.get("author", {})
+            digest = self.add_commit(payload["message"], payload["parents"], payload["tree"], author.get("name", "dev"))
             return reply({"sha": digest}, 201)
-        if method == "GET" and (m := re.fullmatch(r"(?:git/)?commits/([0-9a-f]+)", path)):
-            return reply({"sha": m[1], **self.commits[m[1]]}) if m[1] in self.commits else missing()
+        if method == "GET" and (m := re.fullmatch(r"git/commits/([0-9a-f]+)", path)):
+            if m[1] not in self.commits:
+                return missing()
+            commit = self.commits[m[1]]
+            return reply({"sha": m[1], "tree": {"sha": commit["tree"]}, "parents": [{"sha": p} for p in commit["parents"]],
+                          "message": commit["message"], "author": commit["author"]})
+        if method == "GET" and (m := re.fullmatch(r"commits/([0-9a-f]+)", path)):
+            if m[1] not in self.commits:
+                return missing()
+            commit = self.commits[m[1]]
+            return reply({"sha": m[1], "parents": [{"sha": p} for p in commit["parents"]], "author": {"login": commit["login"]},
+                          "commit": {"message": commit["message"], "author": commit["author"]}})
         if method == "GET" and (m := re.fullmatch(r"compare/(.+)\.\.\.(.+)", path)):
             return reply(self.compare(m[1], m[2]))
         if method == "GET" and path == "pulls":
             head = query.get("head", "").split(":")[-1]
-            found = [p for p in self.prs if not head or p["head"]["ref"] == head]
-            return paged(found, query, url)
+            state = query.get("state", "open")
+            found = [p for p in self.prs if (not head or p["head"]["ref"] == head) and state in ("all", p["state"])]
+            return paged(sorted(found, key=lambda p: -p["number"]), query, url)  # newest first
         if method == "POST" and path == "pulls":
             if any(p["head"]["ref"] == payload["head"] and p["state"] == "open" for p in self.prs):
-                return reply({"message": "A pull request already exists"}, 422)
+                message = f"A pull request already exists for {self.repo.split('/')[0]}:{payload['head']}."
+                return reply({"message": "Validation Failed", "errors": [{"resource": "PullRequest", "code": "custom", "message": message}]}, 422)
             pr = {"number": len(self.prs) + 1, "state": "open", "draft": payload.get("draft", False),
                   "title": payload["title"], "body": payload.get("body", ""),
                   "head": {"ref": payload["head"]}, "base": {"ref": payload["base"]}}
@@ -134,12 +150,16 @@ class FakeGitHub:
                 "commits": [{"sha": sha_, "parents": [{"sha": p} for p in self.commits[sha_]["parents"]]} for sha_ in ahead]}
 
     def graphql(self, payload: dict) -> dict:
-        """``updateRefs``: every update needs the ref at its ``beforeOid`` (the lease)."""
+        """``updateRefs``: every update needs the ref at its ``beforeOid`` (the lease; all zeros = the ref
+        must not exist yet) and, unless ``force``, must move it forward (a fast-forward)."""
         updates = payload["variables"]["input"]["refUpdates"]
         for update in updates:
             name = update["name"].removeprefix("refs/")
-            if self.refs.get(name) != update["beforeOid"]:
-                return {"data": None, "errors": [{"message": f"Expected {update['beforeOid']} but ref {name} is {self.refs.get(name)}"}]}
+            current = self.refs.get(name)
+            if (None if update["beforeOid"] == ZERO else update["beforeOid"]) != current:
+                return {"data": None, "errors": [{"path": ["updateRefs"], "message": f"Expected {update['beforeOid']} but ref {name} is {current}"}]}
+            if current and not update.get("force") and current not in self.ancestors(update["afterOid"]):
+                return {"data": None, "errors": [{"path": ["updateRefs"], "message": f"Ref {name} is not a fast-forward"}]}
         for update in updates:
             self.refs[update["name"].removeprefix("refs/")] = update["afterOid"]
         return {"data": {"updateRefs": {"clientMutationId": None}}}
