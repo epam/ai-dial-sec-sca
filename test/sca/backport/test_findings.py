@@ -1,0 +1,62 @@
+import json
+from datetime import timedelta
+from pathlib import Path
+
+from worlds import NOW, REPO, World, report, vuln
+
+from sca.backport import findings
+from sca.backport.ghapi import GitHub
+
+GOLDEN = Path(__file__).resolve().parents[1] / "golden"
+
+
+def fetch(w, hours=48):
+    return findings.fetch(GitHub("t", w.fake), REPO, "sca-scan.yml", "sca-report", timedelta(hours=hours), NOW)
+
+
+def test_the_artifact_is_downloaded_without_the_token_and_the_line_records_are_read():
+    w = World(vulns=(vuln("CVE-1", severity="CRITICAL"), vuln("CVE-2", cls="os", fixed="1.2", pkg="openssl"),
+                     vuln("CVE-3", severity="LOW"), vuln("CVE-4", accepted={"until": "2099-01-01"}),
+                     vuln("CVE-5", fixed="", upgrades=[{"installed": "1", "target": None, "reason": "needs_major"}])))
+    found = fetch(w)
+    assert (found.state, found.run_id) == ("ok", 7) and w.fake.signed_headers == [{}]
+    line = found.line("1.2")
+    assert line.version == "1.2.3"
+    assert {r.id for r in line.records} == {"CVE-1", "CVE-2", "CVE-4", "CVE-5"}  # LOW has no SLA days
+    assert line.fixable() == ["CVE-1", "CVE-2"] and line.fixable("lang") == ["CVE-1"]
+    assert found.line("1.9") is None
+
+
+def test_stale_and_missing():
+    w = World()
+    assert fetch(w, hours=0).state == "stale" and fetch(w, hours=0).line("1.2") is None
+    w.fake.runs = []
+    assert fetch(w).state == "missing"
+    w.set_report()
+    w.fake.run_artifacts[7] = []
+    assert fetch(w).state == "missing"
+    w.fake.run_artifacts[7] = [{"name": "sca-report", "files": {"report.json": json.dumps(report(schema=3))}}]
+    assert fetch(w).state == "missing"
+
+
+def test_a_line_takes_the_newest_ok_release_version_only():
+    w = World()
+    data = report(("1.2.4", [vuln("CVE-1")]), ("1.2.3", [vuln("CVE-9")]), ("1.2.5-rc.1", [vuln("CVE-8")]))
+    data["versions"][2]["kind"] = "candidate"
+    data["versions"][0]["status"] = "failed"
+    w.fake.run_artifacts[7] = [{"name": "sca-report", "files": {"report.json": json.dumps(data)}}]
+    assert fetch(w).line("1.2").version == "1.2.3"
+
+
+def test_image_digests_of_the_version_targets():
+    data = json.loads((GOLDEN / "report_scan_tag.json").read_text())
+    data["targets"][0].update(id="image-1", kind="image", image="ghcr.io/o/app", image_digest="sha256:abc")
+    data["versions"][0]["targets"] = ["image-1"]
+    assert findings.line_findings(data, data["versions"][0]).images == {"ghcr.io/o/app": "sha256:abc"}
+
+
+def test_golden_report_records_parse():
+    data = json.loads((GOLDEN / "report.json").read_text())
+    for version in data["versions"]:
+        line = findings.line_findings(data, version)
+        assert all(r.severity in findings.SEVERITIES for r in line.records)

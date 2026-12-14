@@ -1,0 +1,78 @@
+"""A repo world for the evaluate tests: release lines, a development branch, a scan artifact."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+
+from fakes import FakeGitHub
+
+from sca.backport import evaluate, findings
+from sca.backport.ghapi import GitHub
+from sca.backport.policy import WEEKDAYS, parse
+
+REPO = "example/repo"
+NOW = datetime(2026, 12, 14, 12, tzinfo=UTC)
+TODAY = WEEKDAYS[NOW.weekday()]
+OTHER_DAY = WEEKDAYS[(NOW.weekday() + 1) % 7]
+BOT = "app[bot]"
+
+
+def vuln(id_, severity="HIGH", fixed="2.0.0", cls="lang", pkg="lodash", accepted=None, upgrades=None):
+    upgrades = [{"installed": "1.0.0", "target": fixed or None, "reason": None}] if upgrades is None else upgrades
+    return {"id": id_, "pkg": pkg, "class": cls, "severity": severity, "fixed": fixed, "accepted": accepted, "upgrades": upgrades}
+
+
+def report(*versions, schema=4):
+    return {"schema_version": schema, "targets": [], "versions": [
+        {"ref": ref, "kind": "release", "status": "ok", "targets": [], "vulns": vulns} for ref, vulns in versions]}
+
+
+class World:
+    def __init__(self, lines=("1.2",), vulns=None, report_age=timedelta(hours=1)):
+        vulns = vulns or (vuln("CVE-1"),)
+        self.fake = FakeGitHub(REPO)
+        self.root = self.fake.add_commit("root", [])
+        self.base = {}
+        for line in lines:
+            self.base[line] = self.fake.add_commit(f"base {line}", [self.root])
+            self.fake.refs[f"heads/release-{line}"] = self.base[line]
+        self.dev = self.fake.add_commit("dev", [self.root])
+        self.fake.refs["heads/development"] = self.dev
+        self.set_report(*[(f"{line}.3", list(vulns)) for line in lines], age=report_age)
+
+    def set_report(self, *versions, age=timedelta(hours=1)):
+        self.fake.runs = [{"id": 7, "conclusion": "success", "updated_at": (NOW - age).isoformat()}]
+        self.fake.run_artifacts[7] = [{"name": "sca-report", "files": {"report.json": json.dumps(report(*versions))}}]
+
+    def dev_commit(self, files=("package.json",), message="bump"):
+        self.dev = self.fake.add_commit(message, [self.dev], files=list(files))
+        self.fake.refs["heads/development"] = self.dev
+        return self.dev
+
+    def branch(self, line, message="pick\n\n(cherry picked from commit " + "a" * 40 + ")", author=BOT):
+        head = self.fake.add_commit(message, [self.base[line]], author=author, date=(NOW - timedelta(hours=1)).isoformat())
+        self.fake.refs[f"heads/sca-backport/release-{line}"] = head
+        return head
+
+    def pr(self, line, body="no marker", state="open", labels=(), merged=False, head=None):
+        number = len(self.fake.prs) + 1
+        self.fake.prs.append({"number": number, "state": state, "body": body, "labels": [{"name": n} for n in labels],
+                              "merged_at": "2026-12-01T00:00:00Z" if merged else None,
+                              "head": {"ref": f"sca-backport/release-{line}", "sha": head or self.fake.refs.get(f"heads/sca-backport/release-{line}")},
+                              "base": {"ref": f"release-{line}"}})
+
+    def run(self, policy="", **kwargs):
+        gh = GitHub("t", self.fake)
+        params = {"gh": gh, "repo": REPO, "policy": parse("enabled = true\n" + policy),
+                  "findings": findings.fetch(gh, REPO, "sca-scan.yml", "sca-report", timedelta(hours=48), NOW),
+                  "app_slug": "app", "dev_branch": "development", "dev_sha": self.dev, "now": NOW, "ci_stale": timedelta(hours=24)}
+        return {r.line: r for r in evaluate.evaluate(evaluate.Run(**{**params, **kwargs}))}
+
+    def marker(self, line, ids=("CVE-1",), level=0, held=(), **over):
+        """A marker body that matches the current need of ``line`` (as written by the previous run)."""
+        first = self.run(f'schedule = "{TODAY}"')[line]
+        m = {"v": 2, "hash": first.need["hash"], "tier_key": first.tier_key, "base_sha": self.base[line],
+             "findings_source": "artifact", "level": level, "codes": [], "leftovers": [], "leftovers_more": 0,
+             "fixable_ids": list(ids), "held": list(held), **over}
+        return f"body\n\n<!-- sca-backport: {json.dumps(m)} -->"

@@ -38,10 +38,20 @@ class GitHubError(Exception):
         self.status, self.errors = status, errors or []
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Redirects are answered as they are: ``GitHub.send`` follows them without the token."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
 def urllib_transport(method: str, url: str, headers: Mapping[str, str], body: bytes | None) -> Response:
     request = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with OPENER.open(request, timeout=60) as response:
             return Response(response.status, response.read(), {k.lower(): v for k, v in response.headers.items()})
     except urllib.error.HTTPError as error:
         return Response(error.code, error.read(), {k.lower(): v for k, v in error.headers.items()})
@@ -97,13 +107,16 @@ class GitHub:
         }
 
     def send(self, method: str, url: str, payload: Any = None) -> Response:
-        """One call; a rate limit (429, or such a 403) is retried with backoff, at most ``RETRIES`` times."""
+        """One call; a rate limit (429, or such a 403) is retried with backoff, at most ``RETRIES`` times;
+        a GET redirect (an artifact download) is followed without the token."""
         body = None if payload is None else json.dumps(payload).encode()
         for retry in range(RETRIES + 1):
             response = self.transport(method, url, self.headers, body)
             if not rate_limited(response) or retry == RETRIES:
                 break
             self.sleep(wait_of(response, retry, time.time()))
+        if response.status in (301, 302, 307) and method == "GET" and "location" in response.headers:
+            response = self.transport("GET", response.headers["location"], {}, None)  # signed URL: no token
         if response.status >= 400:
             message, errors = parse_error(response)
             raise GitHubError(response.status, message, url, errors)
