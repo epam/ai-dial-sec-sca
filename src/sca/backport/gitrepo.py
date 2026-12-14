@@ -1,0 +1,53 @@
+"""A working clone driven by real ``git``: first-parent walks, patch-ids, trailers."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+from .candidates import named
+
+ENV = {**os.environ, "GIT_COMMITTER_NAME": "sca-backport", "GIT_COMMITTER_EMAIL": "sca-backport@users.noreply.github.com",
+       "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true"}
+CONFIG = ["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", "-c", "core.safecrlf=false"]
+
+
+class Git:
+    def __init__(self, path: Path | str) -> None:
+        self.path = Path(path)
+
+    def raw(self, *args: str, input: bytes | None = None, check: bool = True) -> subprocess.CompletedProcess:
+        done = subprocess.run(["git", *CONFIG, *args], cwd=self.path, env=ENV, input=input, capture_output=True, check=False)
+        if check and done.returncode:
+            raise RuntimeError(f"git {' '.join(args)}: {done.stderr.decode('utf-8', 'replace')[-500:]}")
+        return done
+
+    def __call__(self, *args: str) -> str:
+        return self.raw(*args).stdout.decode("utf-8", "replace").strip()
+
+    def lines(self, *args: str) -> list[str]:
+        return self(*args).splitlines()
+
+    def show(self, rev: str, path: str) -> str:
+        """The text of ``path`` at ``rev``; empty when the file does not exist there."""
+        done = self.raw("show", f"{rev}:{path}", check=False)
+        return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else ""
+
+
+def clone(url: str, path: Path | str) -> Git:
+    """A full clone without checkout (Base and Dev are fetched by the caller's refs)."""
+    subprocess.run(["git", *CONFIG, "clone", "-q", "--no-checkout", str(url), str(path)], env=ENV, check=True, capture_output=True)
+    return Git(path)
+
+
+def patch_id(g: Git, old: str, new: str) -> str | None:
+    out = g.raw("patch-id", "--stable", input=g.raw("diff", old, new).stdout).stdout.decode().split()
+    return out[0] if out else None
+
+
+def base_history(g: Git, merge_base: str, base: str) -> tuple[set[str], set[str]]:
+    """The patch-ids of the commits in ``merge_base..base`` and the dev shas their messages name in a pick trailer."""
+    log = g.raw("log", "--no-merges", "-p", "--format=commit %H", f"{merge_base}..{base}").stdout
+    ids = {line.split()[0] for line in g.raw("patch-id", "--stable", input=log).stdout.decode().splitlines() if line.strip()}
+    return ids, named([g("log", "--format=%B", f"{merge_base}..{base}")])

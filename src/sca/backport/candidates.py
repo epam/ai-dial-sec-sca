@@ -3,40 +3,16 @@ with Base, judged by paths only (no clone), with the caps of the need hash."""
 
 from __future__ import annotations
 
-import fnmatch
-import posixpath
 import re
 from dataclasses import dataclass
 
+from .files import is_dep
 from .ghapi import GitHub
 
-DEPENDENCY_FILES = (
-    "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
-    "requirements*.txt", "constraints*.txt", "pyproject.toml", "poetry.lock", "uv.lock", "Pipfile",
-    "Pipfile.lock", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
-    "gradle.properties", "libs.versions.toml", "*.lockfile", "gradle-wrapper.properties", "pom.xml",
-)
-LOCKFILES = (
-    "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock",
-    "Pipfile.lock", "*.lockfile",
-)
 MAX_COMMITS = 500  # beyond these the need hash is not used to skip (the clone decides)
 MAX_FILES = 300
 PAGE = 100
 TRAILER = re.compile(r"\((?:cherry picked from commit|dependency part of commit) ([0-9a-f]{40})\)")
-
-
-def matches(path: str, patterns: tuple[str, ...]) -> bool:
-    name = posixpath.basename(path)
-    return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
-
-
-def is_dep(path: str) -> bool:
-    return matches(path, DEPENDENCY_FILES)
-
-
-def is_lock(path: str) -> bool:
-    return matches(path, LOCKFILES)
 
 
 @dataclass(frozen=True)

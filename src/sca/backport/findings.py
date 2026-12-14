@@ -29,6 +29,7 @@ class Record:
     severity: str
     accepted: bool
     fixable: bool
+    fixed: str = ""  # the fixed versions as the report lists them (comma separated)
 
 
 @dataclass(frozen=True)
@@ -68,7 +69,7 @@ def is_fixable(vuln: Mapping) -> bool:
 
 def line_findings(report: Mapping, version: Mapping) -> LineFindings:
     records = tuple(
-        Record(v["id"], v.get("pkg_key") or norm(v["pkg"]), v["class"], v["severity"], bool(v.get("accepted")), is_fixable(v))
+        Record(v["id"], v.get("pkg_key") or norm(v["pkg"]), v["class"], v["severity"], bool(v.get("accepted")), is_fixable(v), v.get("fixed") or "")
         for v in version["vulns"]
         if v["severity"] in SEVERITIES
     )

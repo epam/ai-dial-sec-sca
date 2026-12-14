@@ -1,0 +1,70 @@
+"""Dependency file classes (5.1), the dependency part of a commit and the wrapper rule."""
+
+from __future__ import annotations
+
+import fnmatch
+import posixpath
+from typing import TYPE_CHECKING
+from urllib.parse import urlparse
+
+if TYPE_CHECKING:
+    from .gitrepo import Git
+
+DEPENDENCY_FILES = (
+    "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+    "requirements*.txt", "constraints*.txt", "pyproject.toml", "poetry.lock", "uv.lock", "Pipfile",
+    "Pipfile.lock", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+    "gradle.properties", "libs.versions.toml", "*.lockfile", "gradle-wrapper.properties", "pom.xml",
+)
+LOCKFILES = (
+    "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock",
+    "Pipfile.lock", "*.lockfile",
+)
+PM_CONFIG = (".npmrc", "poetry.toml", "uv.toml")
+WRAPPER_HOST = "services.gradle.org"
+WRAPPER_URL, WRAPPER_SHA = "distributionUrl", "distributionSha256Sum"
+
+
+def matches(path: str, patterns: tuple[str, ...]) -> bool:
+    name = posixpath.basename(path)
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+
+
+def is_dep(path: str) -> bool:
+    """A dependency file; the backport never changes ``.github/``."""
+    return not path.startswith(".github/") and matches(path, DEPENDENCY_FILES)
+
+
+def is_lock(path: str) -> bool:
+    return matches(path, LOCKFILES)
+
+
+def is_pm_config(path: str) -> bool:
+    return matches(path, PM_CONFIG)
+
+
+def properties(text: str) -> dict[str, str]:
+    """``key=value`` lines of a Java properties file (``\\:`` unescaped, comments skipped)."""
+    pairs = (line.split("=", 1) for line in text.splitlines() if "=" in line and not line.lstrip().startswith(("#", "!")))
+    return {k.strip(): v.strip().replace("\\:", ":") for k, v in pairs}
+
+
+def wrapper_ok(before: str, after: str) -> bool:
+    """A wrapper change is applied only when ``distributionUrl`` is on ``services.gradle.org``
+    and ``distributionSha256Sum`` is present and both change together (5.1)."""
+    old, new = properties(before), properties(after)
+    url, sha = new.get(WRAPPER_URL), new.get(WRAPPER_SHA)
+    return bool(url and sha and urlparse(url).hostname == WRAPPER_HOST and url != old.get(WRAPPER_URL) and sha != old.get(WRAPPER_SHA))
+
+
+def restore_non_dependency(g: Git, prev: str) -> None:
+    """Return every changed path that is not a dependency file to its state at ``prev`` (index and tree)."""
+    other = [p for p in g.lines("diff", "--cached", "--name-only", "--no-renames", prev) if not is_dep(p)]
+    if not other:
+        return
+    g("reset", "-q", prev, "--", *other)
+    present = g.lines("ls-tree", "-r", "--name-only", prev, "--", *other)
+    for path in set(other) - set(present):
+        (g.path / path).unlink(missing_ok=True)
+    if present:
+        g("checkout", "-q", "--", *present)

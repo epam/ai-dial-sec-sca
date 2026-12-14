@@ -24,6 +24,7 @@ def test_the_artifact_is_downloaded_without_the_token_and_the_line_records_are_r
     assert line.version == "1.2.3"
     assert {r.id for r in line.records} == {"CVE-1", "CVE-2", "CVE-4", "CVE-5"}  # LOW has no SLA days
     assert line.fixable() == ["CVE-1", "CVE-2"] and line.fixable("lang") == ["CVE-1"]
+    assert {r.id: r.fixed for r in line.records} == {"CVE-1": "2.0.0", "CVE-2": "1.2", "CVE-4": "2.0.0", "CVE-5": ""}
     assert found.line("1.9") is None
 
 
