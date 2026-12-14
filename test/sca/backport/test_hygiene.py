@@ -84,3 +84,31 @@ def test_gradle_properties_keys_must_be_referenced_from_dependencies_or_plugins(
 
 def test_other_dependency_files_have_no_allow_list():
     assert package_ok("requirements.txt", "a==1\n", "a==2\nb==1\n", {}) and package_ok("Pipfile", "x", "y", {})
+
+
+CORE = """configurations.configureEach {
+    resolutionStrategy {
+        force 'com.google.code.gson:gson:2.11.0'
+        eachDependency { details ->
+            details.useVersion('1.75.0')
+        }
+        // keep netty on one version
+        force "io.netty:netty-buffer:${netty_version}"
+        force("a:b:1.0", "c:d:1.0")
+    }
+}
+"""
+
+
+def test_existing_force_pins_may_change_their_version_only():
+    assert gradle_ok(CORE, CORE.replace("gson:2.11.0", "gson:2.12.0").replace('"a:b:1.0", "c:d:1.0"', '"a:b:1.1", "c:d:2.0"'))
+    assert gradle_ok(CORE, CORE.replace("${netty_version}", "4.1.1"))
+    assert not gradle_ok(CORE, CORE.replace("        force 'com.google.code.gson:gson:2.11.0'\n", "        force 'com.google.code.gson:gson:2.11.0'\n        force 'x:y:1'\n"))
+    assert not gradle_ok(CORE, CORE.replace("        force 'com.google.code.gson:gson:2.11.0'\n", ""))
+    assert not gradle_ok(CORE, CORE.replace("gson:2.11.0", "gson:2.12.0").replace("details.useVersion('1.75.0')", "details.useVersion('1.76.0')"))
+    assert not gradle_ok(CORE, CORE.replace("gson:2.11.0", "other:gson:2.12.0"))
+    assert not gradle_ok(CORE, CORE.replace("keep netty", "keep all"))
+
+
+def test_properties_referenced_from_force_pins_count_as_referenced():
+    assert package_ok("gradle.properties", "netty_version=1\n", "netty_version=2\n", {"build.gradle": CORE})

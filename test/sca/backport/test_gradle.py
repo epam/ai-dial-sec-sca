@@ -127,3 +127,7 @@ def test_poms_are_read_once_per_coordinate(registry):
     diff(tree(netty="4.1.100"), tree(netty="4.1.101"), poms)
     diff(tree(netty="4.1.100"), tree(netty="4.1.101"), poms)
     assert len(calls) == 2
+
+
+def test_a_one_line_tool_block_is_a_tool_version():
+    assert declared({"build.gradle": "checkstyle { toolVersion = '10.0' }\n"}).versions == {"tool:checkstyle": {"10.0"}}

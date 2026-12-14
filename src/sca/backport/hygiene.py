@@ -19,6 +19,7 @@ from .gradle import parse_xml
 PACKAGE_JSON = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "overrides", "resolutions")
 CATALOG_TABLES = ("versions", "libraries", "plugins", "bundles")
 GRADLE_BLOCKS = ("dependencies", "plugins")
+FORCE = re.compile(r"^\s*force\b")  # a pin line of ``resolutionStrategy {}``
 GRADLE_FILES = ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
 POM_DECLARATIONS = ("dependencies", "dependencyManagement")
 VERSION_STRING = (re.compile(r"""((?:['"][\w.\-]+:[\w.\-]+):)[^'":\s)]+"""), re.compile(r"""(\bversion\s*\(?\s*['"])[^'"]+"""))
@@ -47,11 +48,11 @@ def load(loader, text: str) -> dict:
     return loader(text) if text.strip() else {}
 
 
-def inside(lines: list[str]) -> list[bool]:
-    """Per line: is it inside a ``dependencies {}`` or ``plugins {}`` block (at any depth)."""
+def inside(lines: list[str], names: tuple[str, ...] = GRADLE_BLOCKS) -> list[bool]:
+    """Per line: is it inside a block of one of ``names`` (at any depth)."""
     stack, flags = [], []
     for line in lines:
-        flags.append(any(name in GRADLE_BLOCKS for name in stack))
+        flags.append(any(name in names for name in stack))
         for match in re.finditer(r"[{}]", line):
             if match.group() == "}":
                 stack and stack.pop()
@@ -70,13 +71,20 @@ def mask(line: str) -> str:
 def referenced(text: str) -> set[str]:
     """Property names used as ``${name}`` or ``$name`` on the lines of ``dependencies {}`` and ``plugins {}`` blocks."""
     lines = text.splitlines()
-    return {a or b for line, flag in zip(lines, inside(lines)) if flag for a, b in REFERENCE.findall(line)}
+    pins = [flag and bool(FORCE.match(line)) for line, flag in zip(lines, inside(lines, ("resolutionStrategy",)))]
+    return {a or b for line, flag, pin in zip(lines, inside(lines), pins) if flag or pin for a, b in REFERENCE.findall(line)}
+
+
+def allowed_lines(lines: list[str]) -> list[bool]:
+    pins = inside(lines, ("resolutionStrategy",))
+    return [a or (b and bool(FORCE.match(line))) for line, a, b in zip(lines, inside(lines), pins)]
 
 
 def gradle_ok(before: str, after: str) -> bool:
-    """Every changed line lies in a dependencies or plugins block and differs only in its version string."""
+    """Every changed line lies in a dependencies or plugins block, or is an existing ``force`` line of a
+    ``resolutionStrategy {}``, and differs only in its version string."""
     old, new = before.splitlines(), after.splitlines()
-    old_inside, new_inside = inside(old), inside(new)
+    old_inside, new_inside = allowed_lines(old), allowed_lines(new)
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
         if tag == "equal":
             continue

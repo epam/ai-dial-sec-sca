@@ -21,6 +21,7 @@ RE_VCOORD = re.compile(r"""['"]([\w.\-]+):([\w.\-]+):(\d[^'":\s)]*|\$\{?\w+\}?[^
 RE_PLUGIN = re.compile(r"""\bid\s*\(?\s*['"]([\w.\-]+)['"]\s*\)?\s*version\s*\(?\s*['"]([^'"]+)['"]""")
 RE_TOOL = re.compile(r"""^\s*(toolVersion|version)\s*=\s*['"]([^'"]+)['"]""")
 RE_BLOCK = re.compile(r"^(\w+)\s*\{")
+RE_TOOL_LINE = re.compile(r"""^(\w+)\s*\{\s*(?:toolVersion|version)\s*=\s*['"]([^'"]+)['"]""")  # ``checkstyle { toolVersion = 'x' }``
 RE_PROP = re.compile(r"""^\s*(?:ext\.)?(\w+)\s*=\s*['"]?([^'"\s]+)['"]?\s*$""")
 RE_SUB = re.compile(r"\$\{([\w.\-]+)\}|\$(\w+)")
 
@@ -55,7 +56,9 @@ def parse_gradle(files: dict[str, str], out: Declared) -> None:
                 add(f"plugin:{m.group(1)}", subst(m.group(2), props))
                 if m.group(1) in BOM_PLUGINS:
                     out.boms.add(f"plugin:{m.group(1)}")
-            if (m := RE_TOOL.match(line)) and block in TOOLS:
+            if (m := RE_TOOL_LINE.match(line)) and m.group(1) in TOOLS:
+                add(f"tool:{m.group(1)}", subst(m.group(2), props))
+            elif (m := RE_TOOL.match(line)) and block in TOOLS:
                 add(f"tool:{block}", subst(m.group(2), props))
             seen = set()
             for m in RE_COORD.finditer(line):
