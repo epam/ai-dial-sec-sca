@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SCA backport.json (draft)",
+  "description": "Draft skeleton, top-level shape only: the result of one backport line (schema 2). The field contents are fixed in a later release.",
+  "type": "object",
+  "required": ["schema", "repo", "line", "base", "dev", "triggers", "priority", "need", "stack", "level", "findings_source", "lanes", "leftovers", "lockfiles", "prediction", "ci", "codes", "branch", "pr", "skipped_inputs"],
+  "properties": {
+    "schema": {"const": 2},
+    "repo": {"type": "string"},
+    "line": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+$"},
+    "base": {"type": "object"},
+    "dev": {"type": "object"},
+    "triggers": {"type": "array", "items": {"enum": ["fixable", "dev-commit", "digest", "hold-expired", "base-moved", "ci-red", "on-demand"]}},
+    "priority": {"enum": ["critical", "routine"]},
+    "need": {"type": "object"},
+    "stack": {"type": "array", "items": {"type": "string"}},
+    "level": {"enum": [0, 2, 3, 4]},
+    "findings_source": {"type": "string"},
+    "lanes": {"type": "object"},
+    "leftovers": {"type": "array", "items": {"type": "object"}},
+    "lockfiles": {"type": "array", "items": {"type": "object"}},
+    "prediction": {"type": "object"},
+    "ci": {"type": "object"},
+    "codes": {"type": "array", "items": {"type": "string"}},
+    "branch": {"type": "object"},
+    "pr": {"type": "object"},
+    "skipped_inputs": {"type": "array", "items": {"type": "object"}}
+  }
+}

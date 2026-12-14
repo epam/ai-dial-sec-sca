@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SCA backport PR marker (draft)",
+  "description": "Draft skeleton, top-level shape only: the JSON of the `<!-- sca-backport: {...} -->` comment, the last line of the PR body. The field contents are fixed in a later release.",
+  "type": "object",
+  "required": ["v", "hash", "tier_key", "base_sha", "findings_source", "level", "codes", "leftovers", "leftovers_more", "fixable_ids", "held"],
+  "properties": {
+    "v": {"const": 2},
+    "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "tier_key": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "base_sha": {"type": "string"},
+    "findings_source": {"type": "string"},
+    "level": {"enum": [0, 2, 3, 4]},
+    "codes": {"type": "array", "items": {"type": "string"}},
+    "leftovers": {"type": "array", "maxItems": 20, "items": {"type": "object"}},
+    "leftovers_more": {"type": "integer", "minimum": 0},
+    "fixable_ids": {"type": "array", "items": {"type": "string"}},
+    "held": {"type": "array", "items": {"type": "object"}}
+  }
+}
