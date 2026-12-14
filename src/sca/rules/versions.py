@@ -1,8 +1,8 @@
-"""Version comparison for the fix planner and the scan engine, standard library only.
+"""Version comparison for the scan engine, standard library only.
 
 One ordering for the versions of the scanned ecosystems (npm, PyPI, Maven, Alpine).
 The limits are deliberate: a version this module does not understand raises
-``VersionError`` and the planner leaves the item to a human, because a wrong order
+``VersionError`` and the caller leaves the item to a human, because a wrong order
 would plan a downgrade or a version that does not fix anything.
 
   * The release part is the leading numeric components (``1.2.16``, the ``3.5.8`` of

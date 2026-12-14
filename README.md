@@ -13,10 +13,9 @@ These actions are called by the `sca_scheduled.yml` workflow of [epam/ai-dial-ci
 - `actions/sca_merge_results`: normalizes the Trivy and OSV reports, merges them into `report.json` and writes the `summary.md` job summary (see below). Optional input `engine-ref` sets the `engine` field of the report; empty (the default) means the ref the action runs from, read from the runner path of the action (`github.action_ref` is not reliable in composite actions), which is `null` for an action used by a local path. The scripts take it from `SCA_RUN_ENGINE_REF`, or the `--engine-ref` argument of `merge_results.py`, which wins; they do not look at the path they run from.
 - `actions/sca_tools`: installs Trivy, osv-scanner, oras and crane into a directory and puts it on `PATH` (`sca tools install`, see Tools below). Inputs: `tools` (comma separated, default all four), `trivy-version` (default: the pinned one), `trivy-sha256` (for a Trivy version that is not pinned), `dir` (default `$RUNNER_TEMP/sca-tools`, resolved to an absolute path). Output: `dir`, the absolute path of the `bin` directory that is on `PATH`. `sca_query_osv` and `sca_resolve_targets` run the same command in a step of their own, because a composite action cannot use a sibling action by a relative path.
 - `actions/generate_gradle_lockfiles`: generates Gradle lockfiles on the fly so Trivy can resolve Gradle dependencies (repository files are not modified).
-- `actions/sca_fix_plan` and `actions/sca_fix_apply`: the fixer, see Fixer below.
-- `src/sca/rules`: the rules the engine and the fixer share (package key, version order, upgrade target, fixed-in-development state of a record), see Shared rules below.
+- `src/sca/rules`: the rules of the engine, merge and report (package key, version order, upgrade target, fixed-in-development state of a record), see Shared rules below.
 
-The code is one Python distribution, `ai-dial-sec-sca` (`pyproject.toml`, import package `src/sca`, no runtime dependencies, Python 3.12): `sca.lib` (run context, output files), `sca.targets`, `sca.osv`, `sca.merge`, `sca.plan`, `sca.rules`, `sca.fix`, `sca.imports`. `pip install .` gives the `sca` command with the subcommands `targets`, `osv`, `merge`, `plan` and `import`; the composite actions do not install it, they run `python -P -m sca <command>` (`-P` keeps the checked-out workspace off the import path) with `PYTHONPATH` set to `src`, so the layout of the repository must stay as it is. The GitHub side is a standard-library script run by path, `actions/_github/github_adapter.py`; it is not part of the package, which prints no platform syntax.
+The code is one Python distribution, `ai-dial-sec-sca` (`pyproject.toml`, import package `src/sca`, no runtime dependencies, Python 3.12): `sca.lib` (run context, output files), `sca.targets`, `sca.osv`, `sca.merge`, `sca.rules`, `sca.imports`. `pip install .` gives the `sca` command with the subcommands `targets`, `osv`, `merge` and `import`; the composite actions do not install it, they run `python -P -m sca <command>` (`-P` keeps the checked-out workspace off the import path) with `PYTHONPATH` set to `src`, so the layout of the repository must stay as it is. The GitHub side is a standard-library script run by path, `actions/_github/github_adapter.py`; it is not part of the package, which prints no platform syntax.
 
 ## Inputs
 
@@ -59,7 +58,6 @@ Optional keys of `targets.json` that the caller may add before the merge (the re
 | `version_kinds` | object, ref to kind | The kind of a version whose ref is not a semver tag (see `versions[]`). |
 | `image_scan_disabled_reason` | string, on a target | The reason shown for a skipped OSV image scan (next to `image_scan_disabled`). |
 
-`sca_fix_plan` (`reports`, `config`, `output-dir`) and `sca_fix_apply` are described under Fixer.
 
 ## Run context and outputs
 
@@ -92,7 +90,7 @@ The files are described by the JSON Schemas in `schema/` (`targets`, `report`, `
 
 ## Job summary
 
-`summary.md` is organized by version (a branch or a release tag), because a fixer needs to know what to bump where. Only two tables and the version headings are visible; everything else is collapsed. The numbers come from `versions[]` of `report.json`, so the summary and the report agree.
+`summary.md` is organized by version (a branch or a release tag), because a reader needs to know what to bump where. Only two tables and the version headings are visible; everything else is collapsed. The numbers come from `versions[]` of `report.json`, so the summary and the report agree.
 
 - `Vulnerabilities`: one row per scanned version (`development` first, then releases from the newest) with the vulnerabilities by severity (`versions[].counts`) and how many have a fix (`Fixable`). A version whose scan failed shows what its `ok` targets found and is marked `(partial)`, as is `All (unique)` when any version failed. The last row, `All (unique)`, counts a vulnerability once however many versions have it, at its worst severity.
 - `Packages to update`: the same rows with the vulnerable libraries by their worst severity, the vulnerable OS packages and how many packages have a fix. A package in several versions counts once in the last row.
@@ -109,34 +107,9 @@ Marks after a vulnerability id, in brackets:
 
 A package is not fixable when none of its vulnerabilities has a fixed version. If only some have one, it counts as fixable and `Fixed` lists the versions that exist.
 
-## Fixer
+## Shared rules
 
-The fixer turns the schema 4 reports into pull requests that bump the vulnerable packages of the newest release lines. The `sca_fix.yml` reusable workflow of [epam/ai-dial-ci](https://github.com/epam/ai-dial-ci) runs the two actions; they are not meant to be called on their own.
-
-- `actions/sca_fix_plan` (input `reports`: the `report.json` files of one repo; `config`: the policy as JSON; `output-dir`): plans which records of which versions become fix items, with the target version and the method (`dependabot`, `npm-override`, opt-in `docker-tag`; anything else is `manual` with a reason code). It writes `fix-plan.json` (schema 2) and `fix-plan.md`. A pure function of the reports and the configuration: no network, no git.
-- `actions/sca_fix_apply` (input `command`: `apply`, `publish`, `node` or `summary`): `apply` runs the automated items of one plan line on a checked-out branch (Dependabot CLI jobs, the npm override step, the base image bump) and proves each change with a rescan by the same detector as the scan (Trivy and OSV from one database state, records built by `records_of` of the engine); `publish` pushes the fix branch the fixer owns and opens or updates one pull request; `node` reads the node version of a branch; `summary` writes the job summary of all lines.
-
-The planner is a module of the package, `sca.plan` (standard library only, no side effects on import); `sca plan` runs it. Install the package from a tag:
-
-```sh
-pip install "git+https://github.com/epam/ai-dial-sec-sca@<tag>"
-```
-
-Outside GitHub Actions, install the wheel of a GitHub Release with `--require-hashes`: `ai-dial-sec-sca @ https://github.com/epam/ai-dial-sec-sca/releases/download/<tag>/<wheel>#sha256=<hash>` (the hashes are in `SHA256SUMS` of the release).
-
-Public API:
-
-- `build_plan(reports, config)`: the fix plan (`reports` from `merge_reports`, `config` from `parse_config`).
-- `classify(...)`: the state of every record in the planned lines: fixed, removed or open in development, or incomplete data.
-- `upgrade_target(installed, records, dev_versions=(), allow_major="none")`: the target version the plan rule gives for one installed version of a package, as `(target, evidence, reason_code)`. `records` are the records of that package; the required version is the highest over the records of their lowest fixed version above `installed`; the target is the lowest development version at or above it, else the lowest fixed version at or above it, in the major of `installed` (`allow_major="dev-proven"` also takes a development version of another major); a fixed version must also not be vulnerable to any of the records: it is at or above the highest fixed version of the record, or at or above a fixed version of the same major.minor, or at or above the highest fixed version of its own major (a record that lists one fix per major, for example `4.19.2, 5.0.0` and `4.20.0, 5.0.0`: `4.20.0` is safe for both). Versions that compare equal (`1.3`, `1.3.0`) are chosen by the spelling with as many components as the installed version, then by text. A development version is not checked this way: development's own scan proves it. Without a target, `target` is `None`, `evidence` the reason and `reason_code` one of `no_fixed_version`, `needs_major` or `version_unparsable` (a version that cannot be compared is returned, not raised). `build_plan` uses the same rule for each item it plans (over the records it keeps after the filters).
-
-### Shared rules
-
-`sca.rules` (`src/sca/rules`, standard library only) holds the one implementation of: `norm` (the package key), `version_key`, `compare`, `major` and the rest of the version order, `choose_target` and `upgrade_target` (the target rule above), and `Development` (the state of a record against the development version: `fixed`, `removed`, `open` or `incomplete`). The engine, the planner and the applier import it; `sca.plan` re-exports `upgrade_target`.
-
-### result.json
-
-`sca_fix_apply` writes one `result.json` per release line, uploaded as the workflow artifact `fix-result-<slug>` (`slug` = the release branch with `/` replaced by `-`). `schema_version` is 1; fields are only added within a version. Per item of `items[]`: `pkg`, `status` (`applied`, `already_fixed`, `manual`), `reason_code` (`null` for `applied`), `changes[]` (`name`, `from`, `to`, `directory`) and `fixed_with` (a list of the packages whose changes carried the fix; only on an item fixed with another item), and `reason` (the text of the reason code). `docker` is the base image step (its `changes[]`, `files`, `builds`); an `os` item left to an image rebuild has `reason_code` `needs_image_rebuild`. `pr` is `{action, url, number, base, reason_code}` (plus `head`, the fix branch, and `reason`, a text, when there is one): `action` is `none`, `created`, `updated` or `failed`, `url` the pull request URL (`null` unless `created` or `updated`), `number` the pull request number (`null` without one), `base` the release branch it targets.
+`sca.rules` (`src/sca/rules`, standard library only) holds the one implementation of: `norm` (the package key), `version_key`, `compare`, `major` and the rest of the version order, `choose_target` and `upgrade_target` (the target rule above), and `Development` (the state of a record against the development version: `fixed`, `removed`, `open` or `incomplete`). The engine imports it.
 
 ## GitLab
 
@@ -169,7 +142,7 @@ Registry credentials are only `SCA_REGISTRY_USER` and `SCA_REGISTRY_PASSWORD` (b
 
 ```sh
 pip install -e . pytest jsonschema
-python -m pytest test/sca test/fix_plan test/fix_apply
+python -m pytest test/sca
 ```
 
 The tests need Python 3.12 and no network access. They run in GitHub Actions on every push and pull request to `main`.

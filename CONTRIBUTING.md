@@ -26,7 +26,7 @@ The tests need Python 3.12 and no network access:
 
 ```bash
 python -m pip install -e . pytest jsonschema
-python -m pytest test/sca test/fix_plan test/fix_apply
+python -m pytest test/sca
 ```
 
 ### Creating a Pull Request (PR)

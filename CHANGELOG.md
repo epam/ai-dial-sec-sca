@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Removed
+
+- The old fixer: the actions `sca_fix_plan` and `sca_fix_apply`, the `sca.plan` and `sca.fix` packages and the `sca plan` command. A security backport action replaces them. Released tags keep them. `sca_rules` stays (the scan and the report use it).
+
 ## v0.12.0
 
 ### Added
