@@ -1,7 +1,8 @@
 from worlds import REPO, World
 
 from sca.backport import candidates, window
-from sca.backport.candidates import find, is_dep, is_lock, named
+from sca.backport.candidates import find, named
+from sca.backport.files import is_dep, is_lock
 from sca.backport.ghapi import GitHub
 
 
