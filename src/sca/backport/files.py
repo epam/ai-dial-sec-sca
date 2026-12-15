@@ -55,6 +55,25 @@ def unsupported_lock(path: str, text: str) -> bool:
     return False
 
 
+ECOSYSTEMS = {
+    "npm": ("package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml"),
+    "python": ("requirements*.txt", "constraints*.txt", "pyproject.toml", "poetry.lock", "uv.lock", "Pipfile", "Pipfile.lock"),
+    "java": ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle.properties", "libs.versions.toml",
+             "*.lockfile", "gradle-wrapper.properties", "pom.xml"),
+}
+
+
+def ecosystem(path: str) -> str | None:
+    """The ecosystem a dependency file belongs to: ``npm``, ``python`` or ``java`` (Gradle, Maven)."""
+    return next((name for name, patterns in ECOSYSTEMS.items() if matches(path, patterns)), None)
+
+
+def unsupported_lines(locks) -> list[str]:
+    """The ecosystems whose own lockfile at Base is not supported (5.4); ``locks`` yields ``(path, text)`` of the lockfiles there.
+    Gradle has no lockfile on the lines: a ``*.lockfile`` makes ``java`` unsupported."""
+    return sorted({ecosystem(p) for p, text in locks if is_lock(p) and unsupported_lock(p, text)})
+
+
 def is_pm_config(path: str) -> bool:
     return matches(path, PM_CONFIG)
 
@@ -73,9 +92,9 @@ def wrapper_ok(before: str, after: str) -> bool:
     return bool(url and sha and urlparse(url).hostname == WRAPPER_HOST and url != old.get(WRAPPER_URL) and sha != old.get(WRAPPER_SHA))
 
 
-def restore_non_dependency(g: Git, prev: str) -> None:
-    """Return every changed path that is not a dependency file to its state at ``prev`` (index and tree)."""
-    other = [p for p in g.lines("diff", "--cached", "--name-only", "--no-renames", prev) if not is_dep(p)]
+def restore_non_dependency(g: Git, prev: str, keep=is_dep) -> None:
+    """Return every changed path that ``keep`` (dependency files of the live ecosystems) does not name to its state at ``prev`` (index and tree)."""
+    other = [p for p in g.lines("diff", "--cached", "--name-only", "--no-renames", prev) if not keep(p)]
     if not other:
         return
     g("reset", "-q", prev, "--", *other)

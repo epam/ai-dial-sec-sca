@@ -1,6 +1,6 @@
 """The holds of a pick (5.1, 5.3, 5.5) that need no registry data of their own: ``pm-config``, ``wrapper``,
-``unsupported-lock``, ``major``, ``new-source`` (manifest lines only), ``new-direct-dep`` and ``build-logic``.
-``min-age``, ``new-id`` and the lockfile entries of ``new-source`` are later."""
+``unsupported-lock``, ``major``, ``new-source`` (manifest lines and lockfile entries), ``new-direct-dep`` and ``build-logic``.
+``min-age`` and ``new-id`` are later."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from .files import (
 )
 from .gitrepo import Git
 from .gradle import parse_xml
+from .locks.parse import LockError, new_sources, parse
 
 PACKAGE_JSON = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "overrides", "resolutions")
 CATALOG_TABLES = ("versions", "libraries", "plugins", "bundles")
@@ -196,9 +197,24 @@ def new_source(g: Git, sha: str, paths: list[str]) -> list[str]:
     return found
 
 
-def judge(g: Git, sha: str, files: list[str], diff: Diff) -> Hold | None:
+def lock_source(g: Git, sha: str, paths: list[str], base: str, dev: str, allowed: tuple[str, ...]) -> Hold | None:
+    """The supported lockfiles of commit ``sha`` that add or change an entry that Base and Dev lack, from a host not allowed (5.5 rule 6);
+    a lockfile that does not parse is ``unsupported-lock``."""
+    found = []
+    for path in (p for p in paths if matches(p, ("package-lock.json", "npm-shrinkwrap.json", "poetry.lock", "uv.lock"))):
+        try:
+            head, before, at_base, at_dev = (parse(path, g.show(rev, path)) for rev in (sha, f"{sha}^1", base, dev))
+        except LockError:
+            return Hold("unsupported-lock", (path,))
+        if new_sources(head, at_base, at_dev, allowed, before):
+            found.append(path)
+    return Hold("new-source", tuple(found)) if found else None
+
+
+def judge(g: Git, sha: str, files: list[str], diff: Diff, sources: tuple[str, str, tuple[str, ...]] | None = None) -> Hold | None:
     """The hold of commit ``sha`` (all its changed paths in ``files``), or None. First match wins: pm-config,
-    wrapper, unsupported-lock, major, new-source, new-direct-dep, build-logic."""
+    wrapper, unsupported-lock, major, new-source, new-direct-dep, build-logic. ``sources`` = (Base, Dev, ``allowed_registries``)
+    turns on the lockfile entries of ``new-source``."""
     parent = f"{sha}^1"
     if found := pm_config_changed(g, sha, files):
         return Hold("pm-config", tuple(found))
@@ -211,6 +227,8 @@ def judge(g: Git, sha: str, files: list[str], diff: Diff) -> Hold | None:
         return Hold("major", tuple(held))
     if found := new_source(g, sha, paths):
         return Hold("new-source", tuple(found))
+    if sources and (hold := lock_source(g, sha, paths, *sources)):
+        return hold
     if diff.added:
         return Hold("new-direct-dep", tuple(diff.added))
     tree = {p: g.show(parent, p) for p in g.lines("ls-tree", "-r", "--name-only", parent) if matches(p, GRADLE_FILES)} if "gradle.properties" in map(posixpath.basename, paths) else {}
