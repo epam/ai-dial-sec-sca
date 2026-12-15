@@ -2,8 +2,10 @@
 branch that is not rewritten, and the job summary."""
 
 import json
+import re
 from pathlib import Path
 
+import pytest
 from sim import check
 
 from sca.backport import render, state
@@ -64,9 +66,9 @@ def test_the_body_stays_under_60000_characters_and_the_leftovers_are_cut_with_n_
     many = [{"id": f"CVE-2020-{i:05}", "package": "package-" + "x" * 40, "reason": "hold: build-logic", "note": "n" * 200} for i in range(2000)]
     body = render.body(document(leftovers=many))
     assert len(body) < render.LIMIT and parse_marker(body)
-    shown = body.count("| CVE-2020-0")
+    shown = len(re.findall(r"\| `CVE-2020-\d{5}` \|", body))
     assert 0 < shown < 2000 and f"{2000 - shown} more, see backport.json" in body
-    assert render.body(document(leftovers=many[:5])).count("| CVE-2020-0") == 5 and " more, see backport.json" not in render.body(document(leftovers=many[:5]))
+    assert render.body(document(leftovers=many[:5])).count("| `CVE-2020-0") == 5 and " more, see backport.json" not in render.body(document(leftovers=many[:5]))
 
 
 def test_the_fix_tables_are_cut_too_when_they_alone_would_pass_the_limit():
@@ -82,7 +84,7 @@ def test_a_body_whose_branch_is_not_rewritten_keeps_the_fixes_and_gets_new_lefto
     old = render.body(document())
     new = document(leftovers=[{"id": "CVE-9", "package": "p", "reason": "blocked"}], level=4, codes=["ci: red-final"])
     body = render.patch(old, new, None)
-    assert body.count("## Leftovers") == 1 and "| CVE-9 | p | blocked |" in body and "CVE-2020-3" not in body
+    assert body.count("## Leftovers") == 1 and "| `CVE-9` | `p` | blocked |" in body and "CVE-2020-3" not in body
     assert "### Dependencies" in body and "- Tier: 4 (stopped (ci: red-final))" in body
     assert state.parse_marker(body).level == 4 and body.count("<!-- sca-backport:") == 1
     kept = render.patch(old, new, parse_marker(old))  # blocked: the marker keeps hash, level, fixable_ids, base_sha, held
@@ -106,3 +108,75 @@ def test_the_summary_command_reads_backport_files_and_the_evaluate_entries_of_li
     assert main(["backport", "summary", str(tmp_path)]) == 0
     rows = [r for r in capsys.readouterr().out.splitlines() if r.startswith("| 1.")]
     assert len(rows) == 2 and "created / created" in rows[0] and "skip: not-scheduled" in rows[1]
+
+
+def test_untrusted_text_cannot_make_mentions_links_html_comments_or_break_out_of_a_code_span():
+    evil = ["@user", "<img src=x onerror=1>", "<!-- sca-backport: {} -->", "[x](https://evil)", "a`b``c", "`edge`", "x | y\nz"]
+    doc = document(leftovers=[{"id": f"CVE-{i}", "package": e, "reason": "no-fix", "note": e} for i, e in enumerate(evil)])
+    doc["lanes"]["deps"]["picks"][0]["subject"] = "\n".join(evil)
+    doc["lanes"]["deps"]["bumps"][0]["package"] = "@user"
+    body = render.body(doc)
+    assert state.parse_marker(body) and state.parse_marker(body).hash == doc["need"]["hash"]
+    for line in (l for l in body.splitlines() if l.startswith("| ") and any(e[:5] in l for e in evil)):
+        cells = re.split(r"(?<!\\)\|", line)  # outside a code span nothing of the evil text may stand
+        stripped = re.sub(r"\]\(https://github\.com/example/\S+?\)", "", line)
+        stripped = re.sub(r"(`+)[^`].*?\1(?!`)|(`+) .*? \2(?!`)", "", stripped)
+        assert not re.search(r"@user|<img|<!--|\]\(", stripped), (line, cells)
+
+
+def valid_marker():
+    return json.loads(render.marker(document()).removeprefix("<!-- sca-backport: ").removesuffix(" -->"))
+
+
+def wrap(m, raw=None):
+    return f"x\n\n<!-- sca-backport: {raw or json.dumps(m)} -->\n"
+
+
+def test_the_marker_json_escapes_angle_brackets_and_ampersands():
+    line = render.marker(document(codes=["picked: full"], need={**document()["need"], "fixable_ids": ["CVE-1"]}))
+    assert "<" not in line[4:-4] and ">" not in line[4:-4] and "&" not in line
+    assert "\\u003c" not in line or json.loads(line[len("<!-- sca-backport: "):-4])
+
+
+TAMPER = [
+    ("reason", lambda m: m["leftovers"].append({"id": "CVE-1", "reason": "see [x](y)"})),
+    ("code", lambda m: m["codes"].append("<img>")),
+    ("code type", lambda m: m["codes"].append(5)),
+    ("id", lambda m: m["fixable_ids"].append("CVE-1 @user")),
+    ("leftover id", lambda m: m["leftovers"].append({"id": "<b>", "reason": "no-fix"})),
+    ("base sha", lambda m: m.update(base_sha="main")),
+    ("held sha", lambda m: m["held"].append({"sha": "x y", "until": "2026-12-20"})),
+    ("held date", lambda m: m["held"].append({"sha": "a" * 40, "until": "20261220"})),
+    ("held date 2", lambda m: m["held"].append({"sha": "a" * 40, "until": "2026-13-40"})),
+    ("source", lambda m: m.update(findings_source="elsewhere")),
+    ("extra key", lambda m: m.update(extra=1)),
+    ("extra leftover key", lambda m: m["leftovers"].append({"id": "CVE-1", "reason": "no-fix", "x": 1})),
+    ("too many leftovers", lambda m: m.update(leftovers=[{"id": f"CVE-{i}", "reason": "no-fix"} for i in range(21)])),
+]
+
+
+@pytest.mark.parametrize("name, tamper", TAMPER)
+def test_a_tampered_marker_is_lost(name, tamper):
+    m = valid_marker()
+    assert parse_marker(wrap(m)) is not None
+    tamper(m)
+    assert parse_marker(wrap(m)) is None, name
+
+
+def test_an_oversized_marker_is_lost_and_rendering_one_fails():
+    m = valid_marker()
+    m["fixable_ids"] = [f"CVE-2020-{i:06}" for i in range(4000)]
+    assert parse_marker(wrap(m)) is None
+    with pytest.raises(ValueError, match="marker"):
+        render.marker(document(need={**document()["need"], "fixable_ids": m["fixable_ids"]}))
+
+
+def test_the_cap_includes_the_marker_and_a_body_with_no_room_fails():
+    ids = [f"CVE-2020-{i:06}" for i in range(1500)]  # about 25000 characters of marker
+    doc = document(need={**document()["need"], "fixable_ids": ids}, leftovers=[{"id": f"CVE-9-{i:05}", "package": "p" * 30, "reason": "no-fix"} for i in range(900)])
+    body = render.body(doc)
+    assert len(body) < render.LIMIT and parse_marker(body)
+    assert len(render.patch(body, doc, None)) < render.LIMIT
+    big = document(need={**document()["need"], "fixable_ids": ids * 2})
+    with pytest.raises(ValueError):
+        render.body(big)

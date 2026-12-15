@@ -310,20 +310,27 @@ def tree(g: Git, rev: str) -> list[str]:
     return [path for meta, _, path in entries if meta.split()[:2] in (["100644", "blob"], ["100755", "blob"]) and safe(path)]
 
 
+def dockerfiles(paths: Collection[str]) -> list[str]:
+    """The Dockerfiles of a tree (plain paths, no documentation): the release images of an own scan, which has no findings that name them."""
+    return sorted(p for p in paths if DOCKERFILE.fullmatch(p) and not p.lower().endswith(DOCS) and safe(p))
+
+
 def run(g: Git, rev: str, images: Mapping[str, str], records: Collection[Record], registry, scan: Callable[[str, str | None], Scanned], *,
-        own_scan: bool = False, target_stage: str | None = None, released: Mapping[str, str] | None = None) -> Lane:
+        own_scan: bool = False, target_stage: str | None = None, released: Mapping[str, str] | None = None,
+        files: Mapping[str, str] | None = None) -> Lane:
     """The image lane on the checkout ``g`` (Base at ``rev``): one commit per Dockerfile that changes (images that share a Dockerfile share its
     commit). ``images``: the release images (name -> released digest); ``records``: the in-scope records of the line (the OS ids and the library ids
     that come from the image only). With ``own_scan`` the ids are not known: only digest-pinned ``FROM`` lines are acted on and the moved base is
     ``not-predicted``. ``scan(ref, platform)`` is the Trivy image scan of the new base; ``target_stage``: the build target of the release workflow;
-    ``released``: ``name:tag`` -> the digest the released image was built on (a tag-only ``FROM`` still on it is ``no-fix``)."""
+    ``released``: ``name:tag`` -> the digest the released image was built on (a tag-only ``FROM`` still on it is ``no-fix``);
+    ``files``: image -> its Dockerfile where the tree names it (an own scan), else the Dockerfile is discovered."""
     lane, released = Lane(), released or {}
     paths = tree(g, rev)
     known = [r for r in records if r.fixable and (r.cls == "os" or not r.in_source)]
     groups: dict[str, list[str]] = {}
     ids_of = {image: sorted({r.id for r in known if not r.images or image in r.images}) for image in images}
     for image in sorted(images):
-        path, reason = discover(image, paths, lambda p: g.raw("show", f"{rev}:{p}").stdout.decode("utf-8", "replace"))
+        path, reason = (files[image], "") if files else discover(image, paths, lambda p: g.raw("show", f"{rev}:{p}").stdout.decode("utf-8", "replace"))
         if path is None or not (g.path / path).resolve().is_relative_to(g.path.resolve()):
             lane.reasons.update(dict.fromkeys(ids_of[image], reason if path is None else "image: no-dockerfile"))
         else:

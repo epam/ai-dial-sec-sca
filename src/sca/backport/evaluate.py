@@ -34,7 +34,7 @@ class Run:
     app_slug: str | None = None  # the App bot identity ``<app-slug>[bot]`` of the fixer's own commits
     base_digests: Mapping[str, Mapping[str, str]] = field(default_factory=dict)  # per line: registry digests of the FROM tags (image lane)
     pinned: Mapping[str, Mapping[str, str]] = field(default_factory=dict)  # per line: the digest pins of the FROM lines at Base (``image.pinned``)
-    base_images: Callable[[str, Mapping[str, str]], tuple[dict[str, str], dict[str, str]]] | None = None  # (base sha, released images) -> (pins, digests), from the Base tree
+    base_images: Callable[[str, Mapping[str, str], bool], tuple[dict[str, str], dict[str, str]]] | None = None  # (base sha, released images, own scan) -> (pins, digests), from the Base tree
     own: Mapping[str, LineFindings] = field(default_factory=dict)  # per line: the own scan, for a line the artifact lacks
 
 
@@ -110,8 +110,8 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
     marker = open_pr.marker if open_pr else None
     fixable = found.fixable() if found else []
     pins, digests = run.pinned.get(line, {}), run.base_digests.get(line, {})
-    if run.base_images and found and found.images and not (pins or digests):
-        pins, digests = run.base_images(base_sha, found.images)
+    if run.base_images and found and (found.images or result.findings_source == "own-scan") and not (pins or digests):
+        pins, digests = run.base_images(base_sha, found.images, result.findings_source == "own-scan")
     cands = candidates.find(run.gh, run.repo, base_sha, run.dev_sha) if found else None
     if found:
         result.priority = need.priority(found.records, own_scan=result.findings_source == "own-scan")

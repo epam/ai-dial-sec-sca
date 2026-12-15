@@ -92,7 +92,7 @@ def prepare(args: argparse.Namespace, gh: GitHub | None, now: datetime | None, r
     found = findings.fetch(gh, args.repo, args.scan_workflow, args.scan_artifact, args.dev_branch, timedelta(hours=args.scan_max_age_hours), now)
     lines = tuple(args.lines.split(",")) if args.lines else None
     return pol, evaluate.Run(gh, args.repo, pol, found, args.dev_branch, dev, now, timedelta(hours=args.ci_stale_hours), lines, args.force, args.app_slug,
-                             base_images=lambda base, images: baseimage.fill(gh, args.repo, base, images, registry)), gh, registry
+                             base_images=lambda base, images, own: baseimage.fill(gh, args.repo, base, images, registry, own)), gh, registry
 
 
 def run_evaluate(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | None = None) -> int:
@@ -145,14 +145,20 @@ def summary_rows(paths: Sequence[Path]) -> list[dict]:
     """The ``backport.json`` documents under ``paths`` (files or directories); the entries of an ``evaluate.json`` stand in for lines that
     ended in the evaluation and have no ``backport.json``."""
     docs: list[dict] = []
+    evaluations: list[dict] = []
     for path in paths:
         for file in sorted(path.rglob("*.json")) if path.is_dir() else [path]:
             data = json.loads(file.read_text("utf-8"))
             if data.get("schema") == 2:
                 docs.append(data)
             elif "lines" in data:
-                have = {(d["repo"], d["line"]) for d in docs}
-                docs += [skeleton_of(data, e) for e in data["lines"] if (data["repo"], e["line"]) not in have]
+                evaluations.append(data)
+    have = {(d["repo"], d["line"]) for d in docs}  # a backport.json wins whatever the order of the files
+    for data in evaluations:
+        for entry in data["lines"]:
+            if (data["repo"], entry["line"]) not in have:
+                have.add((data["repo"], entry["line"]))
+                docs.append(skeleton_of(data, entry))
     return docs
 
 

@@ -31,6 +31,8 @@ TABLE = [  # (stack, pr, tip, commits, branch, pr action, code)
     ([A], pr(), None, [], "created", "updated", None),  # the branch is gone under an open PR
     ([A], None, None, [], "created", "created", None),  # something to deliver, nothing there
     ([A], pr("closed"), "t", [commit([], login="owner")], "rebuilt", "created", None),  # closed or merged: the branch is disposable, authors ignored
+    ([A], None, "t", [commit([A]), commit([], login="owner")], "blocked", "none", None),  # no PR, a branch with a commit of another author
+    ([A], None, "t", [commit([A])], "rebuilt", "created", None),
     ([], pr(), "t", [commit([A])], "noop", "none", "pr: stale"),  # nothing new to deliver, an open PR is left alone
     ([], None, None, [], "noop", "none", "noop"),
     ([], pr("closed"), "t", [], "noop", "none", "noop"),

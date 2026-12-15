@@ -144,12 +144,14 @@ def test_6_a_young_version_is_held_with_its_day_and_the_hold_expiry_appends_the_
     assert "hold-expired" in doc["triggers"] and actions(doc) == ("updated", "updated") and doc["held"] == [] and len(doc["stack"]) == 2
     sim.publish(doc)
     assert sim.marker().held == [] and sim.run()["codes"] == ["skip: no-trigger"]
-    # a release time the registry cannot give: held with an unknown day, written as today, so that the next run checks again
+    # a release time the registry cannot give: held with an unknown day, written as the day after the run, so that the next scheduled run checks again
     sim.dev("4.17.21", "bump other again", other="1.2.0")
     sim.registry.available["npm", "other"].append("1.2.0")
     doc = sim.run(force=True)
-    assert [h["until"] for h in doc["held"]] == [sim.now.date().isoformat()]
+    assert [h["until"] for h in doc["held"]] == [(sim.now + timedelta(days=1)).date().isoformat()]
     sim.publish(doc)
+    sim.now += timedelta(days=7)  # the unknown day is the day after the run: the next scheduled run checks again
+    sim.set_findings([vuln(ID, fixed="4.17.21")])
     assert "hold-expired" in sim.run()["triggers"]
 
 
@@ -191,18 +193,42 @@ def test_9_a_line_that_leaves_the_window_gets_its_pr_closed_once_and_keeps_its_b
     assert again["codes"] == ["line: outside-window"] and again["pr"]["action"] == "none" and again["planned_writes"] == []
 
 
-def test_10_a_stale_artifact_gives_the_own_scan_and_the_switch_alone_does_not_change_the_tier_key(sim):
+def test_10_a_stale_artifact_gives_the_own_scan_and_the_switch_alone_does_not_change_the_hashes(tmp_path):
+    sim = Sim(tmp_path, image_lane=True, pinned=True)  # the FROM is pinned to an old digest: the digest trigger
+    sim.set_findings([sim.os_vuln(), vuln(ID, fixed="4.17.21")])
+    sim.dev("4.17.21")
+    first = sim.run()
+    assert "digest" in first["triggers"] and [e["id"] for e in first["lanes"]["image"]["expected"]] == ["CVE-OS"] and first["need"]["base_digests"]
+    sim.publish(first)
+    key = sim.marker().tier_key
+    sim.set_findings([sim.os_vuln(), vuln(ID, fixed="4.17.21")], age=timedelta(days=3))
+    doc = sim.run()  # the Dockerfiles of the Base tree are the release images: the digest trigger still fires
+    assert doc["findings_source"] == "own-scan" and "digest" in doc["triggers"] and doc["need"]["tier_key"] == key
+    assert doc["need"]["base_digests"] == first["need"]["base_digests"] and doc["need"]["base_sha"] == first["need"]["base_sha"]
+    assert len(doc["lanes"]["image"]["commits"]) == 1 and doc["lanes"]["image"]["expected"] == [] and doc["stack"] == first["stack"]  # digest only, nothing expected
+    assert actions(doc) == ("noop", "updated") and [c["id"] for c in doc["lanes"]["deps"]["closed"]] == [ID]
+    sim.publish(doc)
+    assert sim.marker().findings_source == "own-scan" and sim.marker().tier_key == key
+
+
+def test_10b_a_stale_artifact_with_nothing_pinned_skips_cleanly(sim):
     sim.dev("4.17.21")
     sim.publish(sim.run())
-    key = sim.marker().tier_key
     sim.set_findings([vuln(ID, fixed="4.17.21")], age=timedelta(days=3))
+    assert sim.run()["codes"] == ["skip: no-trigger"]
+
+
+def test_11_the_hold_label_refreshes_the_body_and_the_marker_without_a_push(sim):
+    sim.dev("4.17.21")
+    sim.publish(sim.run())
+    before = sim.marker()
+    sim.fake.prs[0]["labels"] = [{"name": state.HOLD}]
     doc = sim.run()
-    assert doc["codes"] == ["skip: no-trigger"] and doc["findings_source"] == "own-scan" and doc["need"]["tier_key"] == key
-    doc = sim.run(force=True)
-    assert doc["findings_source"] == "own-scan" and doc["level"] == 0 and doc["lanes"]["image"] == {"commits": [], "expected": []}
-    assert [c["id"] for c in doc["lanes"]["deps"]["closed"]] == [ID] and doc["need"]["tier_key"] == key
+    assert doc["codes"] == ["line: held"] and actions(doc) == ("noop", "updated") and doc["planned_writes"] == [{"op": "update-pr", "number": 1, "labels": []}]
     sim.publish(doc)
-    assert sim.marker().findings_source == "own-scan"
+    kept = sim.marker()
+    assert "line: held" in kept.codes and (kept.hash, kept.level, kept.held, kept.fixable_ids) == (before.hash, before.level, before.held, before.fixable_ids)
+    assert "### Dependencies" in sim.pr()["body"]
 
 
 def test_a_dry_run_plans_the_writes_and_writes_nothing(sim):
@@ -215,26 +241,41 @@ def test_a_dry_run_plans_the_writes_and_writes_nothing(sim):
     assert sim.run()["dry_run"]
 
 
-def test_a_failing_line_writes_a_failed_document_and_exits_1_and_a_missing_scanner_degrades(sim, capsys):
+def test_a_failing_line_writes_a_failed_document_and_exits_1(sim):
     from sca.backport import cli, gitrepo, image
 
     sim.dev("4.17.21")
-    sim.fake.inject("git/ref/heads/sca-backport", 500)
-    args = sim.args()
     clone = lambda dest: gitrepo.clone(str(sim.origin.path), dest)  # noqa: E731
     scan = lambda ref, platform: image.Scanned(frozenset(), frozenset())  # noqa: E731
-    assert cli.run_job(args, GitHub("t", sim.fake), sim.now, sim.registry, clone, sim.trivy, scan) == 1
-    doc = json.loads((args.output_dir / "backport.json").read_text())
-    assert doc["codes"] == ["failed"] and "HTTP 500" in doc["error"] and not (args.output_dir / "pr-body.md").exists()
+
+    def run(runner=sim.trivy, clone=clone, **over):
+        args = sim.args(**over)
+        code = cli.run_job(args, GitHub("t", sim.fake), sim.now, sim.registry, clone, runner, scan)
+        return code, json.loads((args.output_dir / "backport.json").read_text()), args
+
+    sim.fake.inject("git/ref/heads/sca-backport", 500)
+    code, doc, args = run()
+    assert code == 1 and doc["codes"] == ["failed"] and "HTTP 500" in doc["error"] and not (args.output_dir / "pr-body.md").exists()
 
     def no_trivy(tree):
         raise FileNotFoundError("trivy")
 
-    args = sim.args()  # no Trivy: the lanes run, nothing is predicted and the links of the engine rules stand in for the closed ids
-    assert cli.run_job(args, GitHub("t", sim.fake), sim.now, sim.registry, clone, no_trivy, scan) == 0
-    doc = json.loads((args.output_dir / "backport.json").read_text())
-    assert doc["prediction"] == {"scanner": "unavailable: trivy is not installed", "before_ids": [], "after_ids": []} and doc["lanes"]["deps"]["closed"][0]["id"] == ID
-    assert "Prediction: unavailable: trivy is not installed" in (args.output_dir / "pr-body.md").read_text()
-    sim.set_findings([vuln(ID, fixed="4.17.21")], age=timedelta(days=3))  # no findings and no scanner: the line fails, the other lines are not affected
-    args = sim.args()
-    assert cli.run_job(args, GitHub("t", sim.fake), sim.now, sim.registry, clone, no_trivy, scan) == 1
+    code, doc, _ = run(no_trivy)  # the after-scan of the deps lane cannot run: the line fails, nothing is skipped silently
+    assert code == 1 and doc["codes"] == ["failed"] and "after-scan cannot run" in doc["error"]
+    code, doc, _ = run(clone=lambda dest: gitrepo.clone(str(sim.tmp / "nowhere"), dest))  # a clone that fails is a failed line too
+    assert code == 1 and doc["codes"] == ["failed"] and "git clone failed" in doc["error"]
+    sim.set_findings([vuln(ID, fixed="4.17.21")], age=timedelta(days=3))  # no findings and no scanner
+    assert run(no_trivy)[0] == 1
+
+
+def test_a_relative_output_dir_works(sim, monkeypatch):
+    from pathlib import Path
+
+    from sca.backport import cli, gitrepo, image
+
+    sim.dev("4.17.21")
+    monkeypatch.chdir(sim.tmp)
+    args = sim.args(output_dir=Path("rel-out"))
+    assert cli.run_job(args, GitHub("t", sim.fake), sim.now, sim.registry, lambda dest: gitrepo.clone(str(sim.origin.path), dest), sim.trivy,
+                       lambda ref, platform: image.Scanned(frozenset(), frozenset())) == 0
+    assert (sim.tmp / "rel-out" / "stack.bundle").exists() and json.loads((sim.tmp / "rel-out" / "backport.json").read_text())["pr"]["action"] == "created"

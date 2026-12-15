@@ -36,11 +36,12 @@ def package(version: str, other: str = "1.0.0") -> dict:
 
 
 class Sim:
-    def __init__(self, tmp_path: Path, image_lane: bool = False, vulns=None) -> None:
+    def __init__(self, tmp_path: Path, image_lane: bool = False, vulns=None, pinned: bool = False) -> None:
         self.tmp, self.runs, self.now, self.scan_ids = tmp_path, 0, NOW, [ID]  # scan_ids: what the fake Trivy finds in lodash below 4.17.21
         (tmp_path / "origin").mkdir()
         self.origin = GitRepo(tmp_path / "origin")
-        self.origin.commit("root", {**package("4.17.15"), "Dockerfile": "FROM alpine:3.21\n"})
+        dockerfile = f"FROM alpine:3.21@{D2}\n" if pinned else "FROM alpine:3.21\n"
+        self.origin.commit("root", {**package("4.17.15"), "Dockerfile": dockerfile})
         self.origin.git("branch", "-m", "development")
         self.origin.git("branch", "release-1.2")
         self.fake, self.registry, self.image_lane = FakeGitHub(REPO), FakeRegistry(NOW), image_lane
@@ -52,7 +53,7 @@ class Sim:
         self.registry.tags[ALPINE] = ["3.21"]
         self.set_findings(vulns or [vuln(ID, fixed="4.17.21")])
         self.fake.tree_paths, self.fake.contents[".github/sca-backport.toml"] = ["package.json", "Dockerfile"], f'enabled = true\nschedule = "{TODAY}"\n'
-        self.fake.contents["Dockerfile"] = "FROM alpine:3.21\n"
+        self.fake.contents["Dockerfile"] = dockerfile
         self.sync()
 
     # the world ---------------------------------------------------------------------------------

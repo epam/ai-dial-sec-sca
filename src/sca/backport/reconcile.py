@@ -37,6 +37,8 @@ def decide(stack: Sequence[str], pr: Pr | None, tip: str | None, commits: Sequen
     due (the evaluation already decided that a trigger fired)."""
     if not stack:
         return Plan("noop", "none", STALE if pr and pr.state == "open" else NOOP)
+    if pr is None and any(not is_own(c, app_slug) for c in commits):  # a branch nobody's PR owns, with a commit of another author
+        return Plan("blocked", "none")
     if not (pr and pr.state == "open"):
         return Plan("created" if tip is None else "rebuilt", "created")
     if any(not is_own(c, app_slug) for c in commits):

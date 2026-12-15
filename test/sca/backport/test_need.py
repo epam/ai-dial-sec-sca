@@ -39,7 +39,7 @@ def test_priority():
 
 def test_triggers_in_order():
     marker = parse_marker(f'<!-- sca-backport: {{"v":2,"hash":"{"0" * 64}","tier_key":"{"0" * 64}","base_sha":"{SHA}","findings_source":"artifact","level":0,'
-                          '"codes":[],"leftovers":[],"leftovers_more":0,"fixable_ids":["A"],"held":[{"sha":"s","until":"2026-12-14"}]} -->')
+                          '"codes":[],"leftovers":[],"leftovers_more":0,"fixable_ids":["A"],"held":[{"sha":"cccccccccccccccccccccccccccccccccccccccc","until":"2026-12-14"}]} -->')
     today = date(2026, 12, 14)
     got = need.triggers(["A", "B"], marker, "b" * 40, today, new_candidate=True, force=True, ci_red=True)
     assert got == ["fixable", "dev-commit", "hold-expired", "base-moved", "ci-red", "on-demand"]

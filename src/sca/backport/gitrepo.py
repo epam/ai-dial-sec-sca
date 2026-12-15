@@ -41,7 +41,9 @@ def clone(url: str, path: Path | str, token: str | None = None) -> Git:
     call as an HTTP header, never into the URL or the repo's config."""
     auth = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraheader",
             "GIT_CONFIG_VALUE_0": "AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode()} if token else {}
-    subprocess.run(["git", *CONFIG, "clone", "-q", "--no-checkout", str(url), str(path)], env={**ENV, **auth}, check=True, capture_output=True)
+    done = subprocess.run(["git", *CONFIG, "clone", "-q", "--no-checkout", str(url), str(path)], env={**ENV, **auth}, check=False, capture_output=True)
+    if done.returncode:
+        raise RuntimeError(f"git clone failed: {done.stderr.decode('utf-8', 'replace')[-300:]}")
     return Git(path)
 
 

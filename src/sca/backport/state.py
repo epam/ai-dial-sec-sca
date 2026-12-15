@@ -19,6 +19,26 @@ LEVELS = (0, 2, 3, 4)
 MARKER = re.compile(r"<!-- sca-backport: (\{.*\}) -->")
 STACK_TRAILER = re.compile(r"^(?:\((?:cherry picked from commit|dependency part of commit) [0-9a-f]{40}\)|Backport-(?:Bump|Image): \S.*)$", re.MULTILINE)
 HEX64 = re.compile(r"[0-9a-f]{64}")
+HEX40 = re.compile(r"[0-9a-f]{40}")
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+HELD = re.compile(r"[0-9a-f]{40}|[\w@./+-]{1,150}@[\w.+-]{1,60}>[\w.+-]{1,60}")  # a held pick (sha) or bump (its stack id)
+SOURCE = re.compile(r"artifact(:[0-9]+)?|own-scan")
+MARKER_LIMIT = 30000  # characters of the marker JSON
+# the reason codes of an id and the codes of a line (section 11, as they are shown)
+REASONS = (
+    "hold: major", "hold: wrapper", "hold: min-age", "hold: new-id", "hold: new-direct-dep", "hold: build-logic", "hold: new-source", "hold: unsupported-lock",
+    "hold: pm-config", "skip: lock", "skip: conflict", "revert: solver", "not-applied", "image-unfixed", "pending-release", "blocked", "no-fix", "major-only",
+    "version-unparsable", "accepted", "no-direct-path", "bump: unsupported-ecosystem", "image: unsupported-build", "image: no-dockerfile",
+    "image: private-registry", "image: not-predicted", "dropped-by-demotion")
+CODES = (*REASONS, "picked: full", "picked: part", "skip: already-present", "skip: empty", "demoted: T2", "demoted: T3", "ci: stale", "ci: red-final",
+         "line: base-red", "line: base-moved", "line: no-branch", "line: outside-window", "line: eol", "line: excluded", "line: human-commit", "line: held",
+         "line: write-conflict", "line: unsupported-lock", "line: verify-failed", "pr: closed", "pr: marker-lost", "pr: stale", "skip: no-trigger",
+         "skip: not-scheduled", "skip: unchanged", "noop", "dry-run", "failed")
+LOCK_CODE = re.compile(r"line: unsupported-lock \((npm|python|java)\)")
+
+
+def known_code(code: Any) -> bool:
+    return isinstance(code, str) and (code in CODES or bool(LOCK_CODE.fullmatch(code)))
 
 
 @dataclass(frozen=True)
@@ -45,10 +65,9 @@ def integer(value: Any) -> bool:
 
 def iso_date(value: Any) -> bool:
     try:
-        date.fromisoformat(value)
+        return bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)) and bool(date.fromisoformat(value))
     except (TypeError, ValueError):
         return False
-    return True
 
 
 def parse_marker(body: str | None) -> Marker | None:
@@ -56,21 +75,25 @@ def parse_marker(body: str | None) -> Marker | None:
     lines = (body or "").rstrip().splitlines()
     if not lines or not (found := MARKER.fullmatch(lines[-1])):
         return None
+    if len(found[1]) > MARKER_LIMIT:
+        return None
     try:
         m = json.loads(found[1])
     except ValueError:
         return None
     ok = (
-        isinstance(m, dict) and m.get("v") == 2
+        isinstance(m, dict) and set(m) == {"v", *Marker.__dataclass_fields__} and m.get("v") == 2
         and all(isinstance(m.get(k), str) and HEX64.fullmatch(m[k]) for k in ("hash", "tier_key"))
-        and isinstance(m.get("base_sha"), str) and isinstance(m.get("findings_source"), str)
+        and isinstance(m.get("base_sha"), str) and HEX40.fullmatch(m["base_sha"])
+        and isinstance(m.get("findings_source"), str) and SOURCE.fullmatch(m["findings_source"])
         and m.get("level") in LEVELS and integer(m.get("level"))
-        and strings(m.get("codes")) and strings(m.get("fixable_ids"))
+        and isinstance(m.get("codes"), list) and len(m["codes"]) <= 200 and all(known_code(c) for c in m["codes"])
+        and isinstance(m.get("fixable_ids"), list) and all(isinstance(i, str) and ID.fullmatch(i) for i in m["fixable_ids"])
         and isinstance(m.get("leftovers"), list) and len(m["leftovers"]) <= 20
-        and all(isinstance(x, dict) and isinstance(x.get("id"), str) and isinstance(x.get("reason"), str) for x in m["leftovers"])
+        and all(isinstance(x, dict) and set(x) == {"id", "reason"} and isinstance(x["id"], str) and ID.fullmatch(x["id"]) and x["reason"] in REASONS for x in m["leftovers"])
         and integer(m.get("leftovers_more")) and m["leftovers_more"] >= 0
-        and isinstance(m.get("held"), list)
-        and all(isinstance(x, dict) and isinstance(x.get("sha"), str) and iso_date(x.get("until")) for x in m["held"])
+        and isinstance(m.get("held"), list) and len(m["held"]) <= 200
+        and all(isinstance(x, dict) and set(x) == {"sha", "until"} and isinstance(x["sha"], str) and HELD.fullmatch(x["sha"]) and iso_date(x["until"]) for x in m["held"])
     )
     return Marker(**{k: m[k] for k in Marker.__dataclass_fields__}) if ok else None
 

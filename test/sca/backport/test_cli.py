@@ -49,7 +49,7 @@ def test_schemas_are_valid_drafts():
 
 def test_marker_schema_accepts_the_marker_shape():
     marker = {"v": 2, "hash": "a" * 64, "tier_key": "b" * 64, "base_sha": "c" * 40, "findings_source": "artifact",
-              "level": 0, "codes": [], "leftovers": [{"id": "CVE-1", "reason": "major"}], "leftovers_more": 0,
+              "level": 0, "codes": [], "leftovers": [{"id": "CVE-1", "reason": "hold: major"}], "leftovers_more": 0,
               "fixable_ids": ["CVE-1"], "held": [{"sha": "d" * 40, "until": "2026-12-20"}]}
     validator = jsonschema.Draft202012Validator(schema("backport-marker.schema.json"))
     assert not list(validator.iter_errors(marker))
@@ -131,3 +131,12 @@ def test_run_gives_the_solvers_only_the_gpr_variables_and_the_registry_the_base_
     assert job.locks.explicit == {"GPR_USERNAME": "u", "GPR_PASSWORD": "p"}
     assert job.registry.base == "registry.example.com" and job.registry.credentials
     assert job.run.base_images is not None and job.line == "1.2"
+
+
+def test_a_backport_json_wins_over_an_evaluate_entry_whatever_the_order_of_the_files(tmp_path):
+    from sca.backport import cli
+
+    doc = {"schema": 2, "repo": "o/r", "line": "1.2"}
+    (tmp_path / "a-evaluate.json").write_text(json.dumps({"repo": "o/r", "lines": [{"line": "1.2", "code": "skip: no-trigger", "effect": "none", "triggers": [], "codes": []}]}))
+    (tmp_path / "z-backport.json").write_text(json.dumps(doc))
+    assert cli.summary_rows([tmp_path]) == [doc]

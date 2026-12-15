@@ -12,8 +12,8 @@
 
 | package or commit | change | ids closed | source |
 |---|---|---|---|
-| chore: bump deps \| with a pipe | part | CVE-2020-1 | [aaaaaaaaaaaa](https://github.com/example/repo/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) |
-| lodash | 4.17.15 -> 4.17.21 | GHSA-x | bump |
+| `chore: bump deps \| with a pipe` | part | `CVE-2020-1` | [aaaaaaaaaaaa](https://github.com/example/repo/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) |
+| `lodash` | `4.17.15 -> 4.17.21` | `GHSA-x` | bump |
 
 Applied picks that close no listed id: 1.
 
@@ -21,14 +21,14 @@ Applied picks that close no listed id: 1.
 
 | image | digest | ids expected | lane |
 |---|---|---|---|
-| Dockerfile | @sha256:333333333333 | CVE-2020-2 | image |
+| `Dockerfile` | `@sha256:333333333333` | `CVE-2020-2` | image |
 
 ## Leftovers
 
 | id | package | reason | note |
 |---|---|---|---|
-| CVE-2020-3 | minimist | major-only |  |
-| CVE-2020-4 | other | hold: min-age | until 2026-12-20 |
+| `CVE-2020-3` | `minimist` | major-only |  |
+| `CVE-2020-4` | `other` | hold: min-age | `until 2026-12-20` |
 
 ## Verification
 
