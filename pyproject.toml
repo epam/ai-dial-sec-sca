@@ -20,7 +20,10 @@ where = ["src"]
 [tool.pytest.ini_options]
 # the GitHub adapter is a script run by path, not a package
 pythonpath = ["actions/_github"]
-markers = ["needs_pm: runs the real package managers (poetry, uv, npm); skipped when the tool is absent"]
+markers = [
+    "needs_pm: runs the real package managers (poetry, uv, npm); skipped when the tool is absent",
+    "needs_trivy: runs the real Trivy; skipped when it is absent",
+]
 
 [tool.setuptools.package-data]
 sca = ["gradle/*.gradle"]
