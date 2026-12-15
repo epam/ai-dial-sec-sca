@@ -44,7 +44,7 @@ BASIC = "Basic "
 HEADERS = {"Accept": "application/json", "User-Agent": "sca-backport"}
 PRE = re.compile(r"(?i)alpha|beta|\brc|[.\-_]rc|[.\-_]dev|snapshot|preview|[.\-_]m\d+$|[.\-_]pre")
 OPENER = urllib.request.OpenerDirector()  # https only: no file: or ftp: handler
-for handler in (NoRedirect(), urllib.request.HTTPSHandler(), urllib.request.HTTPErrorProcessor()):
+for handler in (NoRedirect(), urllib.request.HTTPSHandler(), urllib.request.HTTPDefaultErrorHandler(), urllib.request.HTTPErrorProcessor()):
     OPENER.add_handler(handler)
 
 

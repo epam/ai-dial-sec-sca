@@ -84,11 +84,14 @@ class Pr:
     marker: Marker | None
     head_sha: str | None
     merge_sha: str | None = None
+    url: str = ""
+    body: str = ""
 
 
 def pr_of(raw: dict) -> Pr:
     return Pr(raw["number"], raw["state"], bool(raw.get("merged_at")), frozenset(l["name"] for l in raw.get("labels", ())),
-              parse_marker(raw.get("body")), raw["head"].get("sha"), raw.get("merge_commit_sha"))
+              parse_marker(raw.get("body")), raw["head"].get("sha"), raw.get("merge_commit_sha"),
+              raw.get("html_url", ""), raw.get("body") or "")
 
 
 def newest_pr(gh: GitHub, repo: str, line: str) -> Pr | None:
@@ -122,3 +125,14 @@ def is_own(commit: dict, app_slug: str | None) -> bool:
     Any other author, another bot included, is a human commit."""
     login = (commit.get("author") or {}).get("login")
     return app_slug is not None and login == f"{app_slug}[bot]" and bool(STACK_TRAILER.search(commit["commit"]["message"]))
+
+
+def stack_ids(message: str) -> list[str]:
+    """The stack ids a commit message names in its trailers, in order (RK4)."""
+    ids = []
+    for line in message.splitlines():
+        if m := re.fullmatch(r"\((cherry picked from|dependency part of) commit ([0-9a-f]{40})\)", line):
+            ids.append(f"{m[2]}:{'full' if m[1].startswith('cherry') else 'part'}")
+        elif m := re.fullmatch(r"Backport-(?:Bump|Image): (\S.*)", line):
+            ids.append(m[1])
+    return ids
