@@ -1,6 +1,6 @@
-"""The holds of a pick (5.1, 5.3, 5.5) that need no registry data of their own: ``pm-config``, ``wrapper``,
-``unsupported-lock``, ``major``, ``new-source`` (manifest lines and lockfile entries), ``new-direct-dep`` and ``build-logic``.
-``min-age`` and ``new-id`` are later."""
+"""The holds of a pick or a bump (5.1, 5.3, 5.5): ``pm-config``, ``wrapper``, ``unsupported-lock``, ``major``, ``new-source``
+(manifest lines and lockfile entries), ``new-direct-dep``, ``build-logic`` and ``min-age`` (registry age of what a commit
+introduces); and the ``new-id`` rounds (rule 2) around a stack of commits."""
 
 from __future__ import annotations
 
@@ -10,7 +10,11 @@ import posixpath
 import re
 import tomllib
 import xml.etree.ElementTree as ET
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, time, timedelta
+
+from sca.rules import norm
 
 from .change import Diff
 from .files import (
@@ -24,7 +28,9 @@ from .files import (
 )
 from .gitrepo import Git
 from .gradle import parse_xml
-from .locks.parse import LockError, new_sources, parse
+from .locks.parse import NPM, LockError, new_sources, parse
+from .majors import MANIFESTS, specs
+from .majors import diff as declared_diff
 
 PACKAGE_JSON = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "overrides", "resolutions")
 CATALOG_TABLES = ("versions", "libraries", "plugins", "bundles")
@@ -41,6 +47,7 @@ REFERENCE = re.compile(r"\$\{([\w.\-]+)\}|\$(\w+)")
 class Hold:
     code: str  # the reason code without the ``hold: `` prefix
     detail: tuple = field(default_factory=tuple)  # files, or the held changes
+    until: str = ""  # ``min-age``: the day (ISO date) the youngest introduced version is old enough
 
 
 def without(table: dict, path: tuple[str, ...]) -> dict:
@@ -212,10 +219,69 @@ def lock_source(g: Git, sha: str, paths: list[str], base: str, dev: str, allowed
     return Hold("new-source", tuple(found)) if found else None
 
 
-def judge(g: Git, sha: str, files: list[str], diff: Diff, sources: tuple[str, str, tuple[str, ...]] | None = None) -> Hold | None:
+@dataclass(frozen=True)
+class Age:
+    """The ``min-age`` input: a registry with ``release_age(ecosystem, package, version) -> timedelta``, the minimum in days, the time now."""
+
+    registry: object
+    days: int
+    now: datetime
+
+
+LOCKS = ("package-lock.json", "npm-shrinkwrap.json", "poetry.lock", "uv.lock")
+REGISTRY_HOST = ("git:", "file:", "url:", "workspace")
+
+
+def introduced(g: Git, sha: str, paths: list[str], changes: Diff) -> set[tuple[str, str, str]]:
+    """The ``(ecosystem, package, version)`` that commit ``sha`` newly introduces: lockfile entries from a registry that its first parent
+    lacks, and the new lowest version of a changed manifest or Gradle declaration the lock does not cover. Ecosystems: npm, pypi, maven."""
+    parent, out, locked, kinds = f"{sha}^1", set(), set(), {}
+    for path in (p for p in paths if matches(p, LOCKS)):
+        try:
+            head, before = parse(path, g.show(sha, path)), parse(path, g.show(parent, path))
+        except LockError:
+            continue
+        known = before.keys
+        for e in head.entries:
+            if e.key not in known and e.version and not e.host.startswith(REGISTRY_HOST):
+                out.add(("npm" if head.fmt == NPM else "pypi", e.name, e.version))
+                locked.add(norm(e.name))
+    for path in (p for p in paths if matches(p, MANIFESTS)):
+        kinds.update({name: "npm" if posixpath.basename(path) == "package.json" else "pypi" for name in specs(path, g.show(sha, path))})
+    for change in changes.changes:
+        kind = kinds.get(change.pkg) or ("maven" if ":" in change.pkg and not change.pkg.startswith(("plugin:", "tool:", "parent:")) else None)
+        if kind and norm(change.pkg) not in locked:
+            out.update((kind, change.pkg, v) for v in change.new)
+    return out
+
+
+def too_young(introduces: set[tuple[str, str, str]], age: Age) -> Hold | None:
+    """``min-age``: a version younger than ``age.days``; ``until`` is the day the youngest becomes old enough. A version the registry does
+    not know is not judged."""
+    found, until = [], None
+    for kind, name, version in sorted(introduces):
+        try:
+            old = age.registry.release_age(kind, name, version)
+        except LookupError:
+            continue
+        if old < timedelta(days=age.days):
+            moment = age.now - old + timedelta(days=age.days)
+            day = moment.date() if moment.time() == time.min else moment.date() + timedelta(days=1)
+            found.append(f"{name}@{version}")
+            until = max(until or day, day)
+    return Hold("min-age", tuple(found), until.isoformat()) if found else None
+
+
+def commit_packages(g: Git, sha: str, poms) -> set[tuple[str, str]]:
+    """The ``(normalized package, version)`` that a commit of the stack introduces (the lock diff and the changed declarations)."""
+    files = [p for p in g.lines("diff", "--name-only", "--no-renames", f"{sha}^1", sha) if is_dep(p)]
+    return {(norm(name), version) for _, name, version in introduced(g, sha, files, declared_diff(g, sha, files, poms))}
+
+
+def judge(g: Git, sha: str, files: list[str], diff: Diff, sources: tuple[str, str, tuple[str, ...]] | None = None, age: Age | None = None) -> Hold | None:
     """The hold of commit ``sha`` (all its changed paths in ``files``), or None. First match wins: pm-config,
-    wrapper, unsupported-lock, major, new-source, new-direct-dep, build-logic. ``sources`` = (Base, Dev, ``allowed_registries``)
-    turns on the lockfile entries of ``new-source``."""
+    wrapper, unsupported-lock, major, new-source, new-direct-dep, build-logic, min-age. ``sources`` = (Base, Dev, ``allowed_registries``)
+    turns on the lockfile entries of ``new-source``, ``age`` the ``min-age`` check (registry calls come last)."""
     parent = f"{sha}^1"
     if found := pm_config_changed(g, sha, files):
         return Hold("pm-config", tuple(found))
@@ -235,4 +301,36 @@ def judge(g: Git, sha: str, files: list[str], diff: Diff, sources: tuple[str, st
     tree = {p: g.show(parent, p) for p in g.lines("ls-tree", "-r", "--name-only", parent) if matches(p, GRADLE_FILES)} if "gradle.properties" in map(posixpath.basename, paths) else {}
     if bad := [p for p in paths if not package_ok(p, g.show(parent, p), g.show(sha, p), tree)]:
         return Hold("build-logic", tuple(bad))
-    return None
+    return too_young(introduced(g, sha, paths, diff), age) if age else None
+
+
+ROUNDS = 3  # rebuilds and rescans of the ``new-id`` rule
+
+
+@dataclass(frozen=True)
+class NewIds:
+    rounds: int  # rebuilds done
+    dropped: bool  # the whole deps lane was dropped
+    held: dict[str, tuple]  # key -> ids, the commits held by ``new-id``; ``*`` = every commit
+    ids: tuple[str, ...] = ()  # the ids still new when the lane was dropped
+
+
+def new_ids(build: Callable[[Mapping[str, tuple]], object], scan: Callable[[object], Mapping[str, set[tuple[str, str]]]], base: set[str],
+            rounds: int = ROUNDS) -> tuple[object, NewIds]:
+    """5.5 rule 2. ``build(held)`` makes the stack without the commits of ``held`` (key -> ids; ``*`` = every commit) and returns an object with
+    ``packages``: key -> the ``(normalized package, version)`` its commit introduces; ``scan(built)`` is the after-scan of its tree,
+    id -> the ``(package, version)`` that carry it; ``base`` are the ids of the Base scan. A new id holds the commits that introduced its
+    package version (``hold: new-id``), the tree is rebuilt and rescanned, at most ``rounds`` times; ids still new then, or with no
+    commit to blame, drop the whole lane. Returns the final build."""
+    held: dict[str, tuple] = {}
+    for done in range(rounds + 1):
+        built = build(held)
+        new = {i: carriers for i, carriers in scan(built).items() if i not in base}
+        if not new:
+            return built, NewIds(done, False, held)
+        blamed = {key: tuple(sorted(i for i, carriers in new.items() if carriers & packages)) for key, packages in built.packages.items()}
+        blamed = {k: v for k, v in blamed.items() if v}
+        if done == rounds or not blamed:
+            return build({"*": tuple(sorted(new))}), NewIds(done, True, {"*": tuple(sorted(new))}, tuple(sorted(new)))
+        held = {**held, **blamed}
+    raise AssertionError("unreachable")

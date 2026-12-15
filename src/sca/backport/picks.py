@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import posixpath
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from sca.rules import VersionError, norm
@@ -41,6 +42,8 @@ class Pick:
     lock_only: bool = False  # the pick changes lockfiles only
     closes: list[str] = field(default_factory=list)
     not_applied: list[str] = field(default_factory=list)  # the ids the pick would close, when it ended in a code of NOT_APPLIED
+    held_ids: list[str] = field(default_factory=list)  # the ids the pick would close, when it was held (``hold: ...``)
+    until: str = ""  # ``hold: min-age``: the day it is old enough
 
     @property
     def stack_id(self) -> str:
@@ -150,10 +153,12 @@ def lockfiles(g: Git, base: str) -> tuple[list[dict], list[str], dict[str, str]]
 
 
 def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), branch: str = BRANCH, locks: Locks | None = None,
-        allowed: tuple[str, ...] | None = None, rounds: int = ROUNDS, seconds: float = SECONDS) -> Stack:
+        allowed: tuple[str, ...] | None = None, rounds: int = ROUNDS, seconds: float = SECONDS, age: hygiene.Age | None = None,
+        held: Mapping[str, tuple] | None = None) -> Stack:
     """The stack of Dev's dependency commits on Base, oldest first, in the checkout ``g`` (left on ``branch``). ``locks`` turns on
     lock regeneration and the solver check (at most ``rounds`` reverts and ``seconds`` in all, then the tier is demoted with
-    ``solver-budget``), ``allowed`` (``allowed_registries``) the lockfile entries of ``hold: new-source``. A covered lockfile that
+    ``solver-budget``), ``allowed`` (``allowed_registries``) the lockfile entries of ``hold: new-source``, ``age`` the ``hold: min-age``
+    check, ``held`` the commits ``hold: new-id`` keeps out (key = dev sha, ``*`` = all). A covered lockfile that
     does not parse is never dropped: it is reverted with its pick, or demoted."""
     base_sha, dev_sha = g("rev-parse", f"{base}^{{commit}}"), g("rev-parse", f"{dev}^{{commit}}")
     merge_base = g("merge-base", base_sha, dev_sha)
@@ -175,8 +180,12 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
                 pick.code, pick.not_applied = "revert: solver", reverted[pick.sha]
             elif pick.sha in named or patch_id(g, f"{pick.sha}^1", pick.sha) in present_ids:
                 pick.code = "skip: already-present"
-            elif hold := hygiene.judge(g, pick.sha, [f for f in pick.files if live(f) or not is_dep(f)], diffs[pick.sha], sources):
-                pick.code, pick.detail = f"hold: {hold.code}", hold.detail
+            elif held and (pick.sha in held or "*" in held):
+                pick.code, pick.detail = "hold: new-id", held.get(pick.sha) or held["*"]
+                pick.held_ids = closes(diffs[pick.sha].changes, list(records))
+            elif hold := hygiene.judge(g, pick.sha, [f for f in pick.files if live(f) or not is_dep(f)], diffs[pick.sha], sources, age):
+                pick.code, pick.detail, pick.until = f"hold: {hold.code}", hold.detail, hold.until
+                pick.held_ids = closes(diffs[pick.sha].changes, list(records))
             else:
                 apply(g, pick, diffs[pick.sha].changes, list(records), live, regen)
                 if pick.code in NOT_APPLIED:
