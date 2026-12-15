@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
-from . import candidates, ci, need, state, window
+from . import candidates, ci, image, need, state, window
 from .findings import Findings
 from .ghapi import GitHub, GitHubError
 from .policy import Policy
@@ -32,6 +32,7 @@ class Run:
     force: bool = False
     app_slug: str | None = None  # the App bot identity ``<app-slug>[bot]`` of the fixer's own commits
     base_digests: Mapping[str, Mapping[str, str]] = field(default_factory=dict)  # per line: registry digests of the FROM tags (image lane)
+    pinned: Mapping[str, Mapping[str, str]] = field(default_factory=dict)  # per line: the digest pins of the FROM lines at Base (``image.pinned``)
 
 
 @dataclass
@@ -128,7 +129,8 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
                   and not human and result.tier_key == marker.tier_key)
     # a closing candidate needs package data (clone): by paths, any eligible one not on the branch; a cap leaves it open
     new_candidate = bool(fixable) and (cands.capped or bool(set(cands.eligible) - on_branch)) if found else False
-    result.triggers = need.triggers(fixable, marker, base_sha, today, new_candidate=new_candidate, force=run.force, ci_red=ci_red, baseline=baseline)
+    result.triggers = need.triggers(fixable, marker, base_sha, today, new_candidate=new_candidate, force=run.force, ci_red=ci_red, baseline=baseline,
+                                 digest_stale=image.stale(run.pinned.get(line, {}), digests))
     # 7 schedule
     immediate = set(result.triggers) & set(need.IMMEDIATE)
     if found is None:

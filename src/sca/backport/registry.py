@@ -1,11 +1,14 @@
 """Release age, published versions and fix versions of packages on their registries: npm, PyPI and Maven Central (Gradle). All
 network access goes through an injectable transport (the ``ghapi`` one: ``(method, url, headers, body) -> Response``), with the retry
 rule of ``ghapi``: 429, or 403 as a rate limit, retried with backoff at most ``RETRIES`` times; no token is sent. Only https URLs of the
-registry hosts are fetched (a redirect too); an answer over ``CAP`` bytes is an error; parsed versions and times are cached, not bodies."""
+registry hosts are fetched (a redirect too); an answer over ``CAP`` bytes is an error; parsed versions and times are cached, not bodies.
+The image part (``digest``, ``image_tags``) speaks the OCI distribution API to a short list of public registries, anonymously (the token
+dance of the registry, its realm on the same list); any other host is ``Denied``, the caller's ``image: private-registry``."""
 
 from __future__ import annotations
 
 import email.utils
+import hashlib
 import json
 import re
 import time
@@ -25,6 +28,15 @@ NPM, PYPI, MAVEN = "npm", "pypi", "maven"
 HOSTS = {NPM: "https://registry.npmjs.org", PYPI: "https://pypi.org/pypi", MAVEN: "https://repo1.maven.org/maven2"}
 ALLOWED = frozenset(urlsplit(u).hostname for u in HOSTS.values()) | {"files.pythonhosted.org"}
 CAP = 64 * 1024 * 1024
+IMAGE_HOSTS = {"docker.io": "registry-1.docker.io", "ghcr.io": "ghcr.io", "quay.io": "quay.io", "mcr.microsoft.com": "mcr.microsoft.com", "gcr.io": "gcr.io"}
+IMAGE_ALLOWED = frozenset(IMAGE_HOSTS.values()) | {"auth.docker.io"}  # the registries and the token realm of Docker Hub
+MANIFESTS = ", ".join(("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json",
+                       "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"))
+CHALLENGE = re.compile(r'(\w+)="([^"]*)"')
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
+NAME = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*")
+TAG_PAGES = 20
 HEADERS = {"Accept": "application/json", "User-Agent": "sca-backport"}
 PRE = re.compile(r"(?i)alpha|beta|\brc|[.\-_]rc|[.\-_]dev|snapshot|preview|[.\-_]m\d+$|[.\-_]pre")
 OPENER = urllib.request.OpenerDirector()  # https only: no file: or ftp: handler
@@ -34,6 +46,14 @@ for handler in (NoRedirect(), urllib.request.HTTPSHandler(), urllib.request.HTTP
 
 class RegistryError(RuntimeError):
     """A registry answered with an error (not a missing package, which is a ``LookupError``), or the answer is not acceptable."""
+
+
+class Denied(RegistryError):
+    """401 or 403 (not a rate limit): the registry wants credentials. ``challenge`` is its ``WWW-Authenticate`` header."""
+
+    def __init__(self, message: str, challenge: str = "") -> None:
+        super().__init__(message)
+        self.challenge = challenge
 
 
 def transport(method: str, url: str, headers: Mapping[str, str], body: bytes | None) -> Response:
@@ -50,9 +70,9 @@ def instant(text: str) -> datetime:
     return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(UTC)
 
 
-def acceptable(url: str) -> bool:
+def acceptable(url: str, hosts: frozenset[str] = ALLOWED) -> bool:
     parts = urlsplit(url)
-    return parts.scheme == "https" and parts.hostname in ALLOWED and not parts.username and parts.port in (None, 443)
+    return parts.scheme == "https" and parts.hostname in hosts and not parts.username and parts.port in (None, 443)
 
 
 class Registry:
@@ -61,25 +81,30 @@ class Registry:
         self.transport, self.sleep, self.now = transport, sleep, now
         self.index: dict[tuple[str, str], tuple[list[str], dict[str, datetime]]] = {}  # (ecosystem, package) -> versions, publish times
         self.modified: dict[str, datetime] = {}
+        self.tokens: dict[str, str] = {}  # (registry host, repository) -> anonymous bearer token
+        self.manifests: dict[tuple[str, str], str] = {}
 
-    def fetch(self, url: str, method: str = "GET") -> Response:
-        """The answer for ``url`` (https, a registry host). ``LookupError`` for a 404; a rate limit is retried with backoff; a redirect is
-        followed only to another acceptable URL."""
-        if not acceptable(url):
+    def fetch(self, url: str, method: str = "GET", headers: Mapping[str, str] = HEADERS, hosts: frozenset[str] = ALLOWED) -> Response:
+        """The answer for ``url`` (https, a registry host). ``LookupError`` for a 404, ``Denied`` for 401 and 403; a rate limit is retried with
+        backoff; a redirect is followed only to another acceptable URL, without an ``Authorization`` header to another host."""
+        if not acceptable(url, hosts):
             raise RegistryError(f"{url}: not an https URL of a registry host")
         for retry in range(RETRIES + 1):
-            response = self.transport(method, url, HEADERS, None)
+            response = self.transport(method, url, headers, None)
             for _ in range(3):
                 if response.status not in (301, 302, 307, 308) or "location" not in response.headers:
                     break
-                if not acceptable(response.headers["location"]):
+                if not acceptable(response.headers["location"], hosts):
                     raise RegistryError(f"{url}: redirect to {response.headers['location'][:80]}")
-                response = self.transport(method, response.headers["location"], HEADERS, None)
+                same = urlsplit(response.headers["location"]).hostname == urlsplit(url).hostname
+                response = self.transport(method, response.headers["location"], headers if same else HEADERS, None)
             if not rate_limited(response) or retry == RETRIES:
                 break
             self.sleep(wait_of(response, retry, time.time()))
         if response.status == 404:
             raise LookupError(url)
+        if response.status in (401, 403):
+            raise Denied(f"{url}: HTTP {response.status}", response.headers.get("www-authenticate", ""))
         if response.status >= 400:
             raise RegistryError(f"{url}: HTTP {response.status}")
         if len(response.body) > CAP:
@@ -155,3 +180,49 @@ class Registry:
     def pom(self, group: str, artifact: str, version: str) -> str:
         """A pom of Maven Central (the ``Poms`` registry of the majors)."""
         return self.fetch(f"{HOSTS[MAVEN]}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom").body.decode("utf-8", "replace")
+
+    def image_get(self, image: str, path: str, accept: str) -> Response:
+        """GET ``/v2/<repository>/<path>`` of ``image`` (``<host>/<repository>``): anonymous, one bearer token on a challenge. ``Denied`` for an
+        unlisted registry (nothing is fetched) or one that wants credentials; ``LookupError`` for a 404."""
+        host, _, repository = image.partition("/")
+        if host not in IMAGE_HOSTS or not NAME.fullmatch(repository):
+            raise Denied(f"{image}: not a public registry or not an image name")
+        url, key = f"https://{IMAGE_HOSTS[host]}/v2/{repository}/{path}", f"{host}/{repository}"
+        headers = {**HEADERS, "Accept": accept}
+        for _ in range(2):
+            if key in self.tokens:
+                headers["Authorization"] = f"Bearer {self.tokens[key]}"
+            try:
+                return self.fetch(url, headers=headers, hosts=IMAGE_ALLOWED)
+            except Denied as denied:
+                challenge = dict(CHALLENGE.findall(denied.challenge)) if denied.challenge.lower().startswith("bearer") and key not in self.tokens else {}
+                if "realm" not in challenge:
+                    raise
+                query = "&".join(f"{k}={quote(challenge[k], safe=':/')}" for k in ("service", "scope") if k in challenge)
+                realm = f"{challenge['realm']}{'&' if '?' in challenge['realm'] else '?'}{query}" if query else challenge["realm"]
+                answer = json.loads(self.fetch(realm, headers=HEADERS, hosts=IMAGE_ALLOWED).body)
+                token = answer.get("token") or answer.get("access_token")
+                if not isinstance(token, str) or not re.fullmatch(r"[\w.~+/=-]+", token):
+                    raise RegistryError(f"{realm}: no usable token") from None
+                self.tokens[key] = token
+        raise Denied(f"{url}: refused after a token")
+
+    def digest(self, image: str, tag: str) -> str:
+        """The index (manifest list) digest of ``image:tag``, or the manifest digest of a single-platform image: the sha256 of the manifest as served."""
+        if not TAG.fullmatch(tag):
+            raise RegistryError(f"not a tag: {tag[:40]!r}")
+        if (image, tag) not in self.manifests:
+            self.manifests[image, tag] = "sha256:" + hashlib.sha256(self.image_get(image, f"manifests/{tag}", MANIFESTS).body).hexdigest()
+        return self.manifests[image, tag]
+
+    def image_tags(self, image: str) -> list[str]:
+        """The tags of ``image`` (``tags/list``, a page at a time); a name that is not a tag is left out."""
+        tags, path = [], "tags/list?n=1000"
+        for _ in range(TAG_PAGES):
+            response = self.image_get(image, path, "application/json")
+            tags += [t for t in json.loads(response.body).get("tags") or [] if isinstance(t, str) and TAG.fullmatch(t)]
+            more = re.search(r'<([^>]*)>;\s*rel="next"', response.headers.get("link", ""))
+            if not more:
+                break
+            path = more.group(1).split("/v2/" + image.partition("/")[2] + "/", 1)[-1]
+        return tags

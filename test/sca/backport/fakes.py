@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
 from sca.backport.ghapi import Response
-from sca.backport.registry import Registry
+from sca.backport.registry import Denied, Registry
 
 PER_PAGE = 30
 ZERO = "0" * 40
@@ -247,6 +247,7 @@ class FakeRegistry:
         self.released: dict[tuple[str, str, str], datetime] = {}  # (ecosystem, package, version)
         self.digests: dict[tuple[str, str], str] = {}  # (image, tag) -> index digest
         self.tags: dict[str, list[str]] = {}
+        self.private: set[str] = set()  # images whose registry wants credentials
         self.poms: dict[tuple[str, str, str], str] = {}  # (group, artifact, version)
         self.available: dict[tuple[str, str], list[str]] = {}  # (ecosystem, package) -> published versions, oldest first
 
@@ -259,10 +260,16 @@ class FakeRegistry:
         return self.now - self.released[ecosystem, package, version]
 
     def digest(self, image: str, tag: str) -> str:
+        if image in self.private:
+            raise Denied(image)
+        if (image, tag) not in self.digests:
+            raise LookupError(image)
         return self.digests[image, tag]
 
     def image_tags(self, image: str) -> list[str]:
-        return self.tags[image]
+        if image in self.private:
+            raise Denied(image)
+        return self.tags.get(image, [])
 
     def pom(self, group: str, artifact: str, version: str) -> str:
         return self.poms[group, artifact, version]

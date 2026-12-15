@@ -40,14 +40,15 @@ def priority(records: Sequence[Record], own_scan: bool = False) -> str:
 
 def triggers(
     fixable_ids: Sequence[str], marker: Marker | None, base_sha: str, today: date, *,
-    new_candidate: bool, force: bool, ci_red: bool, baseline: Sequence[str] = (),
+    new_candidate: bool, force: bool, ci_red: bool, baseline: Sequence[str] = (), digest_stale: bool = False,
 ) -> list[str]:
     """The triggers of a line, in the order of ``TRIGGERS``. ``marker`` is the open PR's (None: no PR);
     ``baseline`` are the ids a merged, not yet released PR already delivered (used when there is no open PR).
-    ``digest`` needs the registry and is not computed yet."""
+    ``digest_stale``: a digest-pinned ``FROM`` of a release image differs from the registry (``image.stale``)."""
     found = {
         "fixable": bool(set(fixable_ids) - set(marker.fixable_ids if marker else baseline)),
         "dev-commit": new_candidate,
+        "digest": digest_stale,
         "hold-expired": bool(marker) and any(date.fromisoformat(h["until"]) <= today for h in marker.held),
         "base-moved": bool(marker) and marker.base_sha != base_sha,
         "ci-red": ci_red,
