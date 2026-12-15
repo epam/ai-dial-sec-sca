@@ -30,6 +30,8 @@ class Record:
     accepted: bool
     fixable: bool
     fixed: str = ""  # the fixed versions as the report lists them (comma separated)
+    installed: tuple[str, ...] = ()  # the installed versions of the record
+    upgrades: tuple[tuple[str, str | None, str | None], ...] = ()  # the engine's (installed, target, reason code) of the record
 
 
 @dataclass(frozen=True)
@@ -69,7 +71,8 @@ def is_fixable(vuln: Mapping) -> bool:
 
 def line_findings(report: Mapping, version: Mapping) -> LineFindings:
     records = tuple(
-        Record(v["id"], v.get("pkg_key") or norm(v["pkg"]), v["class"], v["severity"], bool(v.get("accepted")), is_fixable(v), v.get("fixed") or "")
+        Record(v["id"], v.get("pkg_key") or norm(v["pkg"]), v["class"], v["severity"], bool(v.get("accepted")), is_fixable(v), v.get("fixed") or "",
+               tuple(v.get("installed") or ()), tuple((u["installed"], u["target"], u.get("reason")) for u in v.get("upgrades") or ()))
         for v in version["vulns"]
         if v["severity"] in SEVERITIES
     )
