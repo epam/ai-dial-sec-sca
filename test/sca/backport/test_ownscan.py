@@ -22,7 +22,8 @@ def artifact_vuln(id_, pkg, severity, fixed, installed, cls="lang"):
             "upgrades": [{"installed": installed, "target": fixed.split(", ")[-1] or None, "reason": None if fixed else "no_fixed_version"}]}
 
 
-def test_own_scan_gives_the_same_ids_as_the_artifact_on_the_golden_repo(git_repo):
+def test_own_scan_over_a_recorded_trivy_json_gives_the_ids_of_an_equivalent_artifact(git_repo):
+    """The canned JSON stands in for Trivy: this checks the export and the mapping to records, not Trivy (see ``needs_trivy`` for that)."""
     git_repo.commit("golden", {"package-lock.json": json.dumps(LOCK), "requirements.txt": "Pillow==8.0.0\n", ".trivyignore": "CVE-2020-8203\n", "src/a.js": "a\n", "trivy.yaml": "ignorefile: x\n"})
     seen = []
 
@@ -119,3 +120,25 @@ def test_real_trivy_on_a_golden_tree(tmp_path):
     scan = ownscan.found(runner(tmp_path))
     assert scan and all(f.pkg == "lodash" and f.id for f in scan)
     assert "CVE-2020-8203" in {f.id for f in scan}  # the ignore file of the tree is not read
+
+
+POM = """<project><dependencies><dependency><groupId>a</groupId><artifactId>b</artifactId><version>1</version></dependency></dependencies>
+<repositories><repository><id>evil</id><url>https://evil.example/repo</url></repository></repositories>
+<build><pluginRepositories><pluginRepository><id>p</id><url>https://evil.example/p</url></pluginRepository></pluginRepositories></build></project>"""
+
+
+def test_the_export_strips_repositories_from_poms_and_skips_symlinks(git_repo):
+    git_repo.commit("tree", {"pom.xml": POM, "sub/pom.xml": POM, "package-lock.json": "{}"})
+    g = Git(git_repo.path)
+    link = g.raw("hash-object", "-w", "--stdin", input=b"../package-lock.json").stdout.decode().strip()
+    g("update-index", "--add", "--cacheinfo", f"120000,{link},linked/package.json")
+    git_repo.git("commit", "-q", "-m", "link")
+    seen = {}
+
+    def runner(tree):
+        seen.update({p.relative_to(tree).as_posix(): p.read_text("utf-8") for p in tree.rglob("*") if p.is_file()})
+        return {"Results": []}
+
+    ownscan.Scanner(runner).scan(g, "HEAD")
+    assert sorted(seen) == ["package-lock.json", "pom.xml", "sub/pom.xml"]  # the symlink is not exported
+    assert all("evil.example" not in text and "repositor" not in text.lower() and "<artifactId>b</artifactId>" in text for name, text in seen.items() if name.endswith("pom.xml"))

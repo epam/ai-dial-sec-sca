@@ -43,10 +43,26 @@ def test_a_demotion_drops_the_fixable_ids_of_its_lane_and_the_expected_image_ids
     assert account(records, dropped=("image",)).leftovers["CVE-2"] == "dropped-by-demotion"
 
 
-def test_a_closed_id_with_no_pick_or_bump_of_its_own_is_linked_to_the_lock_only_picks():
+def test_a_closed_id_with_no_pick_or_bump_of_its_own_is_linked_to_every_landed_deps_commit_never_to_nothing():
     lock = pick("p1", lock_only=True)
-    out = account([rec("CVE-1")], closed={"CVE-1"}, picks=[lock])
-    assert out.closed == {"CVE-1": ("p1:full",)}
+    bumped = Bump("e", "npm", "1", "2", ["CVE-9"], new_sha="b1")
+    out = account([rec("CVE-1")], closed={"CVE-1"}, picks=[lock, pick("p2", "hold: major")], bumps=Bumps([bumped]))
+    assert out.closed == {"CVE-1": ("p1:full", "e@1>2")}
+
+
+def test_a_held_lock_only_pick_keeps_its_code_and_day_for_a_transitive_id_a_bump_that_was_tried_has_the_last_word():
+    held = pick("p1", "hold: min-age", held_ids=["CVE-1", "CVE-2"], until="2026-12-17")
+    out = account([rec("CVE-1", "dep"), rec("CVE-2", "other")], picks=[held], bumps=Bumps([], {"CVE-1": "no-direct-path", "CVE-2": "no-direct-path"}))
+    assert out.leftovers == {"CVE-1": "hold: min-age", "CVE-2": "hold: min-age"} and out.until == {"CVE-1": "2026-12-17", "CVE-2": "2026-12-17"}
+    tried = Bump("other", "npm", "1", "2", ["CVE-2"], code="hold: new-source", until="2026-12-20")
+    out = account([rec("CVE-1", "dep"), rec("CVE-2", "other")], picks=[held], bumps=Bumps([tried], {"CVE-2": "hold: new-source"}))
+    assert out.leftovers == {"CVE-1": "hold: min-age", "CVE-2": "hold: new-source"} and out.until["CVE-2"] == "2026-12-20"
+
+
+def test_an_id_with_a_language_and_an_os_record_is_a_language_id_and_bump_details_are_carried():
+    out = account([rec("CVE-1", cls="os", pkg="libc"), rec("CVE-1", pkg="lodash")], bumps=Bumps([], {"CVE-1": "bump: unsupported-ecosystem"}, {"CVE-1": "a version literal in a build file"}))
+    assert out.leftovers == {"CVE-1": "bump: unsupported-ecosystem"} and out.details == {"CVE-1": "a version literal in a build file"}
+    assert account([rec("CVE-1", cls="os", pkg="libc"), rec("CVE-1", pkg="lodash")], closed={"CVE-1"}, picks=[pick("p1", closes=["CVE-1"])]).closed == {"CVE-1": ("p1:full",)}
 
 
 def test_the_new_id_lane_drop_holds_every_pick_and_bump_so_their_ids_are_leftovers_hold_new_id():
@@ -59,9 +75,35 @@ def test_cve_ids_come_first():
     assert ordered(["GHSA-b", "CVE-2", "MAL-1", "CVE-1"]) == ["CVE-1", "CVE-2", "GHSA-b", "MAL-1"]
 
 
+def oracle(cls, fixed, accepted, state, lane):
+    """The expected outcome of the two ids of the grid (CVE-1: may be accepted, may have a pick; CVE-2: plain, may have a bump), written
+    from the spec rules and not from the code: ``closed``, ``expected`` or the reason code."""
+    lang = cls == "lang"
+
+    def outcome(first):
+        fixable = bool(fixed) and not (first and accepted)
+        if lang and fixable and state in (0, 3):
+            return "closed"
+        if not lang and first and fixable and state == 0:
+            return "expected"
+        if first and accepted:
+            return "accepted"
+        if not fixable:
+            return "no-fix"
+        if lane == ("deps" if lang else "image"):
+            return "dropped-by-demotion"
+        if not lang:
+            return "image-unfixed"
+        if first:
+            return {1: "hold: new-source", 2: "not-applied"}.get(state, "no-direct-path")
+        return "pending-release" if state == 4 else "no-direct-path"
+
+    return outcome(True), outcome(False)
+
+
 @pytest.mark.parametrize("cls, fixed, accepted, state, lane", list(itertools.product(("lang", "os"), ("2.0.0", ""), (False, True), range(6), ("", "deps", "image"))))
 def test_invariant_every_in_scope_id_is_closed_expected_or_has_exactly_one_known_reason(cls, fixed, accepted, state, lane):
-    """Property over the scenario grid: class x fix x acceptance x deps state (picked, held, not applied, bumped, bump leftover, nothing) x dropped lane."""
+    """Grid: class x fix x acceptance x deps state (picked, held, not applied, bumped, bump leftover, nothing) x dropped lane, against an oracle."""
     records = [rec("CVE-1", cls=cls, fixed=fixed, accepted=accepted), rec("CVE-2", pkg="a", cls=cls, fixed=fixed)]
     picks = [[pick("p", closes=["CVE-1"])], [pick("p", "hold: new-source", held_ids=["CVE-1"])], [pick("p", "skip: lock", not_applied=["CVE-1"])], [], [], []][state]
     bumps = Bumps([Bump("a", "npm", "1", "2", ["CVE-2"], new_sha="b")] if state == 3 else [], {"CVE-2": "pending-release"} if state == 4 else {})
@@ -71,4 +113,6 @@ def test_invariant_every_in_scope_id_is_closed_expected_or_has_exactly_one_known
     assert set(out.closed) | set(out.expected) | set(out.leftovers) == ids
     assert not (set(out.closed) & set(out.expected)) and not ({*out.closed, *out.expected} & set(out.leftovers))
     assert set(out.leftovers.values()) <= ID_CODES
-
+    got = {i: "closed" if i in out.closed else "expected" if i in out.expected else out.leftovers[i] for i in ids}
+    first, second = oracle(cls, fixed, accepted, state, lane)
+    assert got == {"CVE-1": first, "CVE-2": second}

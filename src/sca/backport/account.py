@@ -4,7 +4,7 @@ and the closed and expected ids are linked to their picks, bumps or image commit
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .bumps import Bumps, target
 from .findings import Record
@@ -16,6 +16,8 @@ class Accounting:
     closed: dict[str, tuple[str, ...]]  # deps lane: id -> the stack ids of the picks and bumps that carry it
     expected: dict[str, tuple[str, ...]]  # image lane: id -> the stack ids of its image commits
     leftovers: dict[str, str]  # id -> its one reason code
+    until: dict[str, str] = field(default_factory=dict)  # id -> the day a ``hold: min-age`` ends (when known)
+    details: dict[str, str] = field(default_factory=dict)  # id -> why, for the leftovers of a bump that have a text
 
 
 def ordered(ids) -> list[str]:
@@ -38,18 +40,21 @@ def account(records: Collection[Record], closed: Collection[str] = (), picks: Co
     for r in records:
         by_id.setdefault(r.id, []).append(r)
     landed = [p for p in picks if p.new_sha]
-    lock_only = tuple(p.stack_id for p in landed if p.lock_only)
-    explained: dict[str, str] = {}
+    every = tuple(p.stack_id for p in landed) + tuple(b.stack_id for b in bumps.bumps if b.new_sha)  # the deps commits of the stack
+    explained: dict[str, Pick] = {}
     for p in picks:  # the first pick in stack order wins
         for i in p.held_ids + p.not_applied:
             if p.code.startswith("hold:") or p.code in NOT_APPLIED:
-                explained.setdefault(i, pick_reason(p))
+                explained.setdefault(i, p)
+    attempted = {i: b for b in bumps.bumps for i in b.ids}  # the ids of a package a bump was tried for
     out = Accounting({}, {}, {})
     for vid, recs in by_id.items():
-        lang = recs[0].cls == "lang"
+        lang = any(r.cls == "lang" for r in recs)  # an id with both classes is a language id
+        recs = [r for r in recs if (r.cls == "lang") == lang]
         if vid in closed and lang and any(r.fixable for r in recs):
-            out.closed[vid] = tuple(p.stack_id for p in landed if vid in p.closes) + tuple(b.stack_id for b in bumps.bumps if b.new_sha and vid in b.ids) or lock_only
-        elif expected and vid in expected and not lang:
+            linked = tuple(p.stack_id for p in landed if vid in p.closes) + tuple(b.stack_id for b in bumps.bumps if b.new_sha and vid in b.ids)
+            out.closed[vid] = linked or every
+        elif expected and vid in expected and not lang and any(r.fixable for r in recs):
             out.expected[vid] = tuple(expected[vid])
         elif all(r.accepted for r in recs):
             out.leftovers[vid] = "accepted"
@@ -60,7 +65,17 @@ def account(records: Collection[Record], closed: Collection[str] = (), picks: Co
         elif ("deps" if lang else "image") in dropped:
             out.leftovers[vid] = "dropped-by-demotion"
         elif lang:
-            out.leftovers[vid] = bumps.leftovers.get(vid) or explained.get(vid) or "no-direct-path"
+            held = explained.get(vid)
+            if vid in attempted or held is None:  # a bump was tried: its result is the last word; else the held pick's code with its day
+                out.leftovers[vid] = bumps.leftovers.get(vid) or (pick_reason(held) if held else "no-direct-path")
+                if vid in bumps.details:
+                    out.details[vid] = bumps.details[vid]
+                if vid in attempted and attempted[vid].until:
+                    out.until[vid] = attempted[vid].until
+            else:
+                out.leftovers[vid] = pick_reason(held)
+                if held.until:
+                    out.until[vid] = held.until
         else:
             out.leftovers[vid] = (image or {}).get(vid, "image-unfixed")
     return out

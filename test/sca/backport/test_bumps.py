@@ -40,7 +40,7 @@ def test_the_rewrite_keeps_the_operator_and_never_a_spec_that_misses_the_target(
 
 def test_edits_of_each_manifest_kind_change_only_the_named_specifier():
     pkg = '{\n  "dependencies": {\n    "lodash.merge": "~1.0.0",\n    "other": "~1.0.0"\n  }\n}\n'
-    assert bumps.edit_manifest("a/package.json", pkg, "lodash.merge", "~1.0.0", "~1.2.0") == pkg.replace('"lodash.merge": "~1.0.0"', '"lodash.merge": "~1.2.0"')
+    assert bumps.edit_manifest("a/package.json", pkg, "lodash.merge", "~1.0.0", "~1.2.0", "dependencies") == pkg.replace('"lodash.merge": "~1.0.0"', '"lodash.merge": "~1.2.0"')
     req = "Foo_Bar[extra]==1.0  # keep\nother==1.0\n"
     assert bumps.edit_manifest("requirements.txt", req, "foo-bar", "==1.0", "==1.2") == "Foo_Bar[extra]==1.2  # keep\nother==1.0\n"
     poetry = '[tool.poetry.dependencies]\npython = "^3.9"\nurllib3 = "^1.0.0"\nrequests = {version = "^2.0.0", extras = ["x"]}\n'
@@ -48,7 +48,10 @@ def test_edits_of_each_manifest_kind_change_only_the_named_specifier():
     assert 'version = "^2.5.0"' in bumps.edit_manifest("pyproject.toml", poetry, "requests", "^2.0.0", "^2.5.0")
     pep = '[project]\ndependencies = [\n  "Requests[security]>=2.0,<3 ; python_version > \'3\'",\n]\n'
     assert bumps.edit_manifest("pyproject.toml", pep, "requests", ">=2.0,<3", ">=2.5,<3") == pep.replace(">=2.0,<3", ">=2.5,<3")
-    assert bumps.edit_manifest("package.json", pkg, "missing", "1", "2") is None
+    assert bumps.edit_manifest("package.json", pkg, "missing", "1", "2", "dependencies") is None
+    both = '{\n  "dependencies": {\n    "x": "~1.0.0"\n  },\n  "peerDependencies": {\n    "x": "~1.0.0"\n  },\n  "devDependencies": {\n    "x": "~1.0.0"\n  }\n}\n'
+    out = bumps.edit_manifest("package.json", both, "x", "~1.0.0", "~1.2.0", "devDependencies")
+    assert out.count("~1.2.0") == 1 and out.index("~1.2.0") > out.index("devDependencies") and bumps.edit_manifest("package.json", both, "x", "~1.0.0", "~1.2.0", "peerDependencies") is None
 
 
 def test_gradle_edits_touch_the_catalog_version_or_the_property_and_never_a_version_shared_with_another_coordinate():
@@ -58,14 +61,14 @@ def test_gradle_edits_touch_the_catalog_version_or_the_property_and_never_a_vers
     files = {"gradle/libs.versions.toml": catalog}
     edited, old = bumps.java_edit(files, norm("com.google.guava:guava"), "31.1-jre")
     assert old == "31.0-jre" and edited == {"gradle/libs.versions.toml": catalog.replace('guava = "31.0-jre"', 'guava = "31.1-jre"')}
-    assert bumps.java_edit(files, norm("com.fasterxml.jackson.core:jackson-databind"), "2.15.4") is None  # shared ref
+    assert "shared" in bumps.java_edit(files, norm("com.fasterxml.jackson.core:jackson-databind"), "2.15.4")  # shared ref
     assert bumps.java_edit(files, norm("org.x:lit"), "1.1")[0]["gradle/libs.versions.toml"].count('lit = "org.x:lit:1.1"') == 1
     assert 'version = "1.2"' in bumps.java_edit(files, norm("org.x:tab"), "1.2")[0]["gradle/libs.versions.toml"]
     build = "dependencies {\n    implementation \"org.a:b:${bVersion}\"\n    implementation \"org.a:c:$shared\"\n    implementation \"org.a:d:$shared\"\n}\n"
     props = {"gradle.properties": "bVersion=1.0\nshared=2.0\n", "build.gradle": build}
     assert bumps.java_edit(props, norm("org.a:b"), "1.4") == ({"gradle.properties": "bVersion=1.4\nshared=2.0\n"}, "1.0")
-    assert bumps.java_edit(props, norm("org.a:c"), "2.4") is None
-    assert bumps.java_edit({"build.gradle": 'dependencies { implementation "org.a:e:1.0" }\n'}, norm("org.a:e"), "1.1") is None  # a literal in the build file: no path
+    assert "shared" in bumps.java_edit(props, norm("org.a:c"), "2.4")
+    assert bumps.java_edit({"build.gradle": 'dependencies { implementation "org.a:e:1.0" }\n'}, norm("org.a:e"), "1.1") == "a version literal in a build file"
 
 
 def rec(id_, pkg="lodash", fixed="1.2.0", installed=("1.0.0",), **kw):
@@ -134,6 +137,7 @@ def test_leftovers_pending_release_no_direct_path_major_only_unsupported_ecosyst
     assert out.leftovers == {"CVE-1": "pending-release", "CVE-2": "no-direct-path", "CVE-3": "major-only", "CVE-4": "bump: unsupported-ecosystem",
                              "CVE-5": "bump: unsupported-ecosystem", "CVE-6": "no-fix", "CVE-7": "no-fix", "CVE-8": "no-fix"}
     assert out.bumps == [] and g("rev-parse", "HEAD") == stack.head  # a leftover writes nothing
+    assert out.details["CVE-5"] == "declared in a pom.xml" and out.details["CVE-4"] == "the manifest has no bump rewrite"
 
 
 def test_an_ecosystem_whose_lockfile_is_not_supported_on_the_line_has_no_bumps_and_an_id_a_pick_closed_is_not_bumped(git_repo):
@@ -199,3 +203,63 @@ def test_a_failed_update_a_failed_solver_check_and_an_unknown_source_take_the_bu
     stack, g, out = bump(locked, [rec("CVE-1")], locks=Locks(runner(**effects), env={}), allowed=DEFAULT_REGISTRIES)
     assert (out.bumps[0].code, out.leftovers) == (code, {"CVE-1": leftover})
     assert g("rev-parse", "HEAD") == stack.head and g("status", "--porcelain") == ""
+
+
+def test_a_gradle_literal_a_shared_property_and_an_upper_bound_are_leftovers_with_a_detail(git_repo):
+    files = {"build.gradle": 'dependencies {\n    implementation "org.a:lit:1.0"\n    implementation "org.a:c:$shared"\n    implementation "org.a:d:$shared"\n}\n',
+             "gradle.properties": "shared=2.0\n", "package.json": '{"dependencies": {"capped": ">=1.0.0 <1.1.0"}}\n'}
+    line = Line(git_repo, files)
+    records = [rec("CVE-1", "org.a:lit", "1.1", ("1.0",)), rec("CVE-2", "org.a:c", "2.4", ("2.0",)), rec("CVE-3", "capped", "1.2.0", ("1.0.0",))]
+    stack, g, out = bump(line, records, FakeRegistry(NOW))
+    assert out.leftovers == {"CVE-1": "bump: unsupported-ecosystem", "CVE-2": "bump: unsupported-ecosystem", "CVE-3": "no-direct-path"}
+    assert out.details["CVE-1"] == "a version literal in a build file" and "shared" in out.details["CVE-2"] and out.details["CVE-3"] == "range upper bound excludes 1.2.0"
+    assert g("rev-parse", "HEAD") == stack.head
+
+
+@pytest.mark.parametrize("bad", ["1.2.4\nsystemProp.x=1", "1.2.4 ", "-1.0", "1.2;rm", "1.2.4\r\nx=1", "x1.0"])
+def test_a_target_that_is_not_a_plain_version_is_unparsable_before_any_file_is_touched(git_repo, bad):
+    """The target reaches gradle.properties, the catalog, package.json and pyproject.toml: none may be written."""
+    files = {**ALL, "gradle.properties": "jackson=2.15.0\nguava=31.0-jre\n"}
+    line = Line(git_repo, files)
+    names = [("lodash", "1.0.0"), ("urllib3", "1.0.0"), ("com.fasterxml.jackson.core:jackson-databind", "2.15.0"), ("com.google.guava:guava", "31.0-jre")]
+    records = [rec(f"CVE-{n}", p, bad, (v,), upgrades=((v, bad, None),)) for n, (p, v) in enumerate(names)]
+    stack, g, out = bump(line, records, registry())
+    assert out.bumps == [] and set(out.leftovers.values()) == {"version-unparsable"} and len(out.leftovers) == 4
+    assert g("rev-parse", "HEAD") == stack.head and g("status", "--porcelain") == ""
+
+
+def workspace_runner(extra, **kw):
+    """npm that, like ``--save-exact`` in a workspace, also rewrites the manifest of another package."""
+    inner = runner(**kw)
+    base = inner.effects["npm install lodash@"]
+
+    def targeted(cwd):
+        base(cwd)
+        extra(cwd)
+
+    inner.effects["npm install lodash@"] = targeted
+    return inner
+
+
+def test_the_targeted_update_puts_back_every_other_manifest_npm_touched_and_checks_the_locked_version(tmp_path):
+    root = tmp_path
+    (root / "packages").mkdir()
+    (root / "package.json").write_text(manifest(), "utf-8")
+    (root / "packages" / "package.json").write_text('{"name": "member"}', "utf-8")
+    (root / LOCK).write_text(npm_lock(), "utf-8")
+    r = workspace_runner(lambda cwd: (cwd / "packages" / "package.json").write_text('{"name": "member", "dependencies": {"lodash": "1.2.0"}}', "utf-8"))
+    assert Locks(r, env={}).update(root, LOCK, "lodash", "1.2.0", manifest=("package.json", manifest())) is None
+    assert (root / "packages" / "package.json").read_text("utf-8") == '{"name": "member"}' and (root / "package.json").read_text("utf-8") == manifest()
+    # the lock still has the old version: the update did not happen
+    (root / LOCK).write_text(npm_lock(), "utf-8")
+    quiet = Runner({"npm": "10.9.2"}, {})
+    assert "locked at 1.0.0, not 1.2.0" in Locks(quiet, env={}).update(root, LOCK, "lodash", "1.2.0", manifest=("package.json", manifest()))
+
+
+@pytest.mark.parametrize("pkg, version", [("--registry=http://x", "1.2.0"), ("lodash", "-1.2.0")])
+def test_a_name_that_looks_like_an_option_never_reaches_a_command(tmp_path, pkg, version):
+    (tmp_path / "package.json").write_text(manifest(), "utf-8")
+    (tmp_path / LOCK).write_text(npm_lock(), "utf-8")
+    r = Runner({"npm": "10.9.2"}, {})
+    assert "refused" in Locks(r, env={}).update(tmp_path, LOCK, pkg, version)
+    assert r.calls == []

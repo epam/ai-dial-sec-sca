@@ -31,6 +31,7 @@ from .gradle import parse_xml
 from .locks.parse import NPM, LockError, new_sources, parse
 from .majors import MANIFESTS, specs
 from .majors import diff as declared_diff
+from .registry import RegistryError
 
 PACKAGE_JSON = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "overrides", "resolutions")
 CATALOG_TABLES = ("versions", "libraries", "plugins", "bundles")
@@ -229,7 +230,7 @@ class Age:
 
 
 LOCKS = ("package-lock.json", "npm-shrinkwrap.json", "poetry.lock", "uv.lock")
-REGISTRY_HOST = ("git:", "file:", "url:", "workspace")
+DEFAULT_HOSTS = ("default", "registry.npmjs.org", "pypi.org", "files.pythonhosted.org")  # the registries whose release time is known
 
 
 def introduced(g: Git, sha: str, paths: list[str], changes: Diff) -> set[tuple[str, str, str]]:
@@ -243,9 +244,10 @@ def introduced(g: Git, sha: str, paths: list[str], changes: Diff) -> set[tuple[s
             continue
         known = before.keys
         for e in head.entries:
-            if e.key not in known and e.version and not e.host.startswith(REGISTRY_HOST):
-                out.add(("npm" if head.fmt == NPM else "pypi", e.name, e.version))
-                locked.add(norm(e.name))
+            if e.key not in known and e.version:
+                locked.add(norm(e.name))  # the lock decides this package, whatever its host
+                if e.host in DEFAULT_HOSTS:
+                    out.add(("npm" if head.fmt == NPM else "pypi", e.name, e.version))
     for path in (p for p in paths if matches(p, MANIFESTS)):
         kinds.update({name: "npm" if posixpath.basename(path) == "package.json" else "pypi" for name in specs(path, g.show(sha, path))})
     for change in changes.changes:
@@ -256,20 +258,22 @@ def introduced(g: Git, sha: str, paths: list[str], changes: Diff) -> set[tuple[s
 
 
 def too_young(introduces: set[tuple[str, str, str]], age: Age) -> Hold | None:
-    """``min-age``: a version younger than ``age.days``; ``until`` is the day the youngest becomes old enough. A version the registry does
-    not know is not judged."""
+    """``min-age`` (5.5 rule 1): a version younger than ``age.days``; ``until`` is the day the youngest becomes old enough. A version whose
+    release time the registry cannot give is held too, with an unknown day (``until`` empty, listed as ``name@version?``) and checked
+    again next run. ``introduces`` holds default-registry entries only (``introduced``): other hosts are not judged."""
     found, until = [], None
     for kind, name, version in sorted(introduces):
         try:
             old = age.registry.release_age(kind, name, version)
-        except LookupError:
+        except (LookupError, RegistryError):
+            found.append(f"{name}@{version}?")
             continue
         if old < timedelta(days=age.days):
             moment = age.now - old + timedelta(days=age.days)
             day = moment.date() if moment.time() == time.min else moment.date() + timedelta(days=1)
             found.append(f"{name}@{version}")
             until = max(until or day, day)
-    return Hold("min-age", tuple(found), until.isoformat()) if found else None
+    return Hold("min-age", tuple(found), until.isoformat() if until else "") if found else None
 
 
 def commit_packages(g: Git, sha: str, poms) -> set[tuple[str, str]]:

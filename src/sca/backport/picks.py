@@ -78,6 +78,19 @@ def closes(changes: list[Change], records: list[Record]) -> list[str]:
     return sorted(ids)
 
 
+def would_close(g: Git, sha: str, changes: list[Change], records: list[Record], poms: Poms) -> list[str]:
+    """The ids a commit would close: by its manifest changes, and by the lock entries it introduces (a lock-only pick of a transitive package)."""
+    ids = set(closes(changes, records))
+    for name, version in hygiene.commit_packages(g, sha, poms):
+        for record in records:
+            try:
+                if record.cls == "lang" and record.fixable and record.fixed and record.pkg == name and safe_for(version, {"fixed": record.fixed}):
+                    ids.add(record.id)
+            except VersionError:
+                pass
+    return sorted(ids)
+
+
 def apply(g: Git, pick: Pick, changes: list[Change], records: list[Record], live=is_dep, regen=None) -> None:
     """Apply ``pick`` on HEAD; fills the code and the result. ``live`` names the dependency files of the ecosystems whose lane runs;
     ``regen(path)`` regenerates a lockfile that kept the Base side and returns the failure, or None."""
@@ -182,14 +195,14 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
                 pick.code = "skip: already-present"
             elif held and (pick.sha in held or "*" in held):
                 pick.code, pick.detail = "hold: new-id", held.get(pick.sha) or held["*"]
-                pick.held_ids = closes(diffs[pick.sha].changes, list(records))
+                pick.held_ids = would_close(g, pick.sha, diffs[pick.sha].changes, list(records), poms)
             elif hold := hygiene.judge(g, pick.sha, [f for f in pick.files if live(f) or not is_dep(f)], diffs[pick.sha], sources, age):
                 pick.code, pick.detail, pick.until = f"hold: {hold.code}", hold.detail, hold.until
-                pick.held_ids = closes(diffs[pick.sha].changes, list(records))
+                pick.held_ids = would_close(g, pick.sha, diffs[pick.sha].changes, list(records), poms)
             else:
                 apply(g, pick, diffs[pick.sha].changes, list(records), live, regen)
                 if pick.code in NOT_APPLIED:
-                    pick.not_applied = closes(diffs[pick.sha].changes, list(records))
+                    pick.not_applied = would_close(g, pick.sha, diffs[pick.sha].changes, list(records), poms)
 
         for sha in g.lines("rev-list", "--first-parent", "--reverse", f"{merge_base}..{dev_sha}"):
             if not g("show", "-s", "--format=%P", sha):

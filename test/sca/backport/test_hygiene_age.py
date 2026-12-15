@@ -20,9 +20,11 @@ def test_too_young_names_the_day_the_youngest_version_is_old_enough():
     fake.released.update({("npm", "a", "1.0.0"): NOW - timedelta(days=1), ("pypi", "b", "2.0"): NOW - timedelta(hours=1), ("npm", "old", "1.0.0"): NOW - timedelta(days=9)})
     age = hygiene.Age(fake, 3, NOW)
     hold = hygiene.too_young({("npm", "a", "1.0.0"), ("pypi", "b", "2.0"), ("npm", "old", "1.0.0"), ("npm", "unknown", "1.0.0")}, age)
-    assert (hold.code, hold.detail, hold.until) == ("min-age", ("a@1.0.0", "b@2.0"), "2026-12-18")  # b: old enough at 11:00 on the 17th, so from the 18th
+    assert (hold.code, hold.detail, hold.until) == ("min-age", ("a@1.0.0", "unknown@1.0.0?", "b@2.0"), "2026-12-18")  # b: old enough at 11:00 on the 17th, so from the 18th
     assert hygiene.too_young({("npm", "old", "1.0.0")}, age) is None
     assert hygiene.too_young({("npm", "a", "1.0.0")}, hygiene.Age(fake, 1, NOW)) is None  # exactly old enough
+    only = hygiene.too_young({("npm", "unknown", "1.0.0"), ("npm", "old", "1.0.0")}, age)  # no release time: held, the day unknown
+    assert (only.code, only.detail, only.until) == ("min-age", ("unknown@1.0.0?",), "")
     midnight = FakeRegistry(NOW)
     midnight.released[("npm", "m", "1")] = NOW - timedelta(days=2, hours=12)
     assert hygiene.too_young({("npm", "m", "1")}, hygiene.Age(midnight, 3, NOW)).until == "2026-12-15"  # old enough at 00:00 on the 15th
@@ -96,3 +98,14 @@ def test_new_id_with_the_pick_loop_holds_the_pick_that_introduced_the_package_an
     else:
         assert (info.rounds, info.dropped, info.held) == (1, False, {b: ("CVE-X",)})
         assert [c[:2] for c in codes] == [(a, "picked: full"), (b, "hold: new-id")]
+
+
+def test_a_lock_entry_from_another_host_is_not_judged_for_its_age_and_a_default_registry_entry_without_a_release_time_is_held(git_repo):
+    line = Line(git_repo, {"package.json": manifest(), LOCK: npm_lock()})
+    other = line.dev("bump lodash", {"package.json": manifest("1.2.0"), LOCK: npm_lock("1.2.0", host="download.pytorch.org")})
+    nothing = line.dev("bump again", {"package.json": manifest("1.3.0"), LOCK: npm_lock("1.3.0")})
+    fake = FakeRegistry(NOW)  # knows no release time
+    stack = line.run([], fake, age=hygiene.Age(fake, 3, NOW), allowed=("registry.npmjs.org", "download.pytorch.org"))
+    first, second = stack.picks
+    assert (first.sha, first.code) == (other, "picked: full")
+    assert (second.sha, second.code, second.until, second.detail) == (nothing, "hold: min-age", "", ("lodash@1.3.0?",))

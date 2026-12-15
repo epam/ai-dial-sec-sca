@@ -14,6 +14,8 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
+from sca.rules import norm
+
 from ..files import PARSE_ERRORS
 from .parse import NPM, POETRY, UV, LockError, parse
 
@@ -110,6 +112,16 @@ def snapshot(root: Path, lock: str, dest: Path) -> str | None:
     return None
 
 
+def manifests(root: Path) -> dict[Path, str]:
+    """Every ``package.json`` under ``root`` (not in ``node_modules``) with its text."""
+    out = {}
+    for directory, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in SKIP_COPY]
+        if "package.json" in files and not linked(Path(directory, "package.json")):
+            out[Path(directory, "package.json")] = Path(directory, "package.json").read_text("utf-8")
+    return out
+
+
 class Locks:
     """The toolchain of a line (``python``: its Python for uv) and the commands per lockfile. ``env`` is added to the allowlisted
     variables of the process and wins over them."""
@@ -172,8 +184,11 @@ class Locks:
     def update(self, root: Path, lock: str, pkg: str, version: str, read: Reader | None = None, manifest: tuple[str, str] | None = None) -> str | None:
         """The targeted update of ``pkg`` to ``version`` in ``lock`` in place (5.4 table, column Targeted update; allowed for bumps only,
         section 6); ``None`` on success, else the reason. ``manifest`` = (path, text) of the manifest the bump rewrote: npm's
-        ``--save-exact`` rewrites it, so the text is put back and the lock is regenerated lock-only, which keeps the locked version and
-        the operator of the specifier."""
+        ``--save-exact`` rewrites it (and, in a workspace, others), so every ``package.json`` npm touched is put back, the edited one with its
+        new text, and the lock is regenerated lock-only, which keeps the locked version and the operator of the specifier. The lock must
+        then have ``version`` of ``pkg``, else the update failed."""
+        if pkg.startswith("-") or version.startswith("-"):
+            return f"refused: {pkg}@{version} looks like an option"
         read = read or (lambda path: (root / path).read_text("utf-8") if (root / path).is_file() else "")
         try:
             if why := symlink(root, lock):
@@ -185,12 +200,23 @@ class Locks:
         cmd = {NPM: ["npm", "install", f"{pkg}@{version}", "--package-lock-only", *NPM_FLAGS, "--save-exact"],
                UV: ["uv", "lock", "--upgrade-package", f"{pkg}=={version}"], POETRY: ["poetry", "update", pkg, "--lock"]}[fmt]
         cwd = root / PurePosixPath(lock).parent
+        before = manifests(cwd) if fmt == NPM else {}
         code, out = self.go(cmd, cwd)
-        if code == 0 and fmt == NPM and manifest:
-            (root / manifest[0]).write_text(manifest[1], "utf-8", newline="")
+        if code == 0 and fmt == NPM:
+            for path, text in before.items():
+                if path.read_text("utf-8") != text:
+                    path.write_text(text, "utf-8", newline="")
+            if manifest:
+                (root / manifest[0]).write_text(manifest[1], "utf-8", newline="")
             cmd = self.commands(fmt, wanted)[0]
             code, out = self.go(cmd, cwd)
-        return None if code == 0 else f"{' '.join(cmd)}: {out.strip()[-300:]}"
+        if code:
+            return f"{' '.join(cmd)}: {out.strip()[-300:]}"
+        try:
+            locked = {e.version for e in parse(lock, (root / lock).read_text("utf-8")).entries if norm(e.name) == norm(pkg)}
+        except (LockError, OSError) as error:
+            return str(error)
+        return None if version in locked else f"{pkg} is locked at {', '.join(sorted(v or '' for v in locked)) or 'nothing'}, not {version}"
 
     def check(self, root: Path, lock: str, read: Reader | None = None) -> str | None:
         """The solver check of ``lock`` in a temporary copy of what the package manager needs; ``None`` when it holds, else the

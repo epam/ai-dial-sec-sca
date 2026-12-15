@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import tarfile
 import tempfile
 from collections.abc import Callable, Mapping
@@ -57,13 +58,24 @@ def trivy_runner(cache_dir: Path | None = None, version: str = PINNED, env: Mapp
     return run
 
 
+REPOSITORIES = re.compile(r"<(repositories|pluginRepositories)\b.*?</\1\s*>", re.S)
+
+
 def export(g: Git, rev: str, dest: Path) -> None:
-    """The dependency files of ``rev`` (5.1) in ``dest``; nothing else of the tree."""
-    paths = [p for p in g.lines("ls-tree", "-r", "--name-only", rev) if is_dep(p)]
+    """The dependency files of ``rev`` (5.1) in ``dest``; nothing else of the tree. Symlinks are skipped, and a ``pom.xml`` loses its
+    ``<repositories>`` and ``<pluginRepositories>`` so that Trivy does not fetch from a repository the repo names."""
+    paths = []
+    for line in g.lines("ls-tree", "-r", "--full-tree", rev):
+        info, _, path = line.partition("\t")
+        if info.split()[0] != "120000" and is_dep(path.strip('"')):
+            paths.append(path.strip('"'))
     for i in range(0, len(paths), CHUNK):
         data = g.raw("archive", "--format=tar", rev, "--", *(f":(literal){p}" for p in paths[i : i + CHUNK])).stdout
         with tarfile.open(fileobj=io.BytesIO(data)) as archive:
             archive.extractall(dest, filter="data")
+    for pom in dest.rglob("pom.xml"):
+        if not pom.is_symlink():
+            pom.write_text(REPOSITORIES.sub("", pom.read_text("utf-8", "replace")), "utf-8", newline="")
 
 
 def found(native: Mapping) -> list[Found]:

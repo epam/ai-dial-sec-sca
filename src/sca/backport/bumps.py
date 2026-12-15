@@ -36,6 +36,8 @@ LOCK_NAMES = {"package.json": ("package-lock.json", "npm-shrinkwrap.json"), "pyp
 REGISTRY = {"npm": "npm", "python": "pypi", "java": "maven"}
 CLAUSE = re.compile(r"(?P<op>\^|~=|~|===|==|>=|<=|!=|>|<|=)?(?P<sp>\s*)(?P<v>v?)(?P<ver>\d[\w.+\-]*|[xX*])")
 UPPER = ("<", "<=", "!=")
+SECTIONS = ("dependencies", "devDependencies", "optionalDependencies")
+VERSION = re.compile(r"[0-9][A-Za-z0-9.+_-]*")
 
 
 @dataclass
@@ -48,8 +50,9 @@ class Bump:
     files: list[str] = field(default_factory=list)
     code: str = ""  # empty: applied; else ``hold: ...``, ``skip: lock``, ``revert: solver`` (section 11, as is)
     detail: tuple = ()
-    until: str = ""  # ``hold: min-age``: the day it is old enough
+    until: str = ""  # ``hold: min-age``: the day it is old enough, empty when unknown
     new_sha: str | None = None
+    leftover: str = ""  # the code its ids get when no commit was made (``bump: unsupported-ecosystem``, ``no-direct-path``), with ``detail``
 
     @property
     def stack_id(self) -> str:
@@ -60,6 +63,7 @@ class Bump:
 class Bumps:
     bumps: list[Bump] = field(default_factory=list)
     leftovers: dict[str, str] = field(default_factory=dict)  # id -> code, for the ids no applied bump covers
+    details: dict[str, str] = field(default_factory=dict)  # id -> why (a short text) for the leftovers that have one
 
 
 @dataclass(frozen=True)
@@ -68,6 +72,7 @@ class Decl:
     name: str
     spec: str  # the specifier text; for a Poetry table the ``version`` inside
     lock: str | None  # the nearest supported lockfile of the manifest, if any
+    section: str = ""  # package.json: the section the declaration is in
 
 
 def newest(versions) -> str | None:
@@ -137,11 +142,16 @@ def name_pattern(path: str, name: str) -> str:
     return re.escape(name) if posixpath.basename(path) == "package.json" else "[-_.]+".join(map(re.escape, norm(name).split("-")))
 
 
-def edit_manifest(path: str, text: str, name: str, old: str, new: str) -> str | None:
-    """``text`` with the specifier ``old`` of dependency ``name`` replaced by ``new``; None when the text has no such declaration."""
+def edit_manifest(path: str, text: str, name: str, old: str, new: str, section: str = "") -> str | None:
+    """``text`` with the specifier ``old`` of dependency ``name`` replaced by ``new`` (in a ``package.json`` only inside ``section``); None when
+    the text has no such declaration."""
     pat, base = name_pattern(path, name), posixpath.basename(path)
     if base == "package.json":
-        patterns = [rf'("{pat}"\s*:\s*")({re.escape(old)})(")']
+        block = re.search(rf'"{re.escape(section)}"\s*:\s*\{{[^{{}}]*\}}', text) if section else None
+        if not block or section == "peerDependencies":
+            return None  # never a peer range
+        edited = re.subn(rf'("{pat}"\s*:\s*")({re.escape(old)})(")', lambda m: m.group(1) + new + m.group(3), block.group(0))
+        return text[: block.start()] + edited[0] + text[block.end():] if edited[1] else None
     elif base.endswith(".txt"):
         patterns = [rf"(?im)^(\s*{pat}(?:\[[^\]]*\])?\s*)({re.escape(old)})(?=\s*(?:;|#|\\|\s--|$))"]
     else:
@@ -168,9 +178,9 @@ def module(lib: object) -> tuple[str | None, object]:
     return None, None
 
 
-def java_edit(files: Mapping[str, str], pkg: str, to: str) -> tuple[dict[str, str], str] | None:
+def java_edit(files: Mapping[str, str], pkg: str, to: str) -> tuple[dict[str, str], str] | str:
     """The new texts of the files and the old version, for the Gradle dependency whose normalized key is ``pkg``: its version lives in a
-    ``[versions]`` entry of a catalog or in a ``gradle.properties`` property that no other coordinate shares; None otherwise."""
+    ``[versions]`` entry of a catalog or in a ``gradle.properties`` property that no other coordinate shares; else the reason it cannot be edited."""
     for path, text in files.items():
         if not path.endswith(".versions.toml"):
             continue
@@ -185,15 +195,15 @@ def java_edit(files: Mapping[str, str], pkg: str, to: str) -> tuple[dict[str, st
             ref = version.get("ref") if isinstance(version, dict) else None
             if ref and isinstance(versions.get(ref), str):
                 if any(isinstance(v, dict) and v.get("ref") == ref and norm(k or "") != pkg for k, v in libs.values()):
-                    return None  # the version is shared with another coordinate
+                    return "a version shared with another coordinate"
                 old = versions[ref]
                 new = re.sub(rf"""(?m)^(\s*{re.escape(ref)}\s*=\s*["']){re.escape(old)}(["'])""", lambda m: m.group(1) + to + m.group(2), text)
             elif isinstance(version, str):
                 old = version
                 new = re.sub(rf"""(?m)^(\s*{re.escape(alias)}\s*=\s*(?:\{{[^}}\n]*?\bversion\s*=\s*)?["'](?:[^"':]+:[^"':]+:)?){re.escape(old)}(["'])""", lambda m: m.group(1) + to + m.group(2), text)
             else:
-                return None
-            return ({path: new}, old) if new != text else None
+                return "no version in the catalog entry"
+            return ({path: new}, old) if new != text else "the version is not where the catalog says"
     build = {p: t for p, t in files.items() if p.endswith((".gradle", ".gradle.kts"))}
     ref = re.compile(r"""['"]([\w.\-]+:[\w.\-]+):(?:\$\{(\w+)\}|\$(\w+))['"]""")
     uses: dict[str, set[str]] = {}
@@ -207,7 +217,9 @@ def java_edit(files: Mapping[str, str], pkg: str, to: str) -> tuple[dict[str, st
                     found = re.search(rf"(?m)^\s*{re.escape(prop)}\s*=\s*(\S+)\s*$", text)
                     if found:
                         return {path: re.sub(rf"(?m)^(\s*{re.escape(prop)}\s*=\s*)\S+(\s*)$", lambda m: m.group(1) + to + m.group(2), text)}, found[1]
-    return None
+            return "the property is not in gradle.properties"
+    shared = [p for p, keys in uses.items() if pkg in keys and keys != {pkg}]
+    return f"a property shared with another coordinate ({shared[0]})" if shared else "a version literal in a build file"
 
 
 def java_version(files: Mapping[str, str], pkg: str) -> str | None:
@@ -219,6 +231,15 @@ def java_version(files: Mapping[str, str], pkg: str) -> str | None:
 # ---------------------------------------------------------------- targets and the tree
 
 
+def valid(version: str) -> bool:
+    """A version that may reach a manifest, a property file or a command line: plain characters only, and one the engine can order."""
+    try:
+        compare(version, version)
+    except VersionError:
+        return False
+    return VERSION.fullmatch(version) is not None
+
+
 def target(recs: list[Record]) -> tuple[str | None, str]:
     """The highest engine target of the records of one package, else the code of the reason (shared rules, as leftover codes). The
     ``upgrades`` of the report are used; without them (own scan) the rule of the shared rules runs on the records."""
@@ -227,6 +248,8 @@ def target(recs: list[Record]) -> tuple[str | None, str]:
         rows = [{"fixed": r.fixed, "installed": list(r.installed)} for r in recs]
         entries = [(v, found[0], found[2]) for v in sorted({v for r in recs for v in r.installed}) for found in [upgrade_target(v, rows)]]
     targets = [t for _, t, _ in entries if t]
+    if any(not valid(t) for t in targets):
+        return None, "version-unparsable"
     if targets:
         return newest(targets), ""
     reasons = [REASONS.get(reason or "") for _, _, reason in entries]
@@ -245,9 +268,18 @@ def lock_of(tree: set[str], path: str) -> str | None:
 
 
 def declarations(g: Git, tree: set[str], key: str) -> list[Decl]:
+    """The declarations of the package in the manifests; in a ``package.json`` one per section (``peerDependencies`` is never one)."""
     out = []
     for path in sorted(p for p in tree if matches(p, majors.MANIFESTS)):
         text = g.show("HEAD", path)
+        if posixpath.basename(path) == "package.json":
+            try:
+                document = json.loads(text)
+            except ValueError:
+                continue
+            for section in SECTIONS:
+                out += [Decl(path, n, str(v), lock_of(tree, path), section) for n, v in (document.get(section) or {}).items() if norm(n) == key]
+            continue
         for name, spec in majors.specs(path, text).items():
             if norm(name) == key:
                 out.append(Decl(path, name, json.loads(spec).get("version", "") if spec.startswith("{") else spec, lock_of(tree, path)))
@@ -286,9 +318,12 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
     out, sources = Bumps(), None if allowed is None else (base, stack.dev, tuple(allowed))
     show = lambda path: g.show(base, path)  # noqa: E731
 
-    def leave(ids: list[str], code: str) -> None:
+    def leave(ids: list[str], code: str, detail: str = "") -> None:
         for i in ids:
-            out.leftovers.setdefault(i, code)
+            if i not in out.leftovers:
+                out.leftovers[i] = code
+                if detail:
+                    out.details[i] = detail
 
     for key in sorted(groups):
         ids = sorted({r.id for r in groups[key]})
@@ -300,11 +335,11 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
         gradle = java_version(jvm, key)
         if not decls and gradle is None:
             pom = any(norm(k) == key for k in declared({p: t for p, t in jvm.items() if p.endswith("pom.xml")}).versions)
-            leave(ids, "bump: unsupported-ecosystem" if pom else "no-direct-path")
+            leave(ids, "bump: unsupported-ecosystem" if pom else "no-direct-path", "declared in a pom.xml" if pom else "")
             continue
         kinds = {ecosystem(d.path) for d in decls} | ({"java"} if gradle is not None else set())
         if kinds & dead or any(not matches(d.path, SUPPORTED) for d in decls):
-            leave(ids, "bump: unsupported-ecosystem")
+            leave(ids, "bump: unsupported-ecosystem", "the lockfile of the line is not supported" if kinds & dead else "the manifest has no bump rewrite")
             continue
         try:
             old_head = lowest_of(filter(None, [resolved(g, "HEAD", d) for d in decls] + [gradle]))
@@ -334,11 +369,14 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
                         bump.new = safe[0]
                 except LookupError:
                     pass
+            if not valid(bump.new):
+                leave(ids, "version-unparsable")
+                continue
             apply(g, bump, key, decls, jvm, locks, show, poms, sources, age)
-        if bump.new_sha or bump.code:
+        if bump.new_sha or bump.code or bump.leftover:
             out.bumps.append(bump)
         if not bump.new_sha:
-            leave(ids, why(bump))
+            leave(ids, why(bump), "; ".join(map(str, bump.detail)) if not bump.code else "")
     for bump in out.bumps:
         if bump.new_sha:
             for i in bump.ids:
@@ -348,6 +386,8 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
 
 def why(bump: Bump) -> str:
     """The leftover code of the ids of a bump that did not land."""
+    if bump.leftover:
+        return bump.leftover
     if bump.code in ("skip: lock", "revert: solver"):
         return "not-applied"
     return "major-only" if bump.code == "hold: major" else bump.code or "no-direct-path"
@@ -364,7 +404,8 @@ def apply(g: Git, bump: Bump, key: str, decls: list[Decl], jvm: dict[str, str], 
 
     if bump.eco == "java":
         found = java_edit(jvm, key, bump.new)
-        if not found:
+        if isinstance(found, str):
+            bump.leftover, bump.detail = "bump: unsupported-ecosystem", (found,)
             return
         texts = found[0]
     for d in decls:
@@ -375,8 +416,10 @@ def apply(g: Git, bump: Bump, key: str, decls: list[Decl], jvm: dict[str, str], 
             texts.setdefault(d.path, text)
             continue
         new = retarget(old, bump.new)
-        edited = new and edit_manifest(d.path, text, d.name, old, new)
+        edited = new and edit_manifest(d.path, text, d.name, old, new, d.section)
         if not edited:
+            bump.leftover = "no-direct-path"
+            bump.detail = (f"range upper bound excludes {bump.new}" if re.search(r"<|\|\||\s-\s", old) else f"cannot rewrite {old!r} in {d.path}",)
             return
         texts[d.path] = edited
     if not texts:
