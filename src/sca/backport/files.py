@@ -24,6 +24,8 @@ LOCKFILES = (
 UNSUPPORTED_LOCKS = ("yarn.lock", "pnpm-lock.yaml", "Pipfile.lock", "*.lockfile")
 NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json")
 NPM_LOCK_VERSION = 3
+PARSE_ERRORS = (ValueError, RecursionError, MemoryError)  # what a hostile JSON or TOML text can raise
+MAX_LOCK_BYTES = 64 * 1024 * 1024
 PM_CONFIG = (".npmrc", "poetry.toml", "uv.toml")
 WRAPPER_HOST = "services.gradle.org"
 WRAPPER_URL, WRAPPER_SHA = "distributionUrl", "distributionSha256Sum"
@@ -48,10 +50,13 @@ def unsupported_lock(path: str, text: str) -> bool:
     if matches(path, UNSUPPORTED_LOCKS):
         return True
     if matches(path, NPM_LOCKS) and text.strip():
-        try:
-            return json.loads(text).get("lockfileVersion") != NPM_LOCK_VERSION
-        except (ValueError, AttributeError):
+        if len(text) > MAX_LOCK_BYTES:
             return True
+        try:
+            version = json.loads(text).get("lockfileVersion")
+        except (*PARSE_ERRORS, AttributeError):
+            return True
+        return type(version) is not int or version != NPM_LOCK_VERSION
     return False
 
 

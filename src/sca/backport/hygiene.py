@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 from .change import Diff
 from .files import (
+    PARSE_ERRORS,
     is_dep,
     is_pm_config,
     matches,
@@ -157,7 +158,7 @@ def package_ok(path: str, before: str, after: str, tree: dict[str, str]) -> bool
             return {k for k in old.keys() | new.keys() if old.get(k) != new.get(k)} <= inner - outer
         if matches(name, GRADLE_FILES):
             return gradle_ok(before, after)
-    except ValueError:
+    except PARSE_ERRORS:
         return False
     return True
 
@@ -168,7 +169,7 @@ def pm_config_changed(g: Git, sha: str, files: list[str]) -> list[str]:
     for path in (p for p in files if posixpath.basename(p) == "pyproject.toml"):
         try:
             old, new = (load(tomllib.loads, g.show(rev, path)).get("tool", {}) for rev in (f"{sha}^1", sha))
-        except ValueError:
+        except PARSE_ERRORS:
             found.append(path)
             continue
         if old.get("uv") != new.get("uv") or old.get("poetry", {}).get("source") != new.get("poetry", {}).get("source"):
@@ -181,7 +182,7 @@ def manifest_sources(path: str, text: str) -> set[str]:
     if posixpath.basename(path) == "Pipfile":
         try:
             table = load(tomllib.loads, text)
-        except ValueError:
+        except PARSE_ERRORS:
             return {text}
         packages = {**table.get("packages", {}), **table.get("dev-packages", {})}
         return {json.dumps(s, sort_keys=True) for s in table.get("source", [])} | {f"{n} index={v['index']}" for n, v in packages.items() if isinstance(v, dict) and "index" in v}

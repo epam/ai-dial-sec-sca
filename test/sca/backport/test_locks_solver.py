@@ -1,6 +1,9 @@
 import json
 from pathlib import Path
 
+import pytest
+
+from sca.backport.locks import solver
 from sca.backport.locks.solver import Locks, npm_major
 
 DATA = Path(__file__).parent / "data"
@@ -41,10 +44,18 @@ def npm_tree(root, engines=">=10 <11"):
     return tree(root, {"package.json": json.dumps({"name": "x", "engines": {"npm": engines}}), "package-lock.json": NPM_LOCK})
 
 
-def test_npm_major_from_engines_then_tool_versions(tmp_path):
-    assert npm_major(npm_tree(tmp_path / "a", "^10.2.0")) == 10
-    assert npm_major(tree(tmp_path / "b", {"package.json": "{}", ".tool-versions": "nodejs 20.1.0\nnpm 9.8.1\n"})) == 9
-    assert npm_major(tree(tmp_path / "c", {"package.json": "{}", ".tool-versions": "nodejs 20.1.0\n"})) is None
+def reader(files):
+    return lambda path: files.get(path, "")
+
+
+def test_npm_major_from_engines_then_tool_versions_directory_first_then_root():
+    engines = lambda v: json.dumps({"engines": {"npm": v}})
+    assert npm_major(reader({"package.json": engines("^10.2.0")}), "package-lock.json") == 10
+    assert npm_major(reader({"svc/package.json": engines("9.x"), "package.json": engines("10.x")}), "svc/package-lock.json") == 9
+    assert npm_major(reader({"svc/package.json": "{}", "package.json": engines("10.x")}), "svc/package-lock.json") == 10
+    assert npm_major(reader({"package.json": "{}", ".tool-versions": "nodejs 20.1.0\nnpm 9.8.1\n"}), "package-lock.json") == 9
+    assert npm_major(reader({"svc/.tool-versions": "npm 8.1.0", ".tool-versions": "npm 9.1.0"}), "svc/package-lock.json") == 8
+    assert npm_major(reader({"package.json": "{}", ".tool-versions": "nodejs 20.1.0\n"}), "package-lock.json") is None
 
 
 def test_npm_regeneration_is_lock_only_with_the_major_of_the_base_tree(tmp_path):
@@ -56,7 +67,7 @@ def test_npm_regeneration_is_lock_only_with_the_major_of_the_base_tree(tmp_path)
     other = Runner({"npm": "11.6.2\n"})  # never another major
     assert "npm 10 is required" in Locks(other).regenerate(root, "package-lock.json")
     assert other.commands() == []
-    assert "major of the line is unknown" in Locks(Runner({"npm": "10.0.0"})).regenerate(npm_tree(tmp_path / "u", ""), "package-lock.json")
+    assert "npm major unknown" in Locks(Runner({"npm": "10.0.0"})).regenerate(npm_tree(tmp_path / "u", ""), "package-lock.json")
 
 
 def test_failed_regeneration_returns_the_command(tmp_path):
@@ -126,3 +137,82 @@ def test_uv_check_is_the_lock_check_and_poetry_checks_then_regenerates(tmp_path)
     runner = Runner({"poetry": "Poetry (version 2.1.0)"})
     assert Locks(runner).check(poetry, "poetry.lock") is None
     assert runner.commands() == ["poetry check --lock", "poetry lock"]
+
+
+def test_the_base_tree_decides_the_npm_major_not_the_working_tree(tmp_path):
+    root = npm_tree(tmp_path, ">=11")  # the working tree says 11, Base says 10
+    base = reader({"package.json": json.dumps({"engines": {"npm": "10.x"}})})
+    assert Locks(Runner({"npm": "10.9.2"})).regenerate(root, "package-lock.json", base) is None
+
+
+def test_poetry_without_a_header_is_an_unknown_major_not_a_guess(tmp_path):
+    text = (DATA / "poetry-2.lock").read_text("utf-8").splitlines()[1:]
+    root = tree(tmp_path, {"poetry.lock": "\n".join(text)})
+    runner = Runner({"poetry": "Poetry (version 2.1.0)"})
+    assert "poetry major unknown" in Locks(runner).regenerate(root, "poetry.lock")
+    assert runner.commands() == []
+
+
+def test_tools_get_an_allowlisted_environment_and_an_empty_home(tmp_path, monkeypatch):
+    for name, value in (("GITHUB_TOKEN", "secret"), ("NPM_TOKEN", "s"), ("AWS_SECRET_ACCESS_KEY", "s"), ("GPR_USER", "me"), ("HTTPS_PROXY", "http://p"), ("UV_PYTHON", "3.11")):
+        monkeypatch.setenv(name, value)
+    root = npm_tree(tmp_path)
+    runner = Runner({"npm": "10.9.2"})
+    assert Locks(runner, env={"EXTRA": "1"}).regenerate(root, "package-lock.json") is None
+    env = runner.calls[-1][2]
+    assert not {"GITHUB_TOKEN", "NPM_TOKEN", "AWS_SECRET_ACCESS_KEY"} & env.keys()
+    assert (env["GPR_USER"], env["HTTPS_PROXY"], env["EXTRA"]) == ("me", "http://p", "1") and "PATH" in env
+    assert env["HOME"] == env["USERPROFILE"] and Path(env["HOME"]) != Path.home() and not Path(env["HOME"]).exists()  # a temp dir, removed after the call
+
+
+def test_poetry_never_creates_a_virtualenv(tmp_path):
+    root = tree(tmp_path, {"poetry.lock": (DATA / "poetry-2.lock").read_text("utf-8")})
+    runner = Runner({"poetry": "Poetry (version 2.1.0)"})
+    Locks(runner).regenerate(root, "poetry.lock")
+    assert [c[2]["POETRY_VIRTUALENVS_CREATE"] for c in runner.calls] == ["false", "false"]
+
+
+def links(monkeypatch, *paths):
+    """Make these paths (relative to the tree, as posix) count as symlinks: symlinks cannot be made everywhere (Windows)."""
+    monkeypatch.setattr(solver, "linked", lambda p: Path(p).as_posix().endswith(tuple(paths)))
+
+
+@pytest.mark.parametrize("link", ["package-lock.json", "package.json", ".npmrc"])
+def test_a_symlinked_lock_manifest_or_config_fails_closed(tmp_path, monkeypatch, link):
+    root = npm_tree(tmp_path)
+    (root / ".npmrc").write_text("x=1")
+    runner = Runner({"npm": "10.9.2"})
+    links(monkeypatch, "/" + link)
+    assert f"{link} is a symlink" in Locks(runner).regenerate(root, "package-lock.json")
+    assert f"{link} is a symlink" in Locks(runner).check(root, "package-lock.json")
+    assert runner.commands() == []
+
+
+def test_a_symlinked_parent_directory_fails_closed(tmp_path, monkeypatch):
+    links(monkeypatch, "/svc")
+    assert "svc is a symlink" in solver.symlink(tmp_path, "svc/sub/package-lock.json")
+    monkeypatch.undo()
+    assert solver.symlink(tmp_path, "svc/sub/package-lock.json") is None
+
+
+def test_a_real_symlink_is_detected(tmp_path):
+    root = npm_tree(tmp_path / "wc")
+    try:
+        (root / "link").symlink_to(root / "package.json")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available")
+    assert solver.linked(root / "link") and not solver.linked(root / "package.json")
+
+
+def test_a_symlink_inside_the_copied_set_fails_the_check_and_the_copy_has_only_what_the_tool_needs(tmp_path, monkeypatch):
+    root = npm_tree(tmp_path / "wc")
+    (root / "src").mkdir()
+    (root / "src" / "big.js").write_text("x")
+    (root / "libs" / "m").mkdir(parents=True)
+    (root / "libs" / "m" / "package.json").write_text("{}")
+    seen = []
+    runner = Runner({"npm": "10.9.2"}, {"npm ci": lambda cwd: seen.append(sorted(p.relative_to(cwd).as_posix() for p in cwd.rglob("*") if p.is_file())) and 0})
+    assert Locks(runner).check(root, "package-lock.json") is None
+    assert seen == [["libs/m/package.json", "package-lock.json", "package.json"]]  # no sources, workspace members kept
+    links(monkeypatch, "/libs/m")
+    assert "libs/m is a symlink" in Locks(runner).check(root, "package-lock.json")

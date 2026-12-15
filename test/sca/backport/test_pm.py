@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 from pathlib import Path
 
@@ -21,6 +22,17 @@ from sca.backport.locks.parse import parse
 from sca.backport.locks.solver import Locks, major
 
 pytestmark = pytest.mark.needs_pm
+REGISTRIES = ("pypi.org", "registry.npmjs.org")
+
+
+@pytest.fixture(scope="session")
+def online():
+    """One quick probe per session: the registries must be reachable, else the real-tool tests are skipped."""
+    for name in REGISTRIES:
+        try:
+            socket.create_connection((name, 443), timeout=3).close()
+        except OSError:
+            pytest.skip(f"{name} is not reachable")
 
 
 def tool(name, wanted=None):
@@ -78,7 +90,7 @@ class Case:
         return re.sub(pattern, rf"\g<1>{how['mark']}", text, count=1)
 
     def locks(self):
-        return Locks(env=self.env)
+        return Locks(env={"PATH": self.env["PATH"]})
 
 
 CASES = [("poetry", 1), ("poetry", 2), ("uv", None), ("npm", None)]
@@ -91,7 +103,7 @@ def ranges(case):
 
 
 @pytest.fixture(params=CASES, ids=lambda c: f"{c[0]}{c[1] or ''}")
-def case(request):
+def case(request, online):
     return Case(*request.param)
 
 
