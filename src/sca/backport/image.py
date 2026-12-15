@@ -2,7 +2,7 @@
 index digest of their tag (a tag-only one gets the digest pinned) or to the newest patch tag of the same minor (``\\d+\\.\\d+\\.\\d+`` with an
 identical suffix; any other tag form is digest-only). Only the image token of a ``FROM`` line is rewritten, every other byte stays. A
 reference that cannot be fixed on its own ``FROM`` line (an ``ARG`` reference, no tag) is left alone, and so is a registry that is not public
-(no credentials are used in v1). Every name, tag and digest is validated before it reaches a file or a commit message."""
+(``BASE_REGISTRY_*`` go to the policy's ``base_registry`` only, see ``registry``). Every name, tag and digest is validated before it reaches a file or a commit message."""
 
 from __future__ import annotations
 
@@ -12,9 +12,11 @@ import re
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 
+from sca.rules import norm
+
 from .findings import Record
 from .gitrepo import Git
-from .registry import DIGEST, NAME, TAG, Denied, RegistryError
+from .registry import DIGEST, NAME, TAG, Denied, RegistryError, Truncated
 
 AUTHOR = "sca-backport <sca-backport@users.noreply.github.com>"
 FROM = re.compile(r"(\s*FROM\s+)(\S.*?)(\s*)", re.IGNORECASE)
@@ -23,6 +25,10 @@ VAR = re.compile(r"\$(\w+)|\$\{(\w+)(?:(:?[-+])([^}$]*))?\}")
 HOST = re.compile(r"(?:[a-z0-9-]+\.)*[a-z0-9-]+(?::\d+)?")
 PATH = re.compile(r"[\w.+-]+(?:/[\w.+-]+)*")  # a path that is safe in a commit trailer
 DOCKERFILE = re.compile(r"(?:.*/)?(?:Dockerfile(?:[.-].*)?|.*\.Dockerfile)", re.IGNORECASE)
+DOCS = (".md", ".txt", ".rst")
+DIRECTIVE = re.compile(r"#\s*(escape|syntax|check)\s*=\s*(\S+)\s*", re.IGNORECASE)
+HEREDOC = re.compile(r"<<(-?)\s*(?:\"([^\"]+)\"|'([^']+)'|(\w+))")
+PLATFORM = re.compile(r"[a-z0-9]+/[a-z0-9]+(?:/[a-z0-9]+)?")
 JIB = re.compile(r"com\.google\.cloud\.tools\.jib|jib-maven-plugin|bootBuildImage|spring-boot:build-image|buildpacks?\b", re.IGNORECASE)
 BUILD_FILES = ("build.gradle", "build.gradle.kts", "pom.xml")
 
@@ -45,8 +51,9 @@ class Stage:
     span: tuple[int, int]  # the image token within it
     token: str  # as written
     ref: Ref | None  # None: not an external, resolvable reference (``kind``)
-    kind: str  # external, stage, scratch, arg (unresolved or ``ARG`` based), invalid
+    kind: str  # external, stage, scratch, arg (``ARG`` based: its substituted ``ref`` counts for hashes and the trigger, it is never rewritten), invalid
     alias: str | None
+    platform: str | None = None  # a literal ``--platform``
 
 
 def parse_ref(text: str) -> Ref | None:
@@ -92,46 +99,70 @@ def unquote(text: str) -> str:
 
 
 def parse(text: str) -> list[Stage]:
-    """Every ``FROM`` of a Dockerfile in order, with the ``ARG`` defaults declared before the first one and the stage aliases applied."""
+    """Every ``FROM`` of a Dockerfile in order, with the ``ARG`` defaults declared before the first one and the stage aliases applied. A BOM is
+    skipped, ``# escape=`` is honoured, and continuation lines and heredoc bodies of other instructions are not read as instructions."""
+    bom = text.startswith("\ufeff")
+    escape, directives, continuing = "\\", True, False
     args: dict[str, str] = {}
     stages: list[Stage] = []
     aliases: set[str] = set()
+    heredocs: list[tuple[str, bool]] = []
     for number, raw in enumerate(text.split("\n")):
-        line = raw.rstrip("\r")
+        shift = 1 if bom and number == 0 else 0
+        line = raw.rstrip("\r")[shift:]
+        if heredocs:
+            word, dash = heredocs[0]
+            if (line.lstrip("\t") if dash else line) == word:
+                heredocs.pop(0)
+            continue
+        if continuing:
+            if line.strip() and not line.lstrip().startswith("#"):
+                continuing = line.rstrip().endswith(escape)
+            continue
+        if directives:
+            found = DIRECTIVE.fullmatch(line.strip())
+            if found:
+                escape = found[2] if found[1].lower() == "escape" and found[2] in ("\\", "`") else escape
+                continue
+            directives = False
         head = line.split(None, 1)
         if not head or head[0].startswith("#"):
             continue
-        if head[0].upper() == "ARG" and not stages and len(head) > 1:
+        more = line.rstrip().endswith(escape)
+        instruction = head[0].upper()
+        if instruction == "ARG" and not stages and len(head) > 1:
             for item in head[1].split():
                 name, eq, value = item.partition("=")
                 args[name] = unquote(value) if eq else args.get(name, "")
-            continue
-        m = FROM.fullmatch(line)
-        if not m or head[0].upper() != "FROM":
-            continue
-        words = [(w.start(), w.end(), w.group()) for w in re.finditer(r"\S+", m.group(2), 0)]
-        base = len(m.group(1))
-        words = [(s + base, e + base, w) for s, e, w in words]
-        flagless = [w for w in words if not w[2].startswith("--")]
-        if not flagless or line.endswith(("\\", "`")):
-            stages.append(Stage(number, (0, 0), "", None, "invalid", None))
-            continue
-        start, end, token = flagless[0]
-        alias = flagless[2][2].lower() if len(flagless) == 3 and flagless[1][2].upper() == "AS" else None
-        if len(flagless) not in (1, 3) or (len(flagless) == 3 and alias is None):
-            kind, ref = "invalid", None
-        elif token.lower() in aliases:
-            kind, ref = "stage", None
-        elif token.lower() == "scratch":
-            kind, ref = "scratch", None
-        elif "$" in token:
-            kind, ref = "arg", None  # in scope after substitution, but its value is not on this line: never rewritten
-        else:
-            ref = parse_ref(token)
-            kind = "external" if ref else "invalid"
-        stages.append(Stage(number, (start, end), token, ref, kind, alias))
-        if alias:
-            aliases.add(alias)
+        elif instruction == "FROM" and (m := FROM.fullmatch(line)):
+            base = len(m.group(1))
+            words = [(w.start() + base, w.end() + base, w.group()) for w in re.finditer(r"\S+", m.group(2))]
+            flagless = [w for w in words if not w[2].startswith("--")]
+            if not flagless or more:
+                stages.append(Stage(number, (0, 0), "", None, "invalid", None))
+            else:
+                start, end, token = flagless[0]
+                alias = flagless[2][2].lower() if len(flagless) == 3 and flagless[1][2].upper() == "AS" else None
+                platform = next((w[2][11:] for w in words if w[2].lower().startswith("--platform=")), None)
+                platform = platform if platform and PLATFORM.fullmatch(platform) else None
+                if len(flagless) not in (1, 3) or (len(flagless) == 3 and alias is None):
+                    kind, ref = "invalid", None
+                elif token.lower() in aliases:
+                    kind, ref = "stage", None
+                elif token.lower() == "scratch":
+                    kind, ref = "scratch", None
+                elif "$" in token:
+                    resolved = substitute(token, args)
+                    kind, ref = "arg", parse_ref(resolved) if resolved else None
+                else:
+                    ref = parse_ref(token)
+                    kind = "external" if ref else "invalid"
+                stages.append(Stage(number, (start + shift, end + shift), token, ref, kind, alias, platform))
+                if alias:
+                    aliases.add(alias)
+        elif instruction in ("RUN", "COPY", "ADD") and len(head) > 1:
+            heredocs += [(m[2] or m[3] or m[4], m[1] == "-") for m in HEREDOC.finditer(head[1])]
+        continuing = more
     return stages
 
 
@@ -173,21 +204,21 @@ def rewrite(text: str, edits: Mapping[int, str], stages: Iterable[Stage]) -> str
     return "\n".join(lines)
 
 
-def pinned(stages: Iterable[Stage]) -> dict[str, str]:
-    """The ``FROM`` lines pinned by digest and tagged: ``name:tag`` -> the pinned digest (the input of the ``digest`` trigger)."""
-    return {s.ref.key: s.ref.digest for s in stages if s.kind == "external" and s.ref.tag and s.ref.digest}
+def pinned(stages: Iterable[Stage], path: str = "") -> dict[str, str]:
+    """The tagged ``FROM`` lines pinned by digest (an ``ARG`` one with its substituted reference): ``<path>:<line>=<name>:<tag>`` -> the pinned digest."""
+    return {f"{path}:{s.line}={s.ref.key}": s.ref.digest for s in stages if s.kind in ("external", "arg") and s.ref and s.ref.tag and s.ref.digest}
 
 
 def stale(pins: Mapping[str, str], current: Mapping[str, str]) -> bool:
     """The ``digest`` trigger (3, Q2): a pinned ``FROM`` whose digest differs from the current registry digest of its tag."""
-    return any(key in current and current[key] != digest for key, digest in pins.items())
+    return any(key.partition("=")[2] in current and current[key.partition("=")[2]] != digest for key, digest in pins.items())
 
 
 def digests(stages: Iterable[Stage], registry) -> dict[str, str]:
-    """``base_digests`` of the need hash: ``name:tag`` -> the current index digest, for the tagged external ``FROM`` lines a public registry answers."""
+    """``base_digests`` of the need hash: ``name:tag`` -> the current index digest, for the tagged ``FROM`` lines (``ARG`` ones included) a registry answers."""
     out = {}
     for s in stages:
-        if s.kind == "external" and s.ref.tag:
+        if s.kind in ("external", "arg") and s.ref and s.ref.tag:
             try:
                 out[s.ref.key] = registry.digest(s.ref.name, s.ref.tag)
             except (Denied, LookupError):
@@ -195,12 +226,17 @@ def digests(stages: Iterable[Stage], registry) -> dict[str, str]:
     return out
 
 
+def safe(path: str) -> bool:
+    """A path that is plain: nothing but word characters, dots, plus and dash, no empty, ``.`` or ``..`` part."""
+    return bool(PATH.fullmatch(path)) and all(part not in (".", "..") for part in path.split("/"))
+
+
 def discover(image: str, paths: Collection[str], read: Callable[[str], str]) -> tuple[str | None, str]:
     """``(dockerfile, "")`` of a release image, or ``(None, reason)``. A Dockerfile named for the image (``<image>/Dockerfile``, ``Dockerfile.<image>``,
     ``<image>.Dockerfile``, by the last segment of the image name) wins; else the only Dockerfile of the tree. None: ``image: unsupported-build`` when
     the tree builds an image with Jib, ``bootBuildImage`` or buildpacks, else ``image: no-dockerfile`` (also when several Dockerfiles fit)."""
     stem = image.rsplit("/", 1)[-1].lower()
-    found = sorted(p for p in paths if DOCKERFILE.fullmatch(p) and PATH.fullmatch(p))
+    found = sorted(p for p in paths if DOCKERFILE.fullmatch(p) and not p.lower().endswith(DOCS) and safe(p))
     named = [p for p in found if stem in (posixpath.basename(posixpath.dirname(p)).lower(), posixpath.basename(p).lower().removeprefix("dockerfile.").removesuffix(".dockerfile"),
                                           posixpath.basename(p).lower().removeprefix("dockerfile-"))]
     if len(named) == 1:
@@ -224,14 +260,23 @@ class Lane:
     commits: list[Commit] = field(default_factory=list)
     expected: dict[str, tuple[str, ...]] = field(default_factory=dict)  # id -> the stack ids of its image commit
     reasons: dict[str, str] = field(default_factory=dict)  # id -> ``image: ...``, ``image-unfixed`` or ``no-fix`` for the ids that stay
+    details: dict[str, str] = field(default_factory=dict)  # id -> why, where a reason has a text (``tag list truncated``)
     digests: dict[str, str] = field(default_factory=dict)  # ``base_digests`` seen
+    predicted: bool = True  # False: a base moved but its expected ids are unknown (own scan or a failed scan): ``image: not-predicted``
 
 
-def runtime(stages: list[Stage]) -> Stage | None:
-    """The stage that ships: the last ``FROM``, followed back through stage aliases to its external ``FROM``."""
+@dataclass(frozen=True)
+class Scanned:
+    ids: frozenset[str]  # the vulnerability ids of the scanned image
+    packages: frozenset[str]  # its packages, normalized (``--list-all-pkgs``)
+
+
+def runtime(stages: list[Stage], target: str | None = None) -> Stage | None:
+    """The stage that ships: the stage ``target`` (the release workflow's build target) or the last ``FROM``, followed back through stage aliases to
+    its external ``FROM``."""
     if not stages:
         return None
-    last = stages[-1]
+    last = next((s for s in stages if target and s.alias == target.lower()), stages[-1])
     seen: set[str] = set()
     while last.kind == "stage" and last.token.lower() not in seen:
         seen.add(last.token.lower())
@@ -239,8 +284,8 @@ def runtime(stages: list[Stage]) -> Stage | None:
     return last
 
 
-def trivy_ids(ref: str) -> set[str]:
-    """The vulnerability ids of a Trivy image scan of ``ref`` (the engine's scan profile, no credentials)."""
+def trivy_scan(ref: str, platform: str | None = None) -> Scanned:
+    """A Trivy image scan of ``ref`` (the engine's scan profile, no credentials) for ``platform``: its vulnerability ids and all its packages."""
     from pathlib import Path
     from tempfile import TemporaryDirectory
 
@@ -248,33 +293,50 @@ def trivy_ids(ref: str) -> set[str]:
 
     with TemporaryDirectory() as out, isolated() as apart:
         result = Path(out) / "trivy.json"
-        done = trivy(["image", "--format", "json", "--output", str(result), ref], SCAN_ENV | apart, capture=True)
+        extra = ["--platform", platform] if platform and PLATFORM.fullmatch(platform) else []
+        done = trivy(["image", "--list-all-pkgs", *extra, "--format", "json", "--output", str(result), ref], SCAN_ENV | apart, capture=True)
         if done.returncode:
             raise RegistryError(f"trivy image {ref}: {done.stderr.strip()[-300:]}")
         doc = json.loads(result.read_text("utf-8"))
-    return {v["VulnerabilityID"] for r in doc.get("Results") or [] for v in r.get("Vulnerabilities") or []}
+    results = doc.get("Results") or []
+    return Scanned(frozenset(v["VulnerabilityID"] for r in results for v in r.get("Vulnerabilities") or []),
+                   frozenset(norm(p["Name"]) for r in results for p in r.get("Packages") or []))
 
 
-def run(g: Git, rev: str, images: Mapping[str, str], records: Collection[Record], registry, scan: Callable[[str], set[str]], *, own_scan: bool = False) -> Lane:
-    """The image lane on the checkout ``g`` (Base at ``rev``): one commit per Dockerfile that changes. ``images``: the release images (name ->
-    released digest); ``records``: the in-scope records of the line. With ``own_scan`` the OS ids are not known: only digest-pinned ``FROM`` lines are
-    acted on and ``expected`` is empty. ``scan(ref)`` gives the ids of a Trivy image scan of the new base."""
-    lane = Lane()
-    paths = g.lines("ls-tree", "-r", "--name-only", rev)
-    os_records = [r for r in records if r.cls == "os" and r.fixable]
+def tree(g: Git, rev: str) -> list[str]:
+    """The regular files of ``rev`` (no symlinks, no submodules) with plain paths."""
+    out = g.raw("ls-tree", "-r", "-z", rev).stdout.decode("utf-8", "surrogateescape").split("\0")
+    entries = [e.partition("\t") for e in out if e]
+    return [path for meta, _, path in entries if meta.split()[:2] in (["100644", "blob"], ["100755", "blob"]) and safe(path)]
+
+
+def run(g: Git, rev: str, images: Mapping[str, str], records: Collection[Record], registry, scan: Callable[[str, str | None], Scanned], *,
+        own_scan: bool = False, target_stage: str | None = None, released: Mapping[str, str] | None = None) -> Lane:
+    """The image lane on the checkout ``g`` (Base at ``rev``): one commit per Dockerfile that changes (images that share a Dockerfile share its
+    commit). ``images``: the release images (name -> released digest); ``records``: the in-scope records of the line (the OS ids and the library ids
+    that come from the image only). With ``own_scan`` the ids are not known: only digest-pinned ``FROM`` lines are acted on and the moved base is
+    ``not-predicted``. ``scan(ref, platform)`` is the Trivy image scan of the new base; ``target_stage``: the build target of the release workflow;
+    ``released``: ``name:tag`` -> the digest the released image was built on (a tag-only ``FROM`` still on it is ``no-fix``)."""
+    lane, released = Lane(), released or {}
+    paths = tree(g, rev)
+    known = [r for r in records if r.fixable and (r.cls == "os" or not r.in_source)]
+    groups: dict[str, list[str]] = {}
+    ids_of = {image: sorted({r.id for r in known if not r.images or image in r.images}) for image in images}
     for image in sorted(images):
-        ids = sorted({r.id for r in os_records if not r.images or image in r.images})
-
-        path, reason = discover(image, paths, lambda p: g.show(rev, p))
-        if path is None:
-            lane.reasons.update(dict.fromkeys(ids, reason))
-            continue
-        file = g.path / path
-        text = file.read_bytes().decode("utf-8", "surrogateescape")
+        path, reason = discover(image, paths, lambda p: g.raw("show", f"{rev}:{p}").stdout.decode("utf-8", "replace"))
+        if path is None or not (g.path / path).resolve().is_relative_to(g.path.resolve()):
+            lane.reasons.update(dict.fromkeys(ids_of[image], reason if path is None else "image: no-dockerfile"))
+        else:
+            groups.setdefault(path, []).append(image)
+    for path, members in groups.items():
+        ids = sorted({i for m in members for i in ids_of[m]})
+        pkgs = {i: {r.pkg for r in known if r.id == i} for i in ids}
+        text = g.raw("show", f"{rev}:{path}").stdout.decode("utf-8", "surrogateescape")
         stages = parse(text)
         lane.digests.update(digests(stages, registry))
         edits: dict[int, tuple[str, str, str]] = {}
-        outcome: dict[int, str] = {}  # per external FROM: why nothing changes
+        outcome: dict[int, str] = {}  # per FROM: why nothing changes
+        notes: dict[int, str] = {}
         for s in stages:
             if s.kind in ("arg", "invalid") or (s.kind == "external" and not s.ref.tag):
                 outcome[s.line] = "image-unfixed"
@@ -284,31 +346,48 @@ def run(g: Git, rev: str, images: Mapping[str, str], records: Collection[Record]
                 except Denied:
                     outcome[s.line] = "image: private-registry"
                     continue
+                except Truncated:
+                    outcome[s.line], notes[s.line] = "no-fix", "tag list truncated"
+                    continue
                 except LookupError:
                     outcome[s.line] = "no-fix"
                     continue
-                if (tag, digest) == (s.ref.tag, s.ref.digest):
+                if (tag, digest) == (s.ref.tag, s.ref.digest) or (not s.ref.digest and tag == s.ref.tag and released.get(s.ref.key) == digest):
                     outcome[s.line] = "no-fix"
                 else:
                     edits[s.line] = (render(s, tag, digest), tag, digest)
-        ship = runtime(stages)
+        ship = runtime(stages, target_stage)
         if edits:
-            file.write_bytes(rewrite(text, {n: e[0] for n, e in edits.items()}, stages).encode("utf-8", "surrogateescape"))
+            (g.path / path).write_bytes(rewrite(text, {n: e[0] for n, e in edits.items()}, stages).encode("utf-8", "surrogateescape"))
             stack = [f"{path}@{e[2]}" for _, e in sorted(edits.items())]
             g("add", "--", path)
             body = "".join(f"Backport-Image: {i}\n" for i in stack)
             g("commit", "-q", "--author", AUTHOR, "-m", f"fix(image): refresh the base image of {path}\n\n{body}Backport-lane: image")
             lane.commits.append(Commit(path, stack, g("rev-parse", "HEAD")))
-        if ship is not None and ship.line in edits and ids and not own_scan:
+        if ship is None or ship.line not in edits:
+            why = outcome.get(ship.line if ship else -1) or ("no-fix" if ship and ship.kind == "external" else "image-unfixed")
+            lane.reasons.update(dict.fromkeys(ids, why))
+            if ship and ship.line in notes:
+                lane.details.update(dict.fromkeys(ids, notes[ship.line]))
+            continue
+        moved = f"{path}@{edits[ship.line][2]}"
+        scanned = None
+        if not own_scan and ids:
             new = f"{ship.ref.name}@{edits[ship.line][2]}"
             if parse_ref(new) is None:
                 raise RegistryError(f"not a valid image reference: {new[:80]!r}")
-            still = scan(new)
-            for i in ids:
-                if i in still:
-                    lane.reasons[i] = "image-unfixed"
-                else:
-                    lane.expected[i] = (f"{path}@{edits[ship.line][2]}",)
-        elif ids:
-            lane.reasons.update(dict.fromkeys(ids, outcome.get(ship.line if ship else -1) or ("no-fix" if ship and ship.kind == "external" else "image-unfixed")))
+            try:
+                scanned = scan(new, ship.platform)
+            except (RegistryError, OSError, ValueError):
+                scanned = None
+        if scanned is None:
+            lane.predicted = False
+            lane.reasons.update(dict.fromkeys(ids, "image: not-predicted"))
+            continue
+        for i in ids:
+            if i in scanned.ids or not pkgs[i] & scanned.packages:  # still there, or its package is not from the base (a RUN layer)
+                lane.reasons[i] = "image-unfixed"
+            else:
+                lane.expected[i] = (moved,)
+    lane.predicted = lane.predicted and not (own_scan and bool(lane.commits))
     return lane

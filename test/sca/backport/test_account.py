@@ -11,7 +11,7 @@ from sca.backport.picks import Pick
 
 ID_CODES = {"accepted", "blocked", "no-fix", "major-only", "version-unparsable", "dropped-by-demotion", "not-applied", "pending-release", "no-direct-path",
             "bump: unsupported-ecosystem", "image-unfixed", "hold: min-age", "hold: new-id", "hold: new-direct-dep", "hold: build-logic", "hold: new-source",
-            "hold: unsupported-lock", "hold: pm-config", "hold: wrapper", "image: unsupported-build", "image: no-dockerfile", "image: private-registry"}
+            "hold: unsupported-lock", "hold: pm-config", "hold: wrapper", "image: unsupported-build", "image: no-dockerfile", "image: private-registry", "image: not-predicted"}
 
 
 def rec(id_, pkg="lodash", cls="lang", fixed="2.0.0", accepted=False, severity="HIGH", **kw):
