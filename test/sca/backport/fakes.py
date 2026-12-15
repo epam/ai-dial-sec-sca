@@ -52,6 +52,7 @@ class FakeGitHub:
         self.branch_rules: dict[str, list[dict]] = {}
         self.protection: dict[str, list[str]] = {}
         self.contents: dict[str, str] = {}
+        self.tree_paths: list[str] = []  # the files of every tree (``GET git/trees``)
         self.signed_headers: list[Mapping[str, str]] = []
         self.signed: dict[str, bytes] = {}
 
@@ -114,6 +115,8 @@ class FakeGitHub:
             author = payload.get("author", {})
             digest = self.add_commit(payload["message"], payload["parents"], payload["tree"], author.get("name", "dev"))
             return reply({"sha": digest}, 201)
+        if method == "GET" and re.fullmatch(r"git/trees/[0-9a-f]+", path):
+            return reply({"truncated": False, "tree": [{"path": p, "type": "blob"} for p in self.tree_paths]})
         if method == "GET" and (m := re.fullmatch(r"git/commits/([0-9a-f]+)", path)):
             if m[1] not in self.commits:
                 return missing()

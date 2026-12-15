@@ -21,9 +21,8 @@ def test_help_lists_the_subcommands(capsys):
     assert all(job in out for job in JOBS) and "sca backport" in out
 
 
-@pytest.mark.parametrize("job", [job for job in JOBS if job != "evaluate"])
-def test_jobs_are_not_implemented_yet(job, capsys):
-    assert main(["backport", job]) == 1
+def test_publish_is_not_implemented_yet(capsys):
+    assert main(["backport", "publish"]) == 1
     assert "not implemented yet" in capsys.readouterr().err
 
 
@@ -42,13 +41,13 @@ def schema(name):
     return json.loads((SCHEMAS / name).read_text())
 
 
-def test_schema_skeletons_are_valid_drafts():
+def test_schemas_are_valid_drafts():
     for name in ("backport.schema.json", "backport-marker.schema.json"):
         jsonschema.Draft202012Validator.check_schema(schema(name))
-        assert "draft" in schema(name)["title"]
+        assert "findings_source" in schema(name)["properties"]
 
 
-def test_marker_skeleton_accepts_the_marker_shape():
+def test_marker_schema_accepts_the_marker_shape():
     marker = {"v": 2, "hash": "a" * 64, "tier_key": "b" * 64, "base_sha": "c" * 40, "findings_source": "artifact",
               "level": 0, "codes": [], "leftovers": [{"id": "CVE-1", "reason": "major"}], "leftovers_more": 0,
               "fixable_ids": ["CVE-1"], "held": [{"sha": "d" * 40, "until": "2026-12-20"}]}
@@ -57,14 +56,17 @@ def test_marker_skeleton_accepts_the_marker_shape():
     assert list(validator.iter_errors({**marker, "level": 1}))
 
 
-def test_backport_skeleton_requires_the_top_level_fields():
-    sample = {"schema": 2, "repo": "o/r", "line": "1.0", "base": {}, "dev": {}, "triggers": ["fixable"],
-              "priority": "routine", "need": {}, "stack": [], "level": 0, "findings_source": "artifact",
-              "lanes": {}, "leftovers": [], "lockfiles": [], "prediction": {}, "ci": {}, "codes": [],
-              "branch": {}, "pr": {}, "skipped_inputs": []}
+def test_backport_schema_requires_the_top_level_fields_and_nothing_else():
+    sample = {"schema": 2, "repo": "o/r", "line": "1.0", "base": {"ref": "release-1.0", "sha": "a"}, "dev": {"ref": "development", "sha": "b"}, "triggers": ["fixable"],
+              "priority": "routine", "need": {"fixable_ids": [], "hash": "a" * 64, "tier_key": "b" * 64}, "stack": [], "level": 0, "findings_source": "artifact:7",
+              "lanes": {"image": {"commits": [], "expected": []}, "deps": {"picks": [], "bumps": [], "closed": []}}, "leftovers": [], "held": [], "lockfiles": [],
+              "prediction": {"scanner": "trivy v0", "before_ids": [], "after_ids": []}, "ci": {"state": None, "head_sha": None, "base_state": None}, "codes": [],
+              "branch": {"name": "b", "action": "noop", "prev_sha": None, "head_sha": None}, "pr": {"number": None, "url": None, "action": "none", "label": None},
+              "skipped_inputs": [], "dry_run": False, "planned_writes": []}
     validator = jsonschema.Draft202012Validator(schema("backport.schema.json"))
     assert not list(validator.iter_errors(sample))
     assert list(validator.iter_errors({k: v for k, v in sample.items() if k != "need"}))
+    assert list(validator.iter_errors({**sample, "extra": 1})) and list(validator.iter_errors({**sample, "level": 1}))
 
 
 def test_git_fixture(git_repo):
@@ -112,3 +114,20 @@ def test_a_missing_token_or_dev_branch_is_a_clean_error(tmp_path, monkeypatch, c
     w.fake.inject("actions/workflows", 500)
     assert run_evaluate(args_for(tmp_path), GitHub("t", w.fake), NOW) == 1
     assert capsys.readouterr().err.startswith("failed:")
+
+
+def test_run_gives_the_solvers_only_the_gpr_variables_and_the_registry_the_base_registry_credentials(tmp_path, monkeypatch):
+    from sca.backport import cli
+
+    w = World()
+    w.fake.contents[".github/sca-backport.toml"] = 'enabled = true\nbase_registry = "registry.example.com"\n'
+    for name, value in {"GPR_USERNAME": "u", "GPR_PASSWORD": "p", "NPM_TOKEN": "x", "BASE_REGISTRY_USER": "b", "BASE_REGISTRY_PASSWORD": "s", "GITHUB_TOKEN": "t"}.items():
+        monkeypatch.setenv(name, value)
+    seen = []
+    monkeypatch.setattr(cli.job, "execute", lambda j: seen.append(j) or {"triggers": [], "codes": ["noop"], "pr": {"action": "none"}, "branch": {"action": "noop"}, "lanes": {"deps": {"closed": []}}, "leftovers": []})
+    args = args_for(tmp_path, line="1.2", output_dir=tmp_path / "out", dry_run=False, min_release_age_days=3, trivy_version="v1", clone_url=None)
+    assert cli.run_job(args, GitHub("t", w.fake), NOW) == 0
+    job = seen[0]
+    assert job.locks.explicit == {"GPR_USERNAME": "u", "GPR_PASSWORD": "p"}
+    assert job.registry.base == "registry.example.com" and job.registry.credentials
+    assert job.run.base_images is not None and job.line == "1.2"

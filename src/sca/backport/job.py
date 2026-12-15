@@ -1,0 +1,224 @@
+"""``sca backport run`` (4): evaluate the line, clone, the lanes at the tier of the marker, the verification and the prediction, the accounting,
+the reconcile with the branch and the PR, then the output: ``backport.json``, ``pr-body.md`` and ``stack.bundle`` (RK6). Nothing is written to
+GitHub: ``publish`` does that, and not at all when the result is a dry run."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from sca.rules import norm
+
+from . import account, bumps, evaluate, hygiene, image, ownscan, picks, predict, reconcile, render, result, state, tiers
+from .ghapi import GitHub, GitHubError
+from .gitrepo import Git
+from .gradle import Poms
+from .locks.solver import Locks
+from .registry import RegistryError
+
+FAILURES = (GitHubError, RegistryError, ownscan.ScanError, OSError, RuntimeError, ValueError)
+BUNDLE, DOC, BODY = "stack.bundle", "backport.json", "pr-body.md"
+
+
+@dataclass
+class Job:
+    gh: GitHub
+    repo: str
+    line: str
+    run: evaluate.Run
+    clone: Callable[[Path], Git]  # destination directory -> the clone
+    registry: Any
+    runner: ownscan.Runner  # tree -> the Trivy JSON of the manifest scan
+    scan_image: Callable[[str, str | None], image.Scanned]
+    output: Path
+    locks: Locks | None = None
+    min_age_days: int = 3
+    trivy_version: str = ownscan.PINNED
+    dry_run: bool = False
+
+
+def execute(j: Job) -> dict:
+    """Runs the line and writes the artifact contents into ``j.output``; returns ``backport.json``."""
+    j.output.mkdir(parents=True, exist_ok=True)
+    for name in (BUNDLE, BODY):
+        (j.output / name).unlink(missing_ok=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix="sca-backport-") as tmp:
+            doc, text = plan(j, Path(tmp))
+    except FAILURES as error:
+        doc, text = skeleton(j, None, codes=["failed"], note=str(error)[:300]), None
+    (j.output / DOC).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    if text:
+        (j.output / BODY).write_text(text, encoding="utf-8")
+    return doc
+
+
+def skeleton(j: Job, ev: evaluate.Result | None, *, codes=(), note: str = "", **over: Any) -> dict:
+    """The document of a line that did not run the lanes (the evaluation ended it, or it failed)."""
+    base = {"repo": j.repo, "line": j.line, "dev_branch": j.run.dev_branch, "base": (ev and ev.base_sha) or "", "dev": j.run.dev_sha,
+            "triggers": ev.triggers if ev else [], "priority": (ev and ev.priority) or "routine", "need": {"hash": "0" * 64, "tier_key": (ev and ev.tier_key) or "0" * 64, "fixable_ids": []} | ((ev and ev.need) or {}),
+            "level": 0, "source": (ev and ev.findings_source) or "artifact", "stack": [], "lanes": {"image": {"commits": [], "expected": []}, "deps": {"picks": [], "bumps": [], "closed": []}},
+            "acct_leftovers": [], "held": [], "lockfiles": [], "prediction": {"scanner": "unavailable: lanes not run", "before_ids": [], "after_ids": []},
+            "ci": ev.ci if ev else None, "codes": list(ev.codes if ev else []) + list(codes), "branch": {"name": state.BRANCH.format(line=j.line), "action": "noop", "prev_sha": None, "head_sha": None},
+            "pr": {"number": None, "url": None, "action": "none", "label": None}, "skipped": [], "dry_run": j.dry_run or j.run.policy.dry_run, "writes": []}
+    base |= over
+    if base["dry_run"]:
+        base["codes"].append("dry-run")
+    doc = result.document(**base)
+    if note:
+        doc["error"] = note
+    return doc
+
+
+def plan(j: Job, tmp: Path) -> tuple[dict, str | None]:
+    run, line = j.run, j.line
+    ev = evaluate.evaluate_one(run, line)
+    scanner, g = ownscan.Scanner(j.runner), None
+    if ev.effect == evaluate.OWN_SCAN:
+        g = j.clone(tmp / "repo")
+        run = replace(run, own={line: ownscan.line_findings(scanner.scan(g, ev.base_sha), f"release-{line}")})
+        ev = evaluate.evaluate_one(run, line)
+    if ev.error:
+        return skeleton(j, ev, note=ev.error), None
+    if ev.effect != evaluate.RUN:
+        pr = state.newest_pr(j.gh, j.repo, line) if ev.effect == evaluate.CLOSE_PR else None
+        if pr and pr.state == "open":  # the only close the backport does (10.3)
+            info = {"number": pr.number, "url": pr.url or None, "action": "closed", "label": None}
+            note = {"op": "close-pr", "number": pr.number, "comment": f"closed by the security backport: {ev.code}"}
+            return skeleton(j, ev, pr=info, writes=[note]), None
+        return skeleton(j, ev), None
+    return build(j, ev, run, g or j.clone(tmp / "repo"), scanner)
+
+
+def label(priority: str) -> str:
+    return f"sca-backport:{priority}"
+
+
+def build(j: Job, ev: evaluate.Result, run: evaluate.Run, g: Git, scanner: ownscan.Scanner) -> tuple[dict, str | None]:
+    gh, repo, line, policy = j.gh, j.repo, j.line, run.policy
+    found = run.findings.line(line) or run.own[line]
+    base_sha, dev_sha, name = ev.base_sha, run.dev_sha, state.BRANCH.format(line=line)
+    pr = state.newest_pr(gh, repo, line)
+    open_pr = pr if pr and pr.state == "open" else None
+    marker = open_pr.marker if open_pr else None
+    try:
+        tip = gh.get(f"repos/{repo}/git/ref/heads/{name}")["object"]["sha"]
+    except GitHubError as error:
+        if error.status != 404:
+            raise
+        tip = None
+    commits = state.branch_commits(gh, repo, base_sha, name) if tip else []
+    own = ev.findings_source == "own-scan"
+    deps_c, image_c = bool(ev.need["candidates"]) or bool(found.fixable("lang")), bool(found.images)
+    level = tiers.start(marker.level if marker else None, deps_c, image_c, key_changed=bool(marker) and marker.tier_key != ev.tier_key,
+                        on_demand="on-demand" in ev.triggers, red="ci-red" in ev.triggers)
+    human = "line: human-commit" in ev.codes
+    records, today = list(found.records), run.now.date().isoformat()
+    try:
+        base_ids, why = {f.id for f in scanner.scan(g, base_sha)}, ""
+    except (ownscan.ScanError, OSError, ValueError) as error:
+        base_ids, why = None, "unavailable: trivy is not installed" if isinstance(error, FileNotFoundError) else f"unavailable: {error}"[:200]
+    priority, source = ev.priority or "routine", found_source(ev, run)
+
+    def construct(at: int) -> SimpleNamespace:
+        lanes = tiers.LANES[at]
+        g("checkout", "-q", "-B", picks.BRANCH, base_sha)
+        g("reset", "-q", "--hard")
+        stack, made = None, bumps.Bumps()
+        if "deps" in lanes:
+            poms, age = Poms(j.registry), hygiene.Age(j.registry, j.min_age_days, run.now)
+
+            def attempt(held):
+                s = picks.run(g, base_sha, dev_sha, poms, records, locks=j.locks, allowed=policy.allowed_registries, age=age, held=held)
+                b = bumps.run(g, s, records, poms, j.locks, j.registry, policy.allowed_registries, age, held)
+                names = {p.sha: hygiene.commit_packages(g, p.sha, poms) for p in s.picks if p.new_sha}
+                names |= {norm(x.pkg): {(norm(x.pkg), x.new)} for x in b.bumps if x.new_sha}
+                return SimpleNamespace(stack=s, bumps=b, packages=names, head=g("rev-parse", "HEAD"))
+
+            if base_ids is None:  # no scanner: the rule of ``new-id`` cannot be applied
+                made_up = attempt({})
+            else:
+                made_up, _ = hygiene.new_ids(attempt, lambda built: predict.carriers(scanner.scan(g, built.head)), base_ids)
+            stack, made = made_up.stack, made_up.bumps
+        lane = image.Lane()
+        if "image" in lanes and found.images:
+            lane = image.run(g, base_sha, found.images, records, j.registry, j.scan_image, own_scan=own)
+            if not lane.predicted and lane.commits:  # the base moved, the expected ids are unknown
+                known = {r.id for r in records if r.fixable and (r.cls == "os" or not r.in_source)}
+                lane.reasons |= {i: "image: not-predicted" for i in known - set(lane.expected) - set(lane.reasons)}
+        return SimpleNamespace(stack=stack, bumps=made, lane=lane)
+
+    built = None
+    while not human and level != 4:
+        built = construct(level)
+        nxt = tiers.settle(level, built.stack, deps_c, image_c) if built.stack else level
+        if nxt == level:
+            break
+        level = nxt
+    if human or level == 4:
+        return frozen(j, ev, found, pr, open_pr, marker, level, human, priority=priority, source=source)
+    head = g("rev-parse", "HEAD")
+    landed_deps = [p for p in built.stack.picks if p.new_sha] if built.stack else []
+    if built.stack and base_ids is not None:
+        fixable = found.fixable("lang")
+        done = predict.predict(scanner, g, base_sha, head, fixable)
+        closed = set(done.closed)
+        pred = {"scanner": f"trivy {j.trivy_version}", "before_ids": [i for i in fixable if i in base_ids],
+                "after_ids": sorted({f.id for f in scanner.scan(g, head)} & set(fixable))}
+    else:  # without a scan the engine rules' links stand for the prediction (advice only)
+        closed = {i for p in landed_deps for i in p.closes} | {i for b in built.bumps.bumps if b.new_sha for i in b.ids}
+        pred = {"scanner": why or "unavailable: no deps lane at this tier", "before_ids": [], "after_ids": []}
+    acct = account.account(records, closed, built.stack.picks if built.stack else (), built.bumps, built.lane.expected or None, built.lane.reasons,
+                           tiers.dropped(level), details=built.lane.details)
+    messages = g.raw("log", "--reverse", "--format=%B%x00", f"{base_sha}..HEAD").stdout.decode("utf-8", "replace").split("\0")
+    stack_ids = reconcile.stack_of(messages)
+    verdict = reconcile.decide(stack_ids, pr, tip, commits, base_sha, run.app_slug)
+    if stack_ids:
+        g.raw("bundle", "create", str(j.output / BUNDLE), f"{base_sha}..{picks.BRANCH}")
+    codes = [*ev.codes, *(built.stack.line_codes if built.stack else ()), *tiers.codes(level), *(verdict.code and [verdict.code] or ()),
+             *(p.code for p in (built.stack.picks if built.stack else ())), *(b.code for b in built.bumps.bumps if b.code), *acct.leftovers.values()]
+    labelled = label(priority)
+    info = {"number": pr.number if pr and verdict.pr == "updated" else None, "url": (pr.url or None) if pr and verdict.pr == "updated" else None, "action": verdict.pr,
+            "label": labelled if verdict.pr in ("created", "updated") else None}
+    wrote = verdict.branch in ("created", "updated", "rebuilt")
+    branch = {"name": name, "action": verdict.branch, "prev_sha": tip, "head_sha": head if wrote else tip}
+    writes = ([{"op": "create-branch" if verdict.branch == "created" else "update-branch", "name": name, "mode": verdict.branch, "prev_sha": tip, "commits": len(messages) - 1}] if wrote else []) + \
+        ([{"op": "create-pr", "base": f"release-{line}", "head": name, "draft": True, "labels": [labelled]}] if verdict.pr == "created" else
+         [{"op": "update-pr", "number": pr.number, "labels": [labelled]}] if verdict.pr == "updated" else [])
+    doc = result.document(
+        repo=repo, line=line, dev_branch=run.dev_branch, base=base_sha, dev=dev_sha, triggers=ev.triggers, priority=priority, need={**ev.need, "tier_key": ev.tier_key},
+        level=level, source=source, stack=stack_ids, lanes={"image": result.image_lane(built.lane, acct), "deps": result.deps_lane(g, built.stack, built.bumps, acct)},
+        acct_leftovers=result.leftovers(acct, records), held=result.held(built.stack, built.bumps, today), lockfiles=result.lockfiles(built.stack, built.bumps), prediction=pred,
+        ci=ev.ci, codes=[*codes, *(["dry-run"] if j.dry_run or policy.dry_run else [])], branch=branch, pr=info,
+        skipped=result.skipped_inputs(g, built.stack, built.bumps, base_sha, dev_sha), dry_run=j.dry_run or policy.dry_run, writes=writes)
+    return doc, render.body(doc) if verdict.pr in ("created", "updated") else None
+
+
+def found_source(ev: evaluate.Result, run: evaluate.Run) -> str:
+    return "own-scan" if ev.findings_source == "own-scan" else f"artifact:{run.findings.run_id}" if run.findings.run_id else "artifact"
+
+
+def frozen(j: Job, ev: evaluate.Result, found, pr, open_pr, marker, level: int, human: bool, *, priority: str, source: str) -> tuple[dict, str | None]:
+    """The branch is not rewritten (a commit of another author, 10.2; tier 4, 8): the PR keeps its Security fixes, the Leftovers and the marker
+    are refreshed (``blocked``: the marker keeps hash, level, fixable_ids, base_sha)."""
+    records = list(found.records)
+    if human:
+        prior = {x["id"]: x["reason"] for x in marker.leftovers}
+        scope = {r.id for r in records}
+        left = {i: r for i, r in prior.items() if i in scope} | {i: "blocked" for i in scope - set(marker.fixable_ids) - set(prior)}
+        acct, level = account.Accounting({}, {}, left), marker.level
+    else:
+        acct = account.account(records, dropped=tiers.dropped(4))
+    codes = [*tiers.codes(level), *acct.leftovers.values(), *(["dry-run"] if j.dry_run or j.run.policy.dry_run else [])]
+    on_pr = open_pr is not None
+    ids = reconcile.on_branch(state.branch_commits(j.gh, j.repo, ev.base_sha, state.BRANCH.format(line=j.line))) if on_pr else []
+    info = {"number": pr.number, "url": pr.url or None, "action": "updated", "label": label(priority)} if on_pr else {"number": None, "url": None, "action": "none", "label": None}
+    branch = {"name": state.BRANCH.format(line=j.line), "action": "blocked" if human else "noop", "prev_sha": open_pr.head_sha if on_pr else None, "head_sha": open_pr.head_sha if on_pr else None}
+    doc = skeleton(j, ev, codes=codes, level=level, source=source, priority=priority, stack=ids, acct_leftovers=result.leftovers(acct, records), branch=branch, pr=info,
+                   need={**ev.need, "tier_key": ev.tier_key}, writes=[{"op": "update-pr", "number": pr.number, "labels": [label(priority)]}] if on_pr else [])
+    return doc, render.patch(pr.body, doc, marker if human else None) if on_pr else None
