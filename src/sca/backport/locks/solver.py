@@ -169,6 +169,29 @@ class Locks:
         code, out = self.go(cmd, root / PurePosixPath(lock).parent)
         return None if code == 0 else f"{' '.join(cmd)}: {out.strip()[-300:]}"
 
+    def update(self, root: Path, lock: str, pkg: str, version: str, read: Reader | None = None, manifest: tuple[str, str] | None = None) -> str | None:
+        """The targeted update of ``pkg`` to ``version`` in ``lock`` in place (5.4 table, column Targeted update; allowed for bumps only,
+        section 6); ``None`` on success, else the reason. ``manifest`` = (path, text) of the manifest the bump rewrote: npm's
+        ``--save-exact`` rewrites it, so the text is put back and the lock is regenerated lock-only, which keeps the locked version and
+        the operator of the specifier."""
+        read = read or (lambda path: (root / path).read_text("utf-8") if (root / path).is_file() else "")
+        try:
+            if why := symlink(root, lock):
+                return why
+            fmt = parse(lock, (root / lock).read_text("utf-8")).fmt
+            wanted = self.tool(fmt, root, lock, read)
+        except (LockError, ToolError, OSError) as error:
+            return str(error)
+        cmd = {NPM: ["npm", "install", f"{pkg}@{version}", "--package-lock-only", *NPM_FLAGS, "--save-exact"],
+               UV: ["uv", "lock", "--upgrade-package", f"{pkg}=={version}"], POETRY: ["poetry", "update", pkg, "--lock"]}[fmt]
+        cwd = root / PurePosixPath(lock).parent
+        code, out = self.go(cmd, cwd)
+        if code == 0 and fmt == NPM and manifest:
+            (root / manifest[0]).write_text(manifest[1], "utf-8", newline="")
+            cmd = self.commands(fmt, wanted)[0]
+            code, out = self.go(cmd, cwd)
+        return None if code == 0 else f"{' '.join(cmd)}: {out.strip()[-300:]}"
+
     def check(self, root: Path, lock: str, read: Reader | None = None) -> str | None:
         """The solver check of ``lock`` in a temporary copy of what the package manager needs; ``None`` when it holds, else the
         reason. The copy regenerates the lock and the entry keys must be unchanged (metadata and bytes never count)."""
