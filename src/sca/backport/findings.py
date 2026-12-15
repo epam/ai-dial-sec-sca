@@ -32,6 +32,8 @@ class Record:
     fixed: str = ""  # the fixed versions as the report lists them (comma separated)
     installed: tuple[str, ...] = ()  # the installed versions of the record
     upgrades: tuple[tuple[str, str | None, str | None], ...] = ()  # the engine's (installed, target, reason code) of the record
+    images: tuple[str, ...] = ()  # the images the record was found in (empty: unknown, any image of the line)
+    in_source: bool = True  # found in a source target (or unknown): a library id found only in images is an image-lane id
 
 
 @dataclass(frozen=True)
@@ -70,13 +72,16 @@ def is_fixable(vuln: Mapping) -> bool:
 
 
 def line_findings(report: Mapping, version: Mapping) -> LineFindings:
+    ids = set(version["targets"])
+    where = {t["id"]: t["image"] for t in report["targets"] if t["id"] in ids and t["kind"] == "image"}
+    pictures = {t["id"] for t in report["targets"] if t["kind"] == "image"}
     records = tuple(
         Record(v["id"], v.get("pkg_key") or norm(v["pkg"]), v["class"], v["severity"], bool(v.get("accepted")), is_fixable(v), v.get("fixed") or "",
-               tuple(v.get("installed") or ()), tuple((u["installed"], u["target"], u.get("reason")) for u in v.get("upgrades") or ()))
+               tuple(v.get("installed") or ()), tuple((u["installed"], u["target"], u.get("reason")) for u in v.get("upgrades") or ()),
+               tuple(sorted({where[t] for t in v.get("where") or () if t in where})), not v.get("where") or any(t not in pictures for t in v["where"]))
         for v in version["vulns"]
         if v["severity"] in SEVERITIES
     )
-    ids = set(version["targets"])
     images = {t["image"]: t["image_digest"] for t in report["targets"] if t["id"] in ids and t["kind"] == "image" and t["image_digest"]}
     return LineFindings(version["ref"], records, images)
 

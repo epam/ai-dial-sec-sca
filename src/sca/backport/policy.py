@@ -15,6 +15,7 @@ WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DEFAULT_REGISTRIES = ("files.pythonhosted.org", "pypi.org", "registry.npmjs.org")  # sorted: the hashed form
 TOOLCHAIN = ("node", "python", "java")
 LINE = re.compile(r"[0-9]+\.[0-9]+")
+HOST = re.compile(r"(?:[a-z0-9-]+\.)+[a-z0-9-]+")
 
 
 class PolicyError(ValueError):
@@ -35,6 +36,7 @@ class Policy:
     assist: bool = False
     schedule: str = "mon"
     allowed_registries: tuple[str, ...] = DEFAULT_REGISTRIES
+    base_registry: str | None = None  # the host of the private base image registry (``BASE_REGISTRY_*`` go to it only)
     lines: Mapping[str, LinePolicy] = field(default_factory=dict)
 
     def hashed(self, line: str) -> dict[str, Any]:
@@ -47,6 +49,7 @@ class Policy:
             "assist": self.assist,
             "schedule": self.schedule,
             "allowed_registries": sorted(self.allowed_registries),
+            "base_registry": self.base_registry,
             "line": {
                 "eol": entry.eol.isoformat() if entry.eol else None,
                 "exclude": entry.exclude,
@@ -103,13 +106,16 @@ def parse(text: str) -> Policy:
         table = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
         raise PolicyError(f"{PATH}: not valid TOML: {error}") from error
-    unknown(table, ("enabled", "dry_run", "assist", "schedule", "allowed_registries", "lines"), "")
+    unknown(table, ("enabled", "dry_run", "assist", "schedule", "allowed_registries", "base_registry", "lines"), "")
     schedule = typed(table, "schedule", str, "", "mon")
     if schedule not in WEEKDAYS:
         raise PolicyError(f"schedule: expected one of {', '.join(WEEKDAYS)}, got {schedule!r}")
     registries = typed(table, "allowed_registries", list, "", [])
     if not all(isinstance(host, str) and host for host in registries):
         raise PolicyError(f"allowed_registries: expected a list of host names, got {registries!r}")
+    base = typed(table, "base_registry", str, "", "") or None
+    if base is not None and not HOST.fullmatch(base):
+        raise PolicyError(f"base_registry: expected a lower-case host name without scheme, port or path, got {base!r}")
     lines = typed(table, "lines", dict, "", {})
     if bad := [line for line in lines if not LINE.fullmatch(line)]:
         raise PolicyError(f"lines: {bad[0]!r} is not a release line of the form X.Y")
@@ -119,5 +125,6 @@ def parse(text: str) -> Policy:
         assist=typed(table, "assist", bool, "", False),
         schedule=schedule,
         allowed_registries=tuple(sorted({*DEFAULT_REGISTRIES, *registries})),  # RK2: "add per repo"
+        base_registry=base,
         lines={line: parse_line(line, entry) for line, entry in lines.items()},
     )

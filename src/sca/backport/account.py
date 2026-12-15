@@ -31,7 +31,7 @@ def pick_reason(pick: Pick) -> str:
 
 def account(records: Collection[Record], closed: Collection[str] = (), picks: Collection[Pick] = (), bumps: Bumps | None = None,
             expected: Mapping[str, tuple[str, ...]] | None = None, image: Mapping[str, str] | None = None, dropped: Collection[str] = (),
-            blocked: Collection[str] = ()) -> Accounting:
+            blocked: Collection[str] = (), details: Mapping[str, str] | None = None) -> Accounting:
     """``records``: the in-scope records of the line; ``closed``: the predicted closed ids; ``picks``, ``bumps``: the deps lane (their holds and
     codes explain the leftovers); ``expected``, ``image``: the image lane's expected ids and its reasons per id (``image-unfixed``,
     ``image: ...``); ``dropped``: the lanes a demotion dropped; ``blocked``: ids new since a ``blocked`` branch."""
@@ -51,10 +51,11 @@ def account(records: Collection[Record], closed: Collection[str] = (), picks: Co
     for vid, recs in by_id.items():
         lang = any(r.cls == "lang" for r in recs)  # an id with both classes is a language id
         recs = [r for r in recs if (r.cls == "lang") == lang]
+        deps = lang and any(r.in_source for r in recs)  # a library id found only in images belongs to the image lane (7.5)
         if vid in closed and lang and any(r.fixable for r in recs):
             linked = tuple(p.stack_id for p in landed if vid in p.closes) + tuple(b.stack_id for b in bumps.bumps if b.new_sha and vid in b.ids)
             out.closed[vid] = linked or every
-        elif expected and vid in expected and not lang and any(r.fixable for r in recs):
+        elif expected and vid in expected and not deps and any(r.fixable for r in recs):
             out.expected[vid] = tuple(expected[vid])
         elif all(r.accepted for r in recs):
             out.leftovers[vid] = "accepted"
@@ -62,9 +63,9 @@ def account(records: Collection[Record], closed: Collection[str] = (), picks: Co
             out.leftovers[vid] = "blocked"
         elif not any(r.fixable for r in recs):
             out.leftovers[vid] = target([r for r in recs if r.cls == "lang"])[1] or "no-fix" if lang else "no-fix"
-        elif ("deps" if lang else "image") in dropped:
+        elif ("deps" if deps else "image") in dropped:
             out.leftovers[vid] = "dropped-by-demotion"
-        elif lang:
+        elif deps:
             held = explained.get(vid)
             if vid in attempted or held is None:  # a bump was tried: its result is the last word; else the held pick's code with its day
                 out.leftovers[vid] = bumps.leftovers.get(vid) or (pick_reason(held) if held else "no-direct-path")
@@ -78,4 +79,6 @@ def account(records: Collection[Record], closed: Collection[str] = (), picks: Co
                     out.until[vid] = held.until
         else:
             out.leftovers[vid] = (image or {}).get(vid, "image-unfixed")
+            if vid in (details or {}):
+                out.details[vid] = details[vid]
     return out

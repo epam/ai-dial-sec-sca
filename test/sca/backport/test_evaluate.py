@@ -289,3 +289,11 @@ def test_a_merged_pr_without_a_tag_of_the_line_is_not_released():
     w = merged_world(tag_after_merge=False)
     del w.fake.refs["tags/1.2.0"]
     assert outcome(w) == ("skip: no-trigger", NONE)
+
+
+def test_the_digest_trigger_fires_for_a_pin_that_differs_from_the_registry_only():
+    w = World(vulns=[vuln("CVE-1", fixed="")])  # nothing fixable: the digest alone is the trigger
+    key = "docker.io/library/node:20"
+    assert w.run(ON_DAY, pinned={"1.2": {f"Dockerfile:0={key}": "sha256:a"}}, base_digests={"1.2": {key: "sha256:b"}})["1.2"].triggers == ["digest"]
+    assert w.run(ON_DAY, pinned={"1.2": {f"Dockerfile:0={key}": "sha256:a"}}, base_digests={"1.2": {key: "sha256:a"}})["1.2"].triggers == []
+    assert w.run(ON_DAY, pinned={}, base_digests={"1.2": {key: "sha256:b"}})["1.2"].triggers == []  # tag-only: no digest trigger

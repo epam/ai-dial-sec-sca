@@ -69,7 +69,7 @@ def test_hashed_policy_has_the_repo_fields_and_only_the_entry_of_the_line():
     hashed = policy.hashed("0.3")
     assert hashed == {
         "enabled": True, "dry_run": True, "assist": True, "schedule": "fri",
-        "allowed_registries": ["download.pytorch.org", "files.pythonhosted.org", "pypi.org", "registry.npmjs.org"],
+        "allowed_registries": ["download.pytorch.org", "files.pythonhosted.org", "pypi.org", "registry.npmjs.org"], "base_registry": None,
         "line": {"eol": "2026-06-30", "exclude": False, "toolchain": {"java": "21", "node": "22", "python": "3.12"}},
     }
     assert policy.hashed("0.2")["line"] == {"eol": None, "exclude": True, "toolchain": {}}
@@ -100,3 +100,11 @@ def test_the_lines_input_excludes_what_it_leaves_out():
     today = date(2026, 12, 14)
     assert policy.line_code("1.2", today, ["1.3"]) == "line: excluded"
     assert policy.line_code("1.2", today, ["1.2"]) is None and policy.line_code("1.2", today) is None
+
+
+def test_base_registry_is_a_validated_host_with_no_default():
+    assert parse("").base_registry is None and parse('base_registry = "reg.corp.example.com"').base_registry == "reg.corp.example.com"
+    assert parse('base_registry = "reg.corp.example.com"').hashed("1.0")["base_registry"] == "reg.corp.example.com"
+    for bad in ("https://reg.corp.example.com", "reg.corp.example.com:5000", "reg.corp.example.com/x", "Reg.Corp.example", "localhost", "a b.example", 5):
+        with pytest.raises(PolicyError):
+            parse(f"base_registry = {bad!r}" if isinstance(bad, int) else f'base_registry = "{bad}"')
