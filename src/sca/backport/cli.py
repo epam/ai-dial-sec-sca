@@ -11,9 +11,12 @@ import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
-from . import evaluate, findings, policy
+from . import baseimage, evaluate, findings, gitrepo, image, job, ownscan, policy, render
 from .ghapi import GitHub, GitHubError
+from .locks.solver import Locks
+from .registry import Registry
 
 JOBS = {
     "evaluate": "decide whether a line needs a run (need hash, triggers, evaluate.json)",
@@ -23,7 +26,7 @@ JOBS = {
 }
 
 
-def add_evaluate_arguments(parser: argparse.ArgumentParser) -> None:
+def add_inputs(parser: argparse.ArgumentParser) -> None:
     """The inputs of RK1 that decide the evaluation; the token comes from ``GH_TOKEN`` or ``GITHUB_TOKEN``."""
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"), help="owner/name (default $GITHUB_REPOSITORY)")
     parser.add_argument("--lines", help="comma list of X.Y: narrows the window, never extends it")
@@ -35,61 +38,138 @@ def add_evaluate_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ci-stale-hours", type=float, default=24)
     parser.add_argument("--app-slug", help="slug of the App: its commits are the fixer's own (login <slug>[bot])")
     parser.add_argument("--policy", type=Path, help=f"a local policy file instead of {policy.PATH} at Dev")
+
+
+def add_evaluate_arguments(parser: argparse.ArgumentParser) -> None:
+    add_inputs(parser)
     parser.add_argument("--output", type=Path, default=Path("evaluate.json"))
 
 
-def run_evaluate(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | None = None) -> int:
-    try:
-        return evaluate_command(args, gh, now)
-    except GitHubError as error:
-        print(f"failed: {error}", file=sys.stderr)
-        return 1
+def add_run_arguments(parser: argparse.ArgumentParser) -> None:
+    add_inputs(parser)
+    parser.add_argument("--line", required=True, help="the line X.Y to build")
+    parser.add_argument("--output-dir", type=Path, default=Path("backport-out"), help="stack.bundle, backport.json, pr-body.md (RK6)")
+    parser.add_argument("--dry-run", action="store_true", help="compute everything, write the planned writes into backport.json, write nothing to GitHub")
+    parser.add_argument("--min-release-age-days", type=int, default=3)
+    parser.add_argument("--trivy-version", default=ownscan.PINNED)
+    parser.add_argument("--clone-url", help="where to clone from (default https://github.com/<repo>.git)")
 
 
-def evaluate_command(args: argparse.Namespace, gh: GitHub | None, now: datetime | None) -> int:
-    """Read-only: writes ``evaluate.json`` (one entry per line with its code), prints ``line code``."""
+class Stop(Exception):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def prepare(args: argparse.Namespace, gh: GitHub | None, now: datetime | None, registry: Any = None) -> tuple[policy.Policy, evaluate.Run | None, GitHub, Registry]:
+    """The policy and, when it is enabled, the inputs of the evaluation (findings, the base images read before the clone)."""
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if gh is None and not token:
-        print("failed: no token, set GH_TOKEN or GITHUB_TOKEN", file=sys.stderr)
-        return 2
+        raise Stop(2, "no token, set GH_TOKEN or GITHUB_TOKEN")
     if not args.repo:
-        print("failed: no repo, give --repo or set GITHUB_REPOSITORY", file=sys.stderr)
-        return 2
-    gh = gh or GitHub(token)
-    now = now or datetime.now(UTC)
+        raise Stop(2, "no repo, give --repo or set GITHUB_REPOSITORY")
+    gh, now = gh or GitHub(token), now or datetime.now(UTC)
     try:
         dev = gh.get(f"repos/{args.repo}/git/ref/heads/{args.dev_branch}")["object"]["sha"]
     except GitHubError as error:
-        print(f"failed: dev branch {args.dev_branch}: {error}", file=sys.stderr)
-        return 1
+        raise Stop(1, f"dev branch {args.dev_branch}: {error}") from error
     try:
         if args.policy:
             text = args.policy.read_text()
         else:
             try:
-                answer = gh.get(f"repos/{args.repo}/contents/{policy.PATH}?ref={dev}")
-                text = base64.b64decode(answer["content"]).decode()
+                text = base64.b64decode(gh.get(f"repos/{args.repo}/contents/{policy.PATH}?ref={dev}")["content"]).decode()
             except GitHubError as error:
                 if error.status != 404:
                     raise
                 text = ""  # no policy file: not opted in
         pol = policy.parse(text)
-    except policy.PolicyError as error:
+    except (policy.PolicyError, GitHubError) as error:
+        raise Stop(1, str(error)) from error
+    registry = registry or Registry(base_registry=pol.base_registry, env=os.environ)
+    if not pol.enabled:
+        return pol, None, gh, registry
+    found = findings.fetch(gh, args.repo, args.scan_workflow, args.scan_artifact, args.dev_branch, timedelta(hours=args.scan_max_age_hours), now)
+    lines = tuple(args.lines.split(",")) if args.lines else None
+    return pol, evaluate.Run(gh, args.repo, pol, found, args.dev_branch, dev, now, timedelta(hours=args.ci_stale_hours), lines, args.force, args.app_slug,
+                             base_images=lambda base, images, own: baseimage.fill(gh, args.repo, base, images, registry, own)), gh, registry
+
+
+def run_evaluate(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | None = None) -> int:
+    try:
+        return evaluate_command(args, gh, now)
+    except (Stop, GitHubError) as error:
         print(f"failed: {error}", file=sys.stderr)
-        return 1
-    document = {"repo": args.repo, "dev": {"ref": args.dev_branch, "sha": dev}, "enabled": pol.enabled, "lines": []}
-    if pol.enabled:
-        found = findings.fetch(gh, args.repo, args.scan_workflow, args.scan_artifact, args.dev_branch, timedelta(hours=args.scan_max_age_hours), now)
-        document["findings"] = {"state": found.state, "run_id": found.run_id}
-        lines = tuple(args.lines.split(",")) if args.lines else None
-        results = evaluate.evaluate(evaluate.Run(
-            gh, args.repo, pol, found, args.dev_branch, dev, now, timedelta(hours=args.ci_stale_hours), lines, args.force, args.app_slug))
-        document["lines"] = [dataclasses.asdict(r) for r in results]
+        return error.code if isinstance(error, Stop) else 1
+
+
+def evaluate_command(args: argparse.Namespace, gh: GitHub | None, now: datetime | None) -> int:
+    """Read-only: writes ``evaluate.json`` (one entry per line with its code), prints ``line code``."""
+    pol, run, gh, _ = prepare(args, gh, now)
+    document = {"repo": args.repo, "dev": {"ref": args.dev_branch, "sha": run.dev_sha if run else ""}, "enabled": pol.enabled, "lines": []}
+    if run:
+        document["findings"] = {"state": run.findings.state, "run_id": run.findings.run_id}
+        document["lines"] = [dataclasses.asdict(r) for r in evaluate.evaluate(run)]
     args.output.write_text(json.dumps(document, indent=2) + "\n")
     if not pol.enabled:
         print("policy missing or not enabled: repo not touched", file=sys.stderr)
     for entry in document["lines"]:
         print(f"{entry['line']}\t{entry['code'] or entry['effect']}")
+    return 0
+
+
+def run_job(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | None = None, registry: Any = None, clone: Any = None,
+            runner: Any = None, scan_image: Any = None) -> int:
+    """``sca backport run``: the lanes of one line; the artifact contents go to ``--output-dir``. The hooks are for the tests."""
+    try:
+        pol, run, gh, registry = prepare(args, gh, now, registry)
+    except (Stop, GitHubError) as error:
+        print(f"failed: {error}", file=sys.stderr)
+        return error.code if isinstance(error, Stop) else 1
+    if run is None:
+        print("policy missing or not enabled: repo not touched", file=sys.stderr)
+        return 0
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    url = args.clone_url or f"https://github.com/{args.repo}.git"
+    entry = pol.lines.get(args.line)
+    locks = Locks(python=(entry.toolchain.get("python") if entry else None), env={k: v for k, v in os.environ.items() if k.startswith("GPR_")})
+    doc = job.execute(job.Job(gh, args.repo, args.line, run, clone or (lambda dest: gitrepo.clone(url, dest, token)), registry,
+                              runner or ownscan.trivy_runner(version=args.trivy_version), scan_image or image.trivy_scan, args.output_dir, locks,
+                              args.min_release_age_days, args.trivy_version, args.dry_run))
+    print(f"{args.line}\t{', '.join(doc['triggers']) or next((c for c in doc['codes'] if c.startswith(('skip', 'line', 'pr', 'noop', 'failed'))), 'none')}"
+          f"\tpr={doc['pr']['action']} branch={doc['branch']['action']} closed={len(doc['lanes']['deps']['closed'])} leftovers={len(doc['leftovers'])}")
+    return 1 if "failed" in doc["codes"] else 0
+
+
+def summary_rows(paths: Sequence[Path]) -> list[dict]:
+    """The ``backport.json`` documents under ``paths`` (files or directories); the entries of an ``evaluate.json`` stand in for lines that
+    ended in the evaluation and have no ``backport.json``."""
+    docs: list[dict] = []
+    evaluations: list[dict] = []
+    for path in paths:
+        for file in sorted(path.rglob("*.json")) if path.is_dir() else [path]:
+            data = json.loads(file.read_text("utf-8"))
+            if data.get("schema") == 2:
+                docs.append(data)
+            elif "lines" in data:
+                evaluations.append(data)
+    have = {(d["repo"], d["line"]) for d in docs}  # a backport.json wins whatever the order of the files
+    for data in evaluations:
+        for entry in data["lines"]:
+            if (data["repo"], entry["line"]) not in have:
+                have.add((data["repo"], entry["line"]))
+                docs.append(skeleton_of(data, entry))
+    return docs
+
+
+def skeleton_of(data: dict, entry: dict) -> dict:
+    """A ``backport.json``-shaped row for an ``evaluate.json`` entry."""
+    return {"repo": data["repo"], "line": entry["line"], "triggers": entry["triggers"], "level": 0, "stack": [], "codes": entry["codes"] or [entry["code"] or entry["effect"]],
+            "lanes": {"deps": {"picks": [], "closed": []}, "image": {"expected": []}}, "leftovers": [], "pr": {"action": "none"}, "branch": {"action": "noop"}}
+
+
+def run_summary(args: argparse.Namespace) -> int:
+    print(render.summary(summary_rows(args.paths)), end="")
     return 0
 
 
@@ -100,8 +180,16 @@ def main(argv: Sequence[str] | None = None, prog: str = "sca backport") -> int:
         job_parser = jobs.add_parser(name, help=what, description=what)
         if name == "evaluate":
             add_evaluate_arguments(job_parser)
+        elif name == "run":
+            add_run_arguments(job_parser)
+        elif name == "summary":
+            job_parser.add_argument("paths", nargs="+", type=Path, help="backport.json or evaluate.json files, or directories of them")
     args = parser.parse_args(argv)
     if args.job == "evaluate":
         return run_evaluate(args)
+    if args.job == "run":
+        return run_job(args)
+    if args.job == "summary":
+        return run_summary(args)
     print(f"{prog} {args.job}: not implemented yet", file=sys.stderr)
     return 1

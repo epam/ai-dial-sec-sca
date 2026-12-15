@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import subprocess
 from pathlib import Path
@@ -35,9 +36,14 @@ class Git:
         return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else ""
 
 
-def clone(url: str, path: Path | str) -> Git:
-    """A full clone without checkout (Base and Dev are fetched by the caller's refs)."""
-    subprocess.run(["git", *CONFIG, "clone", "-q", "--no-checkout", str(url), str(path)], env=ENV, check=True, capture_output=True)
+def clone(url: str, path: Path | str, token: str | None = None) -> Git:
+    """A full clone without checkout (Base and Dev are fetched by the caller's refs). The ``token`` goes into the environment of this one
+    call as an HTTP header, never into the URL or the repo's config."""
+    auth = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraheader",
+            "GIT_CONFIG_VALUE_0": "AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode()} if token else {}
+    done = subprocess.run(["git", *CONFIG, "clone", "-q", "--no-checkout", str(url), str(path)], env={**ENV, **auth}, check=False, capture_output=True)
+    if done.returncode:
+        raise RuntimeError(f"git clone failed: {done.stderr.decode('utf-8', 'replace')[-300:]}")
     return Git(path)
 
 

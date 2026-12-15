@@ -3,14 +3,15 @@ Reads GitHub only; nothing is written."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
 from . import candidates, ci, image, need, state, window
-from .findings import Findings
+from .findings import Findings, LineFindings
 from .ghapi import GitHub, GitHubError
+from .registry import RegistryError
 from .policy import Policy
 
 # effects: nothing to do, close the open PR, refresh the PR body only, run the lanes, or the findings
@@ -33,6 +34,8 @@ class Run:
     app_slug: str | None = None  # the App bot identity ``<app-slug>[bot]`` of the fixer's own commits
     base_digests: Mapping[str, Mapping[str, str]] = field(default_factory=dict)  # per line: registry digests of the FROM tags (image lane)
     pinned: Mapping[str, Mapping[str, str]] = field(default_factory=dict)  # per line: the digest pins of the FROM lines at Base (``image.pinned``)
+    base_images: Callable[[str, Mapping[str, str], bool], tuple[dict[str, str], dict[str, str]]] | None = None  # (base sha, released images, own scan) -> (pins, digests), from the Base tree
+    own: Mapping[str, LineFindings] = field(default_factory=dict)  # per line: the own scan, for a line the artifact lacks
 
 
 @dataclass
@@ -48,6 +51,7 @@ class Result:
     tier_key: str | None = None
     ci: dict[str, Any] | None = None
     pr: int | None = None
+    base_sha: str | None = None  # the tip of ``release-X.Y`` the evaluation used
     error: str | None = None  # why the line is ``failed``
 
     def end(self, code: str, effect: str = NONE) -> Result:
@@ -80,6 +84,7 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
     # 2 branch
     if base_sha is None:
         return result.end("line: no-branch")
+    result.base_sha = base_sha
     # 3 hold, 4 marker
     if open_pr and state.HOLD in open_pr.labels:
         return result.end("line: held", REFRESH_BODY)
@@ -87,6 +92,7 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
         return result.end("pr: marker-lost")
     found = run.findings.line(line)
     result.findings_source = "artifact" if found else "own-scan"
+    found = found or run.own.get(line)
     # 5 a closed or merged newest PR (10.3)
     baseline: list[str] = []
     if pr and not open_pr:
@@ -103,10 +109,12 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
     # 6 triggers
     marker = open_pr.marker if open_pr else None
     fixable = found.fixable() if found else []
-    digests = run.base_digests.get(line, {})
+    pins, digests = run.pinned.get(line, {}), run.base_digests.get(line, {})
+    if run.base_images and found and (found.images or result.findings_source == "own-scan") and not (pins or digests):
+        pins, digests = run.base_images(base_sha, found.images, result.findings_source == "own-scan")
     cands = candidates.find(run.gh, run.repo, base_sha, run.dev_sha) if found else None
     if found:
-        result.priority = need.priority(found.records)
+        result.priority = need.priority(found.records, own_scan=result.findings_source == "own-scan")
         result.need = need.need(base_sha, digests, fixable, cands.eligible, policy.hashed(line))
         result.tier_key = need.tier_key(base_sha, digests, found.fixable("lang"), cands.eligible)
     on_branch: set[str] = set()
@@ -130,7 +138,7 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
     # a closing candidate needs package data (clone): by paths, any eligible one not on the branch; a cap leaves it open
     new_candidate = bool(fixable) and (cands.capped or bool(set(cands.eligible) - on_branch)) if found else False
     result.triggers = need.triggers(fixable, marker, base_sha, today, new_candidate=new_candidate, force=run.force, ci_red=ci_red, baseline=baseline,
-                                 digest_stale=image.stale(run.pinned.get(line, {}), digests))
+                                 digest_stale=image.stale(pins, digests))
     # 7 schedule
     immediate = set(result.triggers) & set(need.IMMEDIATE)
     if found is None:
@@ -147,17 +155,31 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
     return result
 
 
+def survey(run: Run) -> tuple[dict[str, str], list[str], list[str]]:
+    """The release branch heads, the tags and the window of the repo."""
+    heads = {r["ref"].removeprefix("refs/heads/"): r["object"]["sha"] for r in run.gh.pages(f"repos/{run.repo}/git/matching-refs/heads/release-")}
+    tags = [r["ref"].removeprefix("refs/tags/") for r in run.gh.pages(f"repos/{run.repo}/git/matching-refs/tags/")]
+    return heads, tags, window.window(window.stable_lines(heads, tags))
+
+
+def evaluate_one(run: Run, line: str) -> Result:
+    """The evaluation of one line (a failure is ``failed``)."""
+    heads, tags, in_window = survey(run)
+    try:
+        return evaluate_line(run, line, line in in_window, heads.get(f"release-{line}"), window.line_tags(tags, line))
+    except (GitHubError, RegistryError, ValueError) as error:
+        return Result(line, error=str(error)).end("failed")
+
+
 def evaluate(run: Run) -> list[Result]:
     """One result per line: the window, then the lines outside it that still have an open backport PR.
     A failure of one line (``failed``) does not stop the others (N.2)."""
-    heads = {r["ref"].removeprefix("refs/heads/"): r["object"]["sha"] for r in run.gh.pages(f"repos/{run.repo}/git/matching-refs/heads/release-")}
-    tags = [r["ref"].removeprefix("refs/tags/") for r in run.gh.pages(f"repos/{run.repo}/git/matching-refs/tags/")]
-    in_window = window.window(window.stable_lines(heads, tags))
+    heads, tags, in_window = survey(run)
     outside = sorted(set(state.open_lines(run.gh, run.repo)) - set(in_window), key=lambda l: tuple(map(int, l.split("."))), reverse=True)
     results = []
     for line in in_window + outside:
         try:
             results.append(evaluate_line(run, line, line in in_window, heads.get(f"release-{line}"), window.line_tags(tags, line)))
-        except (GitHubError, ValueError) as error:
+        except (GitHubError, RegistryError, ValueError) as error:
             results.append(Result(line, error=str(error)).end("failed"))
     return results
