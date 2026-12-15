@@ -141,3 +141,8 @@ def test_gradle_properties_used_outside_dependency_lines_in_the_old_tree_cannot_
     build = GRADLE + "ext {\n    note = \"${otherVersion}\"\n}\n"
     assert not package_ok("gradle.properties", "otherVersion=1\n", "otherVersion=2\n", {"build.gradle": build})
     assert not package_ok("gradle.properties", "a=${b}\nb=1\n", "a=${b}\nb=2\n", {"build.gradle": "dependencies {\n    implementation 'g:a:${b}'\n}\n"})
+
+
+def test_hostile_manifests_are_a_failed_allow_list_not_a_crash():
+    assert not package_ok("pyproject.toml", "[" * 100000, "", {})
+    assert not package_ok("package.json", "", "[" * 100000, {})
