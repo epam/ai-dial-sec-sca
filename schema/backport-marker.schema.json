@@ -1,20 +1,104 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "SCA backport PR marker (draft)",
-  "description": "Draft skeleton, top-level shape only: the JSON of the `<!-- sca-backport: {...} -->` comment, the last line of the PR body. The field contents are fixed in a later release.",
+  "title": "SCA backport PR marker",
+  "description": "The JSON of the `<!-- sca-backport: {...} -->` comment, the last line of the PR body (RK4 of the backport architecture): the only machine state of the PR.",
   "type": "object",
-  "required": ["v", "hash", "tier_key", "base_sha", "findings_source", "level", "codes", "leftovers", "leftovers_more", "fixable_ids", "held"],
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "hash",
+    "tier_key",
+    "base_sha",
+    "findings_source",
+    "level",
+    "codes",
+    "leftovers",
+    "leftovers_more",
+    "fixable_ids",
+    "held"
+  ],
   "properties": {
-    "v": {"const": 2},
-    "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-    "tier_key": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-    "base_sha": {"type": "string"},
-    "findings_source": {"type": "string"},
-    "level": {"enum": [0, 2, 3, 4]},
-    "codes": {"type": "array", "items": {"type": "string"}},
-    "leftovers": {"type": "array", "maxItems": 20, "items": {"type": "object"}},
-    "leftovers_more": {"type": "integer", "minimum": 0},
-    "fixable_ids": {"type": "array", "items": {"type": "string"}},
-    "held": {"type": "array", "items": {"type": "object"}}
+    "v": {
+      "const": 2
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "tier_key": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "base_sha": {
+      "type": "string"
+    },
+    "findings_source": {
+      "type": "string",
+      "pattern": "^(artifact(:[0-9]+)?|own-scan)$"
+    },
+    "level": {
+      "enum": [
+        0,
+        2,
+        3,
+        4
+      ]
+    },
+    "codes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "leftovers": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "leftovers_more": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "fixable_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "held": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "sha",
+          "until"
+        ],
+        "properties": {
+          "sha": {
+            "type": "string"
+          },
+          "until": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
   }
 }

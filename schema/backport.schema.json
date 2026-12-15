@@ -1,29 +1,685 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "SCA backport.json (draft)",
-  "description": "Draft skeleton, top-level shape only: the result of one backport line (schema 2). The field contents are fixed in a later release.",
+  "title": "SCA backport.json",
+  "description": "The result of one backport line (schema 2): what `sca backport run` writes next to stack.bundle and pr-body.md (RK3 of the backport architecture).",
   "type": "object",
-  "required": ["schema", "repo", "line", "base", "dev", "triggers", "priority", "need", "stack", "level", "findings_source", "lanes", "leftovers", "lockfiles", "prediction", "ci", "codes", "branch", "pr", "skipped_inputs"],
+  "required": [
+    "schema",
+    "repo",
+    "line",
+    "base",
+    "dev",
+    "triggers",
+    "priority",
+    "need",
+    "stack",
+    "level",
+    "findings_source",
+    "lanes",
+    "leftovers",
+    "held",
+    "lockfiles",
+    "prediction",
+    "ci",
+    "codes",
+    "branch",
+    "pr",
+    "skipped_inputs",
+    "dry_run",
+    "planned_writes"
+  ],
+  "additionalProperties": false,
   "properties": {
-    "schema": {"const": 2},
-    "repo": {"type": "string"},
-    "line": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+$"},
-    "base": {"type": "object"},
-    "dev": {"type": "object"},
-    "triggers": {"type": "array", "items": {"enum": ["fixable", "dev-commit", "digest", "hold-expired", "base-moved", "ci-red", "on-demand"]}},
-    "priority": {"enum": ["critical", "routine"]},
-    "need": {"type": "object"},
-    "stack": {"type": "array", "items": {"type": "string"}},
-    "level": {"enum": [0, 2, 3, 4]},
-    "findings_source": {"type": "string"},
-    "lanes": {"type": "object"},
-    "leftovers": {"type": "array", "items": {"type": "object"}},
-    "lockfiles": {"type": "array", "items": {"type": "object"}},
-    "prediction": {"type": "object"},
-    "ci": {"type": "object"},
-    "codes": {"type": "array", "items": {"type": "string"}},
-    "branch": {"type": "object"},
-    "pr": {"type": "object"},
-    "skipped_inputs": {"type": "array", "items": {"type": "object"}}
+    "schema": {
+      "const": 2
+    },
+    "repo": {
+      "type": "string"
+    },
+    "line": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+$"
+    },
+    "base": {
+      "type": "object",
+      "required": [
+        "ref",
+        "sha"
+      ],
+      "properties": {
+        "ref": {
+          "type": "string"
+        },
+        "sha": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "dev": {
+      "type": "object",
+      "required": [
+        "ref",
+        "sha"
+      ],
+      "properties": {
+        "ref": {
+          "type": "string"
+        },
+        "sha": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "triggers": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "fixable",
+          "dev-commit",
+          "digest",
+          "hold-expired",
+          "base-moved",
+          "ci-red",
+          "on-demand"
+        ]
+      }
+    },
+    "priority": {
+      "enum": [
+        "critical",
+        "routine"
+      ]
+    },
+    "need": {
+      "type": "object",
+      "required": [
+        "fixable_ids",
+        "hash",
+        "tier_key"
+      ],
+      "properties": {
+        "base_sha": {
+          "type": "string"
+        },
+        "base_digests": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "fixable_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "policy": {
+          "type": "object"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "tier_key": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "stack": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "level": {
+      "enum": [
+        0,
+        2,
+        3,
+        4
+      ]
+    },
+    "findings_source": {
+      "type": "string",
+      "pattern": "^(artifact(:[0-9]+)?|own-scan)$"
+    },
+    "lanes": {
+      "type": "object",
+      "required": [
+        "image",
+        "deps"
+      ],
+      "properties": {
+        "image": {
+          "type": "object",
+          "required": [
+            "commits",
+            "expected"
+          ],
+          "properties": {
+            "commits": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "path",
+                  "stack",
+                  "commit"
+                ],
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "stack": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "commit": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "expected": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "stack"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "stack": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "deps": {
+          "type": "object",
+          "required": [
+            "picks",
+            "bumps",
+            "closed"
+          ],
+          "properties": {
+            "picks": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "sha",
+                  "patch_id",
+                  "subject",
+                  "status",
+                  "code",
+                  "files",
+                  "pick",
+                  "closes",
+                  "commit",
+                  "detail"
+                ],
+                "properties": {
+                  "sha": {
+                    "type": "string"
+                  },
+                  "patch_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "subject": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "enum": [
+                      "picked",
+                      "held",
+                      "reverted",
+                      "skipped"
+                    ]
+                  },
+                  "code": {
+                    "type": "string"
+                  },
+                  "files": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "pick": {
+                    "enum": [
+                      "full",
+                      "part",
+                      null
+                    ]
+                  },
+                  "closes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "commit": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "detail": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "bumps": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "package",
+                  "from",
+                  "to",
+                  "ecosystem",
+                  "closes",
+                  "code",
+                  "commit"
+                ],
+                "properties": {
+                  "package": {
+                    "type": "string"
+                  },
+                  "from": {
+                    "type": "string"
+                  },
+                  "to": {
+                    "type": "string"
+                  },
+                  "ecosystem": {
+                    "enum": [
+                      "npm",
+                      "python",
+                      "java"
+                    ]
+                  },
+                  "closes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "code": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "commit": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "closed": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "stack"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "stack": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "leftovers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "package",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "package": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "held": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "sha",
+          "until"
+        ],
+        "properties": {
+          "sha": {
+            "type": "string"
+          },
+          "until": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "lockfiles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "path",
+          "regenerated",
+          "solver",
+          "entries_without_integrity"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "regenerated": {
+            "type": "boolean"
+          },
+          "solver": {
+            "type": "object",
+            "required": [
+              "command",
+              "ok"
+            ],
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "ok": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
+          "entries_without_integrity": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "prediction": {
+      "type": "object",
+      "required": [
+        "scanner",
+        "before_ids",
+        "after_ids"
+      ],
+      "properties": {
+        "scanner": {
+          "type": "string"
+        },
+        "before_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "after_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ci": {
+      "type": "object",
+      "required": [
+        "state",
+        "head_sha",
+        "base_state"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "green",
+            "red",
+            "pending",
+            "stale",
+            null
+          ]
+        },
+        "head_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "base_state": {
+          "enum": [
+            "green",
+            "red",
+            "pending",
+            "stale",
+            null
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "codes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "branch": {
+      "type": "object",
+      "required": [
+        "name",
+        "action",
+        "prev_sha",
+        "head_sha"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "action": {
+          "enum": [
+            "created",
+            "updated",
+            "rebuilt",
+            "noop",
+            "blocked"
+          ]
+        },
+        "prev_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "head_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "pr": {
+      "type": "object",
+      "required": [
+        "number",
+        "url",
+        "action",
+        "label"
+      ],
+      "properties": {
+        "number": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "action": {
+          "enum": [
+            "created",
+            "updated",
+            "closed",
+            "none"
+          ]
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "skipped_inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "item",
+          "code",
+          "base_sha",
+          "dev_sha",
+          "file_class",
+          "hunks"
+        ],
+        "properties": {
+          "item": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "base_sha": {
+            "type": "string"
+          },
+          "dev_sha": {
+            "type": "string"
+          },
+          "file_class": {
+            "enum": [
+              "lockfile",
+              "manifest",
+              "Dockerfile",
+              "other"
+            ]
+          },
+          "hunks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "dry_run": {
+      "type": "boolean"
+    },
+    "planned_writes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "op"
+        ],
+        "properties": {
+          "op": {
+            "enum": [
+              "create-branch",
+              "update-branch",
+              "create-pr",
+              "update-pr",
+              "close-pr"
+            ]
+          }
+        }
+      }
+    },
+    "error": {
+      "type": "string"
+    }
   }
 }
