@@ -44,3 +44,8 @@ def test_the_branch_and_pr_action(stack, pull, tip, commits, branch, action, cod
 
 def test_the_stack_ids_of_the_branch_come_from_the_trailers_in_order():
     assert reconcile.on_branch([commit([A, C]), commit([B])]) == [A, C, B]
+
+
+def test_an_image_id_that_two_from_lines_share_counts_once():
+    message = f"x\n\nBackport-Image: Dockerfile@sha256:{'1' * 64}\nBackport-Image: Dockerfile@sha256:{'1' * 64}\nBackport-lane: image\n"
+    assert reconcile.stack_of([message, message]) == [f"Dockerfile@sha256:{'1' * 64}"]

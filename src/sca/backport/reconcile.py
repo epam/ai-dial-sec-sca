@@ -20,8 +20,9 @@ class Plan:
 def stack_of(messages: Iterable[str]) -> list[str]:
     """The stack ids the commit messages (oldest first) name in their trailers; an id that two ``FROM`` lines share counts once."""
     ids: list[str] = []
-    for message in messages:
-        ids += [i for i in stack_ids(message) if i not in ids]
+    for i in (i for message in messages for i in stack_ids(message)):
+        if i not in ids:
+            ids.append(i)
     return ids
 
 
