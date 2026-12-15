@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
 from sca.backport.ghapi import Response
+from sca.backport.registry import Registry
 
 PER_PAGE = 30
 ZERO = "0" * 40
@@ -247,6 +248,12 @@ class FakeRegistry:
         self.digests: dict[tuple[str, str], str] = {}  # (image, tag) -> index digest
         self.tags: dict[str, list[str]] = {}
         self.poms: dict[tuple[str, str, str], str] = {}  # (group, artifact, version)
+        self.available: dict[tuple[str, str], list[str]] = {}  # (ecosystem, package) -> published versions, oldest first
+
+    def versions(self, ecosystem: str, package: str) -> list[str]:
+        return self.available[ecosystem, package]
+
+    fix_versions = Registry.fix_versions
 
     def release_age(self, ecosystem: str, package: str, version: str) -> timedelta:
         return self.now - self.released[ecosystem, package, version]
