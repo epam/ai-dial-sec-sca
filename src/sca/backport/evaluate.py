@@ -3,16 +3,23 @@ Reads GitHub only; nothing is written."""
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
+from urllib.parse import quote
+
 from . import candidates, ci, image, need, state, window
+from .files import matches
 from .findings import Findings, LineFindings
 from .ghapi import GitHub, GitHubError
+from .hygiene import LOCKS
+from .locks.parse import NPM, POETRY, LockError, parse
+from .locks.solver import npm_major
 from .registry import RegistryError
-from .policy import Policy
+from .policy import LinePolicy, Policy
 
 # effects: nothing to do, close the open PR, refresh the PR body only, run the lanes, or the findings
 # source is unusable (the own scan is a later milestone)
@@ -183,3 +190,27 @@ def evaluate(run: Run) -> list[Result]:
         except (GitHubError, RegistryError, ValueError) as error:
             results.append(Result(line, error=str(error)).end("failed"))
     return results
+
+
+def toolchain(gh: GitHub, repo: str, base: str | None, entry: LinePolicy | None) -> dict[str, str]:
+    """The tools a run of the line installs: the policy's ``toolchain`` (``node``, ``python``, ``java``) over what the Base tree shows, the
+    ``npm`` and ``poetry`` major (as ``Locks.tool`` reads it) and ``uv`` for a uv.lock. One major per tool: of several lockfiles the first
+    by path decides, one that needs another major gets the ``ToolError`` leftover of the run."""
+    found: dict[str, str] = {}
+    if base:
+        def read(path: str) -> str:
+            try:
+                return base64.b64decode(gh.get(f"repos/{repo}/contents/{quote(path)}?ref={base}")["content"]).decode("utf-8", "replace")
+            except GitHubError as error:
+                if error.status != 404:
+                    raise
+                return ""
+
+        for path in sorted(e["path"] for e in gh.get(f"repos/{repo}/git/trees/{base}?recursive=1")["tree"] if e["type"] == "blob" and matches(e["path"], LOCKS)):
+            try:
+                lock = parse(path, read(path))
+            except LockError:
+                continue  # the run leaves it as a leftover
+            if major := npm_major(read, path) if lock.fmt == NPM else lock.tool_major if lock.fmt == POETRY else "latest":
+                found.setdefault(lock.fmt, str(major))
+    return {**found, **(entry.toolchain if entry else {})}

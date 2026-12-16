@@ -13,6 +13,10 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
+
+from sca.lib import dump_json
+from sca.lib.outputs import CONTRACT
 
 from . import baseimage, evaluate, findings, gitrepo, image, job, ownscan, policy, publish, render
 from .ghapi import GitHub, GitHubError
@@ -20,6 +24,7 @@ from .locks.solver import Locks
 from .registry import Registry
 from .verify import Identity
 
+MATRIX = (evaluate.RUN, evaluate.OWN_SCAN, evaluate.REFRESH_BODY, evaluate.CLOSE_PR)  # the effects whose line goes on to ``run``
 JOBS = {
     "evaluate": "decide whether a line needs a run (need hash, triggers, evaluate.json)",
     "run": "build the backport of a line (backport.json, pr-body.md, stack.bundle)",
@@ -44,13 +49,14 @@ def add_inputs(parser: argparse.ArgumentParser) -> None:
 
 def add_evaluate_arguments(parser: argparse.ArgumentParser) -> None:
     add_inputs(parser)
-    parser.add_argument("--output", type=Path, default=Path("evaluate.json"))
+    parser.add_argument("--output-dir", type=Path, default=Path("evaluate-out"), help="evaluate.json and outputs.json (matrix, codes)")
+    parser.add_argument("--output", type=Path, help="the path of evaluate.json instead of <output-dir>/evaluate.json")
 
 
 def add_run_arguments(parser: argparse.ArgumentParser) -> None:
     add_inputs(parser)
     parser.add_argument("--line", required=True, help="the line X.Y to build")
-    parser.add_argument("--output-dir", type=Path, default=Path("backport-out"), help="stack.bundle, backport.json, pr-body.md (RK6)")
+    parser.add_argument("--output-dir", type=Path, default=Path("backport-out"), help="stack.bundle, backport.json, pr-body.md (RK6) and outputs.json (go, status)")
     parser.add_argument("--dry-run", action="store_true", help="compute everything, write the planned writes into backport.json, write nothing to GitHub")
     parser.add_argument("--min-release-age-days", type=int, default=3)
     parser.add_argument("--trivy-version", default=ownscan.PINNED)
@@ -63,12 +69,19 @@ def add_publish_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"), help="owner/name (default $GITHUB_REPOSITORY); the document must be of it")
     parser.add_argument("--line", required=True, help="the line X.Y the run built; the document must be of it")
     parser.add_argument("--app-slug", required=True, help="slug of the App: the published commits are authored by <slug>[bot]")
-    parser.add_argument("--app-user-id", type=int, required=True, help="user id of <slug>[bot] (the noreply email of the commits)")
+    parser.add_argument("--app-user-id", type=int, help="user id of <slug>[bot] (the noreply email of the commits); default: read from GitHub with the read token")
     parser.add_argument("--dev-branch", default="development", help="the dev sha of the document must be on it")
     parser.add_argument("--dry-run", action="store_true", help="verify and list the planned writes in publish.json, write nothing")
     parser.add_argument("--policy", type=Path, help=f"a local policy file instead of {policy.PATH} at the dev branch tip")
     parser.add_argument("--min-release-age-days", type=int, default=3, help="as given to `sca backport run`: the min-age hold is judged again")
-    parser.add_argument("--output", type=Path, default=Path("publish.json"))
+    parser.add_argument("--output-dir", type=Path, default=Path("publish-out"), help="publish.json and outputs.json (status, pr-url)")
+
+
+def write_outputs(directory: Path, job_name: str, code: int, **outputs: Any) -> None:
+    """``outputs.json`` of the command (``schema/outputs.schema.json``), for the adapter of the action."""
+    directory.mkdir(parents=True, exist_ok=True)
+    dump_json(directory / "outputs.json", {"contract": CONTRACT, "command": f"backport-{job_name}", "status": "ok" if code == 0 else "error",
+                                           "engine": os.environ.get("SCA_RUN_ENGINE_REF") or None, "message": None, "outputs": outputs})
 
 
 class Stop(Exception):
@@ -113,20 +126,27 @@ def prepare(args: argparse.Namespace, gh: GitHub | None, now: datetime | None, r
 
 def run_evaluate(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | None = None) -> int:
     try:
-        return evaluate_command(args, gh, now)
+        code = evaluate_command(args, gh, now)
     except (Stop, GitHubError) as error:
         print(f"failed: {error}", file=sys.stderr)
-        return error.code if isinstance(error, Stop) else 1
+        code = error.code if isinstance(error, Stop) else 1
+        write_outputs(args.output_dir, "evaluate", code, matrix=[], codes={})
+    return code
 
 
 def evaluate_command(args: argparse.Namespace, gh: GitHub | None, now: datetime | None) -> int:
-    """Read-only: writes ``evaluate.json`` (one entry per line with its code), prints ``line code``."""
+    """Read-only: writes ``evaluate.json`` (one entry per line with its code and, for a line that goes on, its ``toolchain``) and the outputs
+    ``matrix`` (``{line, toolchain}`` of the lines the workflow goes on with) and ``codes``; prints ``line code``."""
     pol, run, gh, _ = prepare(args, gh, now)
     document = {"repo": args.repo, "dev": {"ref": args.dev_branch, "sha": run.dev_sha if run else ""}, "enabled": pol.enabled, "lines": []}
     if run:
         document["findings"] = {"state": run.findings.state, "run_id": run.findings.run_id}
-        document["lines"] = [dataclasses.asdict(r) for r in evaluate.evaluate(run)]
-    args.output.write_text(json.dumps(document, indent=2) + "\n")
+        document["lines"] = [{**dataclasses.asdict(r), "toolchain": evaluate.toolchain(gh, args.repo, r.base_sha, pol.lines.get(r.line)) if r.effect in MATRIX else {}}
+                             for r in evaluate.evaluate(run)]
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    (args.output or args.output_dir / "evaluate.json").write_text(json.dumps(document, indent=2) + "\n")
+    write_outputs(args.output_dir, "evaluate", 0, matrix=[{"line": e["line"], "toolchain": e["toolchain"]} for e in document["lines"] if e["effect"] in MATRIX],
+                  codes={e["line"]: e["code"] or e["effect"] for e in document["lines"]})
     if not pol.enabled:
         print("policy missing or not enabled: repo not touched", file=sys.stderr)
     for entry in document["lines"]:
@@ -141,9 +161,12 @@ def run_job(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | 
         pol, run, gh, registry = prepare(args, gh, now, registry)
     except (Stop, GitHubError) as error:
         print(f"failed: {error}", file=sys.stderr)
-        return error.code if isinstance(error, Stop) else 1
+        code = error.code if isinstance(error, Stop) else 1
+        write_outputs(args.output_dir, "run", code, go="false", status="failed")
+        return code
     if run is None:
         print("policy missing or not enabled: repo not touched", file=sys.stderr)
+        write_outputs(args.output_dir, "run", 0, go="false", status="ok")
         return 0
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     url = args.clone_url or f"https://github.com/{args.repo}.git"
@@ -154,7 +177,9 @@ def run_job(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | 
                               args.min_release_age_days, args.trivy_version, args.dry_run))
     print(f"{args.line}\t{', '.join(doc['triggers']) or next((c for c in doc['codes'] if c.startswith(('skip', 'line', 'pr', 'noop', 'failed'))), 'none')}"
           f"\tpr={doc['pr']['action']} branch={doc['branch']['action']} closed={len(doc['lanes']['deps']['closed'])} leftovers={len(doc['leftovers'])}")
-    return 1 if "failed" in doc["codes"] else 0
+    failed = "failed" in doc["codes"]
+    write_outputs(args.output_dir, "run", int(failed), go=str(bool(doc["planned_writes"])).lower(), status="failed" if failed else "ok")
+    return int(failed)
 
 
 def publish_job(args: argparse.Namespace, read: GitHub | None = None, write: GitHub | None = None, clone: Any = None, sleep: Any = time.sleep,
@@ -169,13 +194,23 @@ def publish_job(args: argparse.Namespace, read: GitHub | None = None, write: Git
         print("failed: no repo, give --repo or set GITHUB_REPOSITORY", file=sys.stderr)
         return 2
     url = f"https://github.com/{args.repo}.git"
-    out = publish.run(publish.Publish(read or GitHub(token), write or GitHub(app or ""), args.repo, args.artifact_dir, Identity(args.app_slug, args.app_user_id),
-                                      args.output, args.line, clone=clone or (lambda dest: publish.PublishGit.clone(url, dest, token)), sleep=sleep,
+    read = read or GitHub(token)
+    try:
+        user_id = args.app_user_id or read.get(f"users/{quote(args.app_slug + '[bot]', safe='')}")["id"]
+    except GitHubError as error:
+        print(f"failed: the user id of {args.app_slug}[bot]: {error}", file=sys.stderr)
+        return 1
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    out = publish.run(publish.Publish(read, write or GitHub(app or ""), args.repo, args.artifact_dir, Identity(args.app_slug, user_id),
+                                      args.output_dir / "publish.json", args.line, clone=clone or (lambda dest: publish.PublishGit.clone(url, dest, token)), sleep=sleep,
                                       dev_branch=args.dev_branch, dry_run=args.dry_run, policy=args.policy, registry=registry or Registry(),
                                       min_age_days=args.min_release_age_days, now=now or datetime.now(UTC)))
     print(f"{out['line']}	{', '.join(out['codes']) or 'none'}	branch={out['branch']['action']} pr={out['pr']['action']}"
           f"{' refusal=' + out['refusal']['rule'] if out['refusal'] else ''}{' error=' + out['error'] if out['error'] else ''}")
-    return publish.exit_code(out)
+    code = publish.exit_code(out)
+    status = "failed" if "failed" in out["codes"] else "refused" if out["refusal"] else "dry-run" if "dry-run" in out["codes"] else "ok"
+    write_outputs(args.output_dir, "publish", code, status=status, **{"pr-url": out["pr"]["url"] or ""})
+    return code
 
 
 def summary_rows(paths: Sequence[Path]) -> list[dict]:
@@ -183,11 +218,16 @@ def summary_rows(paths: Sequence[Path]) -> list[dict]:
     ended in the evaluation and have no ``backport.json``."""
     docs: list[dict] = []
     evaluations: list[dict] = []
+    published: dict[tuple[str, str], list[str]] = {}  # the codes of a ``publish.json``, shown on the row of its line
     for path in paths:
         for file in sorted(path.rglob("*.json")) if path.is_dir() else [path]:
             data = json.loads(file.read_text("utf-8"))
+            if not isinstance(data, dict):  # annotations.json
+                continue
             if data.get("schema") == 2:
                 docs.append(data)
+            elif data.get("schema") == 1 and "writes" in data:
+                published[(data["repo"], data["line"])] = data["codes"]
             elif "lines" in data:
                 evaluations.append(data)
     have = {(d["repo"], d["line"]) for d in docs}  # a backport.json wins whatever the order of the files
@@ -196,6 +236,9 @@ def summary_rows(paths: Sequence[Path]) -> list[dict]:
             if (data["repo"], entry["line"]) not in have:
                 have.add((data["repo"], entry["line"]))
                 docs.append(skeleton_of(data, entry))
+    for doc in docs:
+        if extra := published.get((doc["repo"], doc["line"])):
+            doc["codes"] = [*doc["codes"], *(c for c in extra if c not in doc["codes"])]
     return docs
 
 
@@ -206,8 +249,14 @@ def skeleton_of(data: dict, entry: dict) -> dict:
 
 
 def run_summary(args: argparse.Namespace) -> int:
-    print(render.summary(summary_rows(args.paths)), end="")
-    return 0
+    """The table to stdout and ``--output-dir``; red when a line is ``failed`` (the run or the publish)."""
+    docs = summary_rows(args.paths)
+    text = render.summary(docs)
+    print(text, end="")
+    if args.output_dir:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        (args.output_dir / "summary.md").write_text(text, "utf-8")
+    return int(any("failed" in d["codes"] for d in docs))
 
 
 def main(argv: Sequence[str] | None = None, prog: str = "sca backport") -> int:
@@ -222,7 +271,8 @@ def main(argv: Sequence[str] | None = None, prog: str = "sca backport") -> int:
         elif name == "publish":
             add_publish_arguments(job_parser)
         elif name == "summary":
-            job_parser.add_argument("paths", nargs="+", type=Path, help="backport.json or evaluate.json files, or directories of them")
+            job_parser.add_argument("paths", nargs="+", type=Path, help="backport.json, publish.json or evaluate.json files, or directories of them")
+            job_parser.add_argument("--output-dir", type=Path, help="also write summary.md here (for the step summary of the action)")
     args = parser.parse_args(argv)
     if args.job == "evaluate":
         return run_evaluate(args)

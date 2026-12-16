@@ -5,6 +5,7 @@ the workflow token."""
 
 from __future__ import annotations
 
+import argparse
 import json
 
 import pytest
@@ -370,7 +371,7 @@ def test_a_policy_that_is_missing_or_disabled_is_a_quiet_exit_0_and_writes_nothi
         stand.w.fake.contents.pop(".github/sca-backport.toml") if text is None else stand.policy(text)
         out = stand.publish()
         assert publish.exit_code(out) == 0 and "not enabled" in out["note"] and out["writes"] == [] and stand.writes == [] and out["refusal"] is out["error"] is None
-        assert (out["branch"]["action"], out["pr"]["action"]) == ("noop", "none") and [m for m, _ in stand.calls] == ["GET", "GET"]  # the dev tip and the policy only
+        assert (out["branch"]["action"], out["pr"]["action"]) == ("noop", "none") and {m for m, _ in stand.calls} == {"GET"}  # verify is read-only
     stand.policy("enabled = true\n")
     assert stand.publish()["branch"]["action"] == "created"
 
@@ -426,7 +427,29 @@ def test_a_dry_run_by_flag_or_policy_lists_the_planned_writes_and_writes_nothing
     stand.edit(dry_run=doc_flag)  # the document's own flag decides nothing
     out = stand.publish(dry_run=flag)
     assert "dry-run" in out["codes"] and out["writes"] == stand.doc["planned_writes"] and stand.writes == [] and publish.exit_code(out) == 0
-    assert (out["branch"]["action"], out["pr"]["action"]) == ("noop", "none") and [m for m, _ in stand.calls] == ["GET", "GET"]  # the dev tip and the policy only
+    assert (out["branch"]["action"], out["pr"]["action"]) == ("noop", "none") and {m for m, _ in stand.calls} == {"GET"}  # verify is read-only
+
+
+def forbidden(method, url, headers, body):
+    raise AssertionError(f"a write in a dry run: {method} {url}")
+
+
+def test_a_dry_run_verifies_the_bundle_and_the_write_client_is_never_used(stand, monkeypatch):
+    seen = []
+    real = publish.verify.verify
+    monkeypatch.setattr(publish.verify, "verify", lambda *a, **k: seen.append(1) or real(*a, **k))
+    out = stand.publish(dry_run=True, write=GitHub(APP, forbidden))
+    assert seen == [1] and "dry-run" in out["codes"] and out["writes"] == stand.doc["planned_writes"] and stand.writes == []
+
+
+def test_a_verify_refusal_in_a_dry_run_is_reported_as_in_a_real_run(stand, monkeypatch):
+    def refuse(*a, **k):
+        raise publish.Refusal("hygiene", "a commit that is none of ours")
+    monkeypatch.setattr(publish.verify, "verify", refuse)
+    dry = stand.publish(dry_run=True, write=GitHub(APP, forbidden))
+    real = stand.publish()
+    refused(dry, "hygiene")
+    assert dry == real and "dry-run" not in dry["codes"] and stand.writes == []
 
 
 def test_the_documents_dry_run_flag_alone_does_not_make_a_dry_run(closing):
@@ -618,3 +641,21 @@ def test_a_registry_outage_while_judging_the_holds_is_failed_not_a_refusal(stand
     out = stand.publish()
     failed(out, type(error).__name__)
     assert stand.writes == [] and json.loads((stand.w.tmp / "publish.json").read_text()) == out
+
+
+def test_the_app_user_id_is_read_from_github_when_not_given_and_outputs_are_written(stand):
+    w = stand.w
+    w.fake.users["app[bot]"] = 42
+    out = w.publish_real(app_user_id=None)
+    assert ("GET", "https://api.github.com/users/app%5Bbot%5D") in w.fake.calls and out["branch"]["action"] == "created"
+    outputs = json.loads((w.tmp / f"publish{w.runs}" / "outputs.json").read_text())["outputs"]
+    assert outputs == {"status": "ok", "pr-url": out["pr"]["url"] or ""}
+
+
+def test_an_unknown_app_user_fails_before_anything_is_written(stand, capsys):
+    w = stand.w
+    start = len(w.fake.calls)
+    args = argparse.Namespace(artifact_dir=w.out, repo=REPO, app_slug="ghost", app_user_id=None, dev_branch="development", dry_run=False, policy=None,
+                              output_dir=w.tmp / "o", line="1.2", min_release_age_days=3)
+    assert cli.publish_job(args, GitHub(READ, w.fake), GitHub(APP, w.fake)) == 1 and "ghost[bot]" in capsys.readouterr().err
+    assert written(w, start) == []
