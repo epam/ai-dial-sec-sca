@@ -1,7 +1,7 @@
 import pytest
 
 from sca.backport import bundle, picks
-from sca.backport.gitrepo import Git
+from sca.backport.publish import PublishGit
 from sca.backport.verify import InfraError, Refusal
 
 A, B, C = "a" * 40, "b" * 40, "c" * 40
@@ -66,9 +66,9 @@ def make(git_repo, tmp_path, prereq=None):
 def scratch(git_repo, tmp_path, base):
     git_repo.git("update-ref", "refs/heads/main", base)
     (tmp_path / "scratch").mkdir()
-    g = Git(tmp_path / "scratch")
+    g = PublishGit(tmp_path / "scratch")
     g.raw("init", "-q")
-    g.raw("-c", "protocol.file.allow=always", "fetch", "-q", str(git_repo.path), "refs/heads/main")  # Base only
+    g.raw("fetch", "-q", str(git_repo.path), "refs/heads/main", allow="file")  # Base only
     return g
 
 
@@ -115,9 +115,9 @@ def test_missing_objects_are_an_infrastructure_error_not_a_refusal(git_repo, tmp
     base, tip, path = make(git_repo, tmp_path)
     empty = tmp_path / "empty"
     empty.mkdir()
-    Git(empty).raw("init", "-q")
+    PublishGit(empty).raw("init", "-q")
     with pytest.raises(InfraError, match="missing"):  # Base absent in the scratch clone
-        bundle.unpack(Git(empty), path, base)
+        bundle.unpack(PublishGit(empty), path, base)
     g = scratch(git_repo, tmp_path, base)
     cut = tmp_path / "cut.bundle"
     data = path.read_bytes()

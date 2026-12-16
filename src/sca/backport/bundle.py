@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import picks
-from .gitrepo import Git
 from .verify import InfraError, Refusal
+
+if TYPE_CHECKING:
+    from .publish import PublishGit
 
 HEADER_MAX = 64 * 1024
 SIGNATURES = (b"# v2 git bundle", b"# v3 git bundle")
@@ -42,8 +45,9 @@ def prerequisites(path: Path) -> list[str]:
     return header(path)[0]
 
 
-def unpack(g: Git, path: Path, base_sha: str, ref: str = "refs/sca-verify/stack") -> str:
-    """Fetch the bundle's one head into ``ref`` of the scratch clone ``g`` and return its tip sha; the prerequisites must be exactly ``[base_sha]``."""
+def unpack(g: PublishGit, path: Path, base_sha: str, ref: str = "refs/sca-verify/stack") -> str:
+    """Fetch the bundle's one head into ``ref`` of the scratch clone ``g`` and return its tip sha; the prerequisites must be exactly ``[base_sha]``.
+    The fetch is the one call that may read a local file (the bundle); every received object is checked (``transfer.fsckObjects``)."""
     needs, refs = header(path)
     if needs != [base_sha]:
         raise Refusal("prerequisite", f"prerequisites {needs}, expected [{base_sha}]")
@@ -51,7 +55,7 @@ def unpack(g: Git, path: Path, base_sha: str, ref: str = "refs/sca-verify/stack"
         raise Refusal("bundle-heads", f"heads {refs}, expected exactly refs/heads/{picks.BRANCH}")
     if g.raw("cat-file", "-e", f"{base_sha}^{{commit}}", check=False).returncode:
         raise InfraError(f"base {base_sha} is missing in the scratch clone")
-    done = g.raw("-c", "protocol.file.allow=always", "fetch", "--no-tags", "-q", str(path), f"refs/heads/{picks.BRANCH}:{ref}", check=False)
+    done = g.raw("fetch", "--no-tags", "--no-recurse-submodules", "-q", str(path), f"refs/heads/{picks.BRANCH}:{ref}", check=False, allow="file")
     if done.returncode:
         raise InfraError(f"bundle fetch failed: {done.stderr.decode('utf-8', 'replace')[-300:]}")
     return g("rev-parse", "--verify", ref)
