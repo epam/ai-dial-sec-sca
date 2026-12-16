@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import dataclasses
+import functools
 import json
 import os
 import sys
@@ -60,6 +61,7 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dry-run", action="store_true", help="compute everything, write the planned writes into backport.json, write nothing to GitHub")
     parser.add_argument("--min-release-age-days", type=int, default=3)
     parser.add_argument("--trivy-version", default=ownscan.PINNED)
+    parser.add_argument("--cache-dir", type=Path, help="the Trivy cache with the databases of `sca db`: every Trivy call of the run (own scan, prediction, images) reads this one snapshot")
     parser.add_argument("--clone-url", help="where to clone from (default https://github.com/<repo>.git)")
 
 
@@ -173,7 +175,7 @@ def run_job(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | 
     entry = pol.lines.get(args.line)
     locks = Locks(python=(entry.toolchain.get("python") if entry else None), env={k: v for k, v in os.environ.items() if k.startswith("GPR_")})
     doc = job.execute(job.Job(gh, args.repo, args.line, run, clone or (lambda dest: gitrepo.clone(url, dest, token)), registry,
-                              runner or ownscan.trivy_runner(version=args.trivy_version), scan_image or image.trivy_scan, args.output_dir, locks,
+                              runner or ownscan.trivy_runner(args.cache_dir, version=args.trivy_version), scan_image or functools.partial(image.trivy_scan, cache_dir=args.cache_dir), args.output_dir, locks,
                               args.min_release_age_days, args.trivy_version, args.dry_run))
     print(f"{args.line}\t{', '.join(doc['triggers']) or next((c for c in doc['codes'] if c.startswith(('skip', 'line', 'pr', 'noop', 'failed'))), 'none')}"
           f"\tpr={doc['pr']['action']} branch={doc['branch']['action']} closed={len(doc['lanes']['deps']['closed'])} leftovers={len(doc['leftovers'])}")

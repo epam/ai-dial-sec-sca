@@ -135,7 +135,7 @@ def test_run_gives_the_solvers_only_the_gpr_variables_and_the_registry_the_base_
         monkeypatch.setenv(name, value)
     seen = []
     monkeypatch.setattr(cli.job, "execute", lambda j: seen.append(j) or {"triggers": [], "codes": ["noop"], "pr": {"action": "none"}, "branch": {"action": "noop"}, "lanes": {"deps": {"closed": []}}, "leftovers": [], "planned_writes": []})
-    args = args_for(tmp_path, line="1.2", output_dir=tmp_path / "out", dry_run=False, min_release_age_days=3, trivy_version="v1", clone_url=None)
+    args = args_for(tmp_path, line="1.2", output_dir=tmp_path / "out", dry_run=False, min_release_age_days=3, trivy_version="v1", clone_url=None, cache_dir=None)
     assert cli.run_job(args, GitHub("t", w.fake), NOW) == 0
     job = seen[0]
     assert job.locks.explicit == {"GPR_USERNAME": "u", "GPR_PASSWORD": "p"}
@@ -244,10 +244,39 @@ def test_run_writes_go_and_status(tmp_path, monkeypatch):
     w.fake.contents[".github/sca-backport.toml"] = "enabled = true"
     done = {"triggers": [], "codes": ["noop"], "pr": {"action": "none"}, "branch": {"action": "noop"}, "lanes": {"deps": {"closed": []}}, "leftovers": [], "planned_writes": []}
     out = tmp_path / "out"
-    args = args_for(tmp_path, line="1.2", output_dir=out, dry_run=False, min_release_age_days=3, trivy_version="v1", clone_url=None)
+    args = args_for(tmp_path, line="1.2", output_dir=out, dry_run=False, min_release_age_days=3, trivy_version="v1", clone_url=None, cache_dir=None)
     for doc, code, want in ((done, 0, {"go": "false", "status": "ok"}), ({**done, "planned_writes": [{"op": "close-pr"}]}, 0, {"go": "true", "status": "ok"}),
                             ({**done, "codes": ["failed"]}, 1, {"go": "false", "status": "failed"})):
         monkeypatch.setattr(cli.job, "execute", lambda j, doc=doc: doc)
         assert cli.run_job(args, GitHub("t", w.fake), NOW) == code and outputs_of(out) == want
     w.fake.contents[".github/sca-backport.toml"] = ""  # not opted in
     assert cli.run_job(args, GitHub("t", w.fake), NOW) == 0 and outputs_of(out) == {"go": "false", "status": "ok"}
+
+
+def test_run_passes_the_cache_dir_to_every_trivy_call(tmp_path, monkeypatch):
+    import types
+
+    from sca.backport import cli, image, ownscan
+
+    w = World()
+    w.fake.contents[".github/sca-backport.toml"] = "enabled = true"
+    seen, envs = [], []
+    monkeypatch.setattr(cli.job, "execute", lambda j: seen.append(j) or {"triggers": [], "codes": ["noop"], "pr": {"action": "none"}, "branch": {"action": "noop"},
+                                                                         "lanes": {"deps": {"closed": []}}, "leftovers": [], "planned_writes": []})
+    cache = tmp_path / "cache"
+    args = args_for(tmp_path, line="1.2", output_dir=tmp_path / "out", dry_run=False, min_release_age_days=3, trivy_version="v1", clone_url=None, cache_dir=cache)
+    assert cli.run_job(args, GitHub("t", w.fake), NOW) == 0
+    assert seen[0].scan_image.keywords["cache_dir"] == cache
+    import sca.trivy as trivy_module
+
+    def fake_trivy(cmd, env, cwd=None, capture=False):
+        if "--output" in cmd:
+            envs.append(env)
+            open(cmd[cmd.index("--output") + 1], "w").write("{}")
+        return types.SimpleNamespace(returncode=0, stdout="Version: 1", stderr="")
+
+    monkeypatch.setattr(trivy_module, "trivy", fake_trivy)
+    monkeypatch.setattr(ownscan, "trivy", fake_trivy)
+    image.trivy_scan("x", cache_dir=cache)
+    ownscan.trivy_runner(cache, version="v1")(tmp_path)
+    assert [e["TRIVY_CACHE_DIR"] for e in envs if "TRIVY_CACHE_DIR" in e] == [str(cache.resolve())] * 2

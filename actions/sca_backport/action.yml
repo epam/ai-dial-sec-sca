@@ -41,6 +41,12 @@ inputs:
   trivy-sha256:
     description: sha256 of the Trivy release archive for this runner's architecture; needed only for a trivy-version without a pinned value in the engine
     default: ""
+  trivy-db-repository:
+    description: Trivy vulnerability DB repositories (comma-separated, tried in order); empty means the engine default (run)
+    default: ""
+  trivy-java-db-repository:
+    description: Trivy Java DB repositories (comma-separated, tried in order); empty means the engine default (run)
+    default: ""
   app-slug:
     description: Slug of the GitHub App whose commits are the backport's own (login <slug>[bot])
     default: ""
@@ -157,6 +163,28 @@ runs:
         BIN_DIR: ${{ steps.tools.outputs.dir }}
         ACTION_PATH: ${{ github.action_path }}
       run: '"$PYTHON" "$ACTION_PATH/../_github/github_adapter.py" path "$BIN_DIR"'
+    # One snapshot of the Trivy databases for the whole run (own scan, prediction, images): the scan profile of the engine never
+    # downloads them itself. As in sca_db, inlined
+    - name: Download the Trivy databases
+      id: db
+      if: inputs.command == 'run'
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}/../../src
+        PYTHON: ${{ steps.engine-python.outputs.python-path }}
+        CACHE_DIR: ${{ runner.temp }}/trivy-cache
+        TRIVY_DB_REPOSITORY: ${{ inputs.trivy-db-repository }}
+        TRIVY_JAVA_DB_REPOSITORY: ${{ inputs.trivy-java-db-repository }}
+        OUT: ${{ runner.temp }}/sca-db-out
+        ACTION_PATH: ${{ github.action_path }}
+        TMPDIR: ${{ runner.temp }}/sca-tmp
+      run: |
+        mkdir -p "$TMPDIR"
+        rm -rf "$OUT"
+        rc=0
+        "$PYTHON" -P -m sca db --cache-dir "$CACHE_DIR" --output-dir "$OUT" || rc=$?
+        "$PYTHON" "$ACTION_PATH/../_github/github_adapter.py" render "$OUT"
+        exit $rc
     # The toolchain of the line (evaluate decided it): the tool values come from the policy and the Base tree of the repo, so they
     # only go into inputs and environment variables, never into a command line
     - name: Set up Node
@@ -245,6 +273,7 @@ runs:
         GPR_PASSWORD: ${{ inputs.gpr-password }}
         BASE_REGISTRY_USER: ${{ inputs.base-registry-user }}
         BASE_REGISTRY_PASSWORD: ${{ inputs.base-registry-password }}
+        CACHE_DIR: ${{ runner.temp }}/trivy-cache
         LINE: ${{ inputs.line }}
         DRY_RUN: ${{ inputs.dry-run }}
         FORCE: ${{ inputs.force }}
@@ -260,7 +289,7 @@ runs:
         OUT: ${{ inputs.output-dir }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
-        args=(--line "$LINE" --output-dir "$OUT" --dev-branch "$DEV_BRANCH" --scan-workflow "$SCAN_WORKFLOW" --scan-artifact "$SCAN_ARTIFACT"
+        args=(--line "$LINE" --cache-dir "$CACHE_DIR" --output-dir "$OUT" --dev-branch "$DEV_BRANCH" --scan-workflow "$SCAN_WORKFLOW" --scan-artifact "$SCAN_ARTIFACT"
               --scan-max-age-hours "$SCAN_MAX_AGE_HOURS" --ci-stale-hours "$CI_STALE_HOURS" --min-release-age-days "$MIN_RELEASE_AGE_DAYS")
         if [ "$DRY_RUN" = true ]; then
           args+=(--dry-run)

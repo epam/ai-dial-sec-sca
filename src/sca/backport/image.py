@@ -11,6 +11,7 @@ import posixpath
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from sca.rules import norm
 
@@ -284,9 +285,8 @@ def runtime(stages: list[Stage], target: str | None = None) -> Stage | None:
     return last
 
 
-def trivy_scan(ref: str, platform: str | None = None) -> Scanned:
-    """A Trivy image scan of ``ref`` (the engine's scan profile, no credentials) for ``platform``: its vulnerability ids and all its packages."""
-    from pathlib import Path
+def trivy_scan(ref: str, platform: str | None = None, cache_dir: Path | None = None) -> Scanned:
+    """A Trivy image scan of ``ref`` (the engine's scan profile, no credentials, the databases of ``cache_dir``) for ``platform``: its vulnerability ids and all its packages."""
     from tempfile import TemporaryDirectory
 
     from sca.trivy import SCAN_ENV, isolated, trivy
@@ -294,7 +294,7 @@ def trivy_scan(ref: str, platform: str | None = None) -> Scanned:
     with TemporaryDirectory() as out, isolated() as apart:
         result = Path(out) / "trivy.json"
         extra = ["--platform", platform] if platform and PLATFORM.fullmatch(platform) else []
-        done = trivy(["image", "--list-all-pkgs", *extra, "--format", "json", "--output", str(result), ref], SCAN_ENV | apart, capture=True)
+        done = trivy(["image", "--list-all-pkgs", *extra, "--format", "json", "--output", str(result), ref], SCAN_ENV | ({"TRIVY_CACHE_DIR": str(cache_dir.resolve())} if cache_dir else {}) | apart, capture=True)
         if done.returncode:
             raise RegistryError(f"trivy image {ref}: {done.stderr.strip()[-300:]}")
         doc = json.loads(result.read_text("utf-8"))
