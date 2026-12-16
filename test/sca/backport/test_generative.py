@@ -43,6 +43,7 @@ class World:
 
     def __init__(self, tmp_path, seed: int) -> None:
         self.rng, self.recipe, self.counter = random.Random(seed), [f"seed {seed}"], 0
+        self.seen = {"stack": False, "image": False}  # what the seed exercised: a stack commit, an image commit
         rng = self.rng
         image_lane = rng.random() < 0.4
         vulns = [vuln(ID, fixed="4.17.21"), vuln("CVE-2", pkg="lodash", fixed="5.0.0"), vuln("CVE-3", pkg="other", fixed="1.2.0"), vuln("CVE-4", fixed=""),
@@ -156,6 +157,8 @@ def properties(w: World, doc: dict) -> None:
     if doc["branch"]["action"] in ("created", "updated", "rebuilt"):  # the lanes ran and wrote a result: every id is accounted
         assert closed | expected | set(left) == w.ids, (closed, expected, left, w.ids)
     commits = stack_commits(w, doc)
+    w.seen["stack"] |= bool(commits)
+    w.seen["image"] |= bool(doc["lanes"]["image"]["commits"])
     held = {p["sha"] for p in doc["lanes"]["deps"]["picks"] if p["status"] == "held"}
     named, subjects = set(), set()
     for sha in commits:
@@ -208,10 +211,22 @@ def pin(seed: int, tmp_path) -> None:
     run_world(World(tmp_path, seed))
 
 
+SEEN: dict[int, dict[str, bool]] = {}
+
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_random_history(tmp_path, seed):
     w = World(tmp_path, seed)
     try:
         run_world(w)
+        SEEN[seed] = w.seen
     except Exception as error:
         raise AssertionError(f"seed {seed}; recipe {w.recipe}\n{type(error).__name__}: {error}") from error
+
+
+def test_the_seeds_do_not_pass_vacuously():
+    """The properties are about stacks: at least half of the seeds must have produced one, and some must have used the image lane."""
+    if len(SEEN) < len(SEEDS):
+        pytest.skip("not every seed ran")
+    assert sum(v["stack"] for v in SEEN.values()) * 2 >= len(SEEN), SEEN
+    assert any(v["image"] for v in SEEN.values()), SEEN
