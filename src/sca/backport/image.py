@@ -366,7 +366,7 @@ def run(g: Git, rev: str, images: Mapping[str, str], records: Collection[Record]
         ship = runtime(stages, target_stage)
         if edits:
             (g.path / path).write_bytes(rewrite(text, {n: e[0] for n, e in edits.items()}, stages).encode("utf-8", "surrogateescape"))
-            stack = [f"{path}@{e[2]}" for _, e in sorted(edits.items())]
+            stack = list(dict.fromkeys(f"{path}@{e[2]}" for _, e in sorted(edits.items())))  # an image two FROM lines share counts once
             g("add", "--", path)
             body = "".join(f"Backport-Image: {i}\n" for i in stack)
             g("commit", "-q", "--author", AUTHOR, "-m", f"fix(image): refresh the base image of {path}\n\n{body}Backport-lane: image")

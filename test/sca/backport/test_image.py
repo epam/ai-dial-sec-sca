@@ -112,6 +112,13 @@ def test_tag_only_gets_the_digest_pinned_tag_unchanged_and_other_lines_stay_byte
     assert git_repo.git("diff", "--name-only", "HEAD~1") == "Dockerfile"
 
 
+def test_an_image_shared_by_two_from_lines_appears_once_in_the_commit_stack_and_trailers(git_repo):
+    git, base = repo(git_repo, {"Dockerfile": "FROM node:20 AS build\nRUN true\nFROM node:20\nCOPY --from=build /a /b\n"})
+    lane = image.run(git, base, {"app": D3}, [os_rec("CVE-1")], _reg(), no_scan)
+    assert [c.stack_ids for c in lane.commits] == [[f"Dockerfile@{D1}"]]
+    assert git_repo.git("log", "-1", "--format=%B").count("Backport-Image:") == 1
+
+
 def _reg():
     r = FakeRegistry(NOW)
     r.digests.update({("docker.io/library/node", "20"): D1, ("docker.io/library/alpine", "3.21"): D2})
