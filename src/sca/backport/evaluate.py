@@ -8,18 +8,17 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
-
 from urllib.parse import quote
 
 from . import candidates, ci, image, need, state, window
-from .files import matches
+from .files import NPM_LOCKS, matches
 from .findings import Findings, LineFindings
 from .ghapi import GitHub, GitHubError
 from .hygiene import LOCKS
-from .locks.parse import NPM, POETRY, LockError, parse
+from .locks.parse import LockError, parse
 from .locks.solver import npm_major
-from .registry import RegistryError
 from .policy import LinePolicy, Policy
+from .registry import RegistryError
 
 # effects: nothing to do, close the open PR, refresh the PR body only, run the lanes, or the findings
 # source is unusable (the own scan is a later milestone)
@@ -194,23 +193,34 @@ def evaluate(run: Run) -> list[Result]:
 
 def toolchain(gh: GitHub, repo: str, base: str | None, entry: LinePolicy | None) -> dict[str, str]:
     """The tools a run of the line installs: the policy's ``toolchain`` (``node``, ``python``, ``java``) over what the Base tree shows, the
-    ``npm`` and ``poetry`` major (as ``Locks.tool`` reads it) and ``uv`` for a uv.lock. One major per tool: of several lockfiles the first
-    by path decides, one that needs another major gets the ``ToolError`` leftover of the run."""
+    ``npm`` and ``poetry`` major (as ``Locks.tool`` reads it) and ``uv`` for a uv.lock. The format comes from the file name, only a
+    poetry.lock is read (its blob). One major per tool: of several lockfiles the first by path decides, one that needs another major
+    gets the ``ToolError`` leftover of the run. A tree or a read that GitHub cannot give leaves the detected part empty: the run decides."""
     found: dict[str, str] = {}
-    if base:
-        def read(path: str) -> str:
-            try:
-                return base64.b64decode(gh.get(f"repos/{repo}/contents/{quote(path)}?ref={base}")["content"]).decode("utf-8", "replace")
-            except GitHubError as error:
-                if error.status != 404:
-                    raise
-                return ""
 
-        for path in sorted(e["path"] for e in gh.get(f"repos/{repo}/git/trees/{base}?recursive=1")["tree"] if e["type"] == "blob" and matches(e["path"], LOCKS)):
-            try:
-                lock = parse(path, read(path))
-            except LockError:
-                continue  # the run leaves it as a leftover
-            if major := npm_major(read, path) if lock.fmt == NPM else lock.tool_major if lock.fmt == POETRY else "latest":
-                found.setdefault(lock.fmt, str(major))
+    def read(path: str) -> str:
+        try:
+            return base64.b64decode(gh.get(f"repos/{repo}/contents/{quote(path)}?ref={base}")["content"]).decode("utf-8", "replace")
+        except GitHubError as error:
+            if error.status != 404:
+                raise
+            return ""
+
+    try:
+        tree = gh.get(f"repos/{repo}/git/trees/{base}?recursive=1") if base else {"tree": []}
+        locks = {} if tree.get("truncated") else {e["path"]: e.get("sha") for e in tree["tree"] if e["type"] == "blob" and matches(e["path"], LOCKS)}
+        for path in sorted(locks):
+            if matches(path, NPM_LOCKS):
+                major = npm_major(read, path)
+            elif matches(path, ("poetry.lock",)):
+                try:
+                    major = parse(path, base64.b64decode(gh.get(f"repos/{repo}/git/blobs/{locks[path]}")["content"]).decode("utf-8", "replace")).tool_major
+                except LockError:
+                    continue  # the run leaves it as a leftover
+            else:
+                major = "latest"
+            if major:
+                found.setdefault("npm" if matches(path, NPM_LOCKS) else "poetry" if matches(path, ("poetry.lock",)) else "uv", str(major))
+    except GitHubError:
+        found = {}
     return {**found, **(entry.toolchain if entry else {})}

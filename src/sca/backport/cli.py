@@ -189,9 +189,11 @@ def publish_job(args: argparse.Namespace, read: GitHub | None = None, write: Git
     token, app = os.environ.get("GITHUB_TOKEN"), os.environ.get("SCA_APP_TOKEN")
     if read is None and not token or write is None and not app and not args.dry_run:
         print("failed: set GITHUB_TOKEN (reads) and SCA_APP_TOKEN (writes)", file=sys.stderr)
+        write_outputs(args.output_dir, "publish", 2, status="failed", **{"pr-url": ""})
         return 2
     if not args.repo:
         print("failed: no repo, give --repo or set GITHUB_REPOSITORY", file=sys.stderr)
+        write_outputs(args.output_dir, "publish", 2, status="failed", **{"pr-url": ""})
         return 2
     url = f"https://github.com/{args.repo}.git"
     read = read or GitHub(token)
@@ -199,6 +201,7 @@ def publish_job(args: argparse.Namespace, read: GitHub | None = None, write: Git
         user_id = args.app_user_id or read.get(f"users/{quote(args.app_slug + '[bot]', safe='')}")["id"]
     except GitHubError as error:
         print(f"failed: the user id of {args.app_slug}[bot]: {error}", file=sys.stderr)
+        write_outputs(args.output_dir, "publish", 1, status="failed", **{"pr-url": ""})
         return 1
     args.output_dir.mkdir(parents=True, exist_ok=True)
     out = publish.run(publish.Publish(read, write or GitHub(app or ""), args.repo, args.artifact_dir, Identity(args.app_slug, user_id),
