@@ -23,7 +23,7 @@ def write(tmp_path, data):
     (f"# v2 git bundle\n{HEAD}{C} refs/heads/other\n\n", [], [f"refs/heads/{picks.BRANCH}", "refs/heads/other"]),
 ])
 def test_the_header_lists_prerequisites_and_refs(tmp_path, text, needs, refs):
-    assert bundle.header(write(tmp_path, text)) == (needs, refs) and bundle.prerequisites(write(tmp_path, text)) == needs
+    assert bundle.header(write(tmp_path, text)) == (needs, refs)
 
 
 @pytest.mark.parametrize("data", [
@@ -43,14 +43,23 @@ def test_the_header_lists_prerequisites_and_refs(tmp_path, text, needs, refs):
 ])
 def test_a_header_that_is_not_a_sha1_v2_or_v3_bundle_is_refused(tmp_path, data):
     with pytest.raises(Refusal) as error:
-        bundle.prerequisites(write(tmp_path, data))
+        bundle.header(write(tmp_path, data))
     assert error.value.rule == "bundle-format"
 
 
 def test_an_oversize_header_is_refused_without_reading_it_all(tmp_path):
     path = write(tmp_path, f"# v2 git bundle\n{HEAD}" + "-" + A + " x" * 40000 + "\n\n")
     with pytest.raises(Refusal, match="64 KiB") as error:
-        bundle.prerequisites(path)
+        bundle.header(path)
+    assert error.value.rule == "bundle-format"
+
+
+def test_a_bundle_over_the_size_cap_is_refused_before_it_is_read(tmp_path, monkeypatch):
+    """The size alone refuses (garbage content: a read would refuse it as no bundle); the cap is the named constant."""
+    path = write(tmp_path, "garbage\n\nmore")
+    monkeypatch.setattr(bundle, "MAX_BYTES", path.stat().st_size - 1)
+    with pytest.raises(Refusal, match="bytes, at most") as error:
+        bundle.header(path)
     assert error.value.rule == "bundle-format"
 
 

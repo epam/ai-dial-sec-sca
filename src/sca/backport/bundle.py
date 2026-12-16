@@ -7,19 +7,27 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import picks
+from . import files, picks
 from .verify import InfraError, Refusal
 
 if TYPE_CHECKING:
     from .publish import PublishGit
 
 HEADER_MAX = 64 * 1024
+# The bundle file is refused above this size before a byte of it is read (``strict`` reads it whole). The caps of a stack bound nothing
+# useful here (MAX_COMMITS x MAX_FILES x MAX_LOCK_BYTES is terabytes); a real stack is a few manifest and lockfile versions, delta
+# compressed in the pack, far below one lockfile at the per-blob cap. Four blobs at that cap (256 MiB) keep a wide margin for a stack of
+# large lockfiles and bound the memory publish spends on a hostile file.
+MAX_BYTES = 4 * files.MAX_LOCK_BYTES
 SIGNATURES = (b"# v2 git bundle", b"# v3 git bundle")
 SHA = re.compile(rb"[0-9a-f]{40}")
 
 
 def header(path: Path) -> tuple[list[str], list[str]]:
-    """``(prerequisite shas, ref names)`` of the header (the lines up to the blank line); anything but a sha1 v2 or v3 bundle is refused."""
+    """``(prerequisite shas, ref names)`` of the header (the lines up to the blank line); anything but a sha1 v2 or v3 bundle of at most
+    ``MAX_BYTES`` is refused."""
+    if (size := path.stat().st_size) > MAX_BYTES:
+        raise Refusal("bundle-format", f"{size} bytes, at most {MAX_BYTES}")
     with path.open("rb") as f:
         raw = f.read(HEADER_MAX + 1)
     end = raw.find(b"\n\n")
@@ -40,10 +48,6 @@ def header(path: Path) -> tuple[list[str], list[str]]:
         else:
             raise Refusal("bundle-format", "a header line is neither a prerequisite nor a ref")
     return prerequisites, refs
-
-
-def prerequisites(path: Path) -> list[str]:
-    return header(path)[0]
 
 
 def strict(g: PublishGit, path: Path) -> None:
