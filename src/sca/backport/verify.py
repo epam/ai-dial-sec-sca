@@ -8,9 +8,14 @@ import re
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
-from . import bumps, candidates, files, image, state
+from sca.rules import VersionError, compare, norm
+
+from . import bumps, candidates, files, image, majors, state
+from .change import major_of
+from .gradle import declared
 
 if TYPE_CHECKING:
     from .gitrepo import Git
@@ -48,6 +53,19 @@ class Commit:
     message: str
     author: str  # ``Name <email>`` as stored
     entries: tuple[Entry, ...]
+    author_date: str = ""  # ISO 8601 with the stored offset; empty when the object has none that reads
+    committer_date: str = ""
+
+
+@dataclass(frozen=True)
+class Identity:
+    """The App identity of the published commits (RK4)."""
+    slug: str
+    user_id: int
+
+    @property
+    def author(self) -> str:
+        return f"{self.slug}[bot] <{self.user_id}+{self.slug}[bot]@users.noreply.github.com>"
 
 
 @dataclass(frozen=True)
@@ -69,6 +87,18 @@ LAYOUTS = {  # the last paragraph exactly as picks.py, bumps.py and image.py wri
 AUTHORS = {"bump": bumps.AUTHOR, "image": image.AUTHOR}
 
 
+def when(line: bytes) -> str:
+    """The ``<seconds> <+hhmm>`` end of an author or committer line as ISO 8601; empty when it is not one."""
+    m = re.fullmatch(rb".*> (\d{1,12}) ([+-])(\d\d)(\d\d)", line, re.DOTALL)
+    if not m or int(m[3]) > 23 or int(m[4]) > 59:
+        return ""
+    zone = timezone(timedelta(hours=int(m[3]), minutes=int(m[4])) * (-1 if m[2] == b"-" else 1))
+    try:
+        return (datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=int(m[1]))).astimezone(zone).isoformat()
+    except OverflowError:
+        return ""
+
+
 def parse(sha: str, raw: bytes, entries: tuple[Entry, ...] = ()) -> Commit:
     """A commit object as git stores it."""
     head, _, body = raw.partition(b"\n\n")
@@ -78,8 +108,9 @@ def parse(sha: str, raw: bytes, entries: tuple[Entry, ...] = ()) -> Commit:
             key, _, value = line.partition(b" ")
             fields.setdefault(key, []).append(value)
     text = lambda b: b.decode("utf-8", "surrogateescape")
-    return Commit(sha, tuple(text(p) for p in fields.get(b"parent", [])), text(fields[b"tree"][0]), text(body),
-                  text(fields[b"author"][0].rsplit(b" ", 2)[0]), entries)
+    author, committer = fields[b"author"][0], (fields.get(b"committer") or [b""])[0]
+    return Commit(sha, tuple(text(p) for p in fields.get(b"parent", [])), text(fields[b"tree"][0]), text(body), text(author.rsplit(b" ", 2)[0]),
+                  entries, when(author), when(committer))
 
 
 def objects(g: Git, shas: Sequence[str]) -> dict[str, bytes]:
@@ -94,22 +125,34 @@ def objects(g: Git, shas: Sequence[str]) -> dict[str, bytes]:
     return found
 
 
+def entry(meta: bytes, path: bytes) -> Entry:
+    """One ``:old-mode new-mode old new status`` record of ``diff-tree -z --raw`` and its path."""
+    old_mode, new_mode, old, new = meta[1:].decode().split(" ")[:4]
+    mode = next((m for m in (new_mode, old_mode) if m not in (*REGULAR, ABSENT)), old_mode if new_mode == ABSENT else new_mode)
+    return Entry(path.decode("utf-8", "surrogateescape"), mode, None if set(old) == {"0"} else old, None if set(new) == {"0"} else new)
+
+
 def changes(g: Git, shas: Sequence[str]) -> dict[str, tuple[Entry, ...]]:
     """The changed paths of each commit against its one parent (``diff-tree --stdin -z``: NUL separated, never C-quoted)."""
     out = g.raw("diff-tree", "--stdin", "-z", "-r", "--raw", "--no-renames", "--always", input="".join(f"{s}\n" for s in shas).encode()).stdout
     tokens, found, current, i = out.split(b"\0"), {s: [] for s in shas}, None, 0
     while i < len(tokens) and tokens[i]:
-        if tokens[i].startswith(b":"):  # ``:old-mode new-mode old new status``, then the path: a path is never taken for a commit id
-            old_mode, new_mode, old, new = tokens[i][1:].decode().split(" ")[:4]
-            mode = next((m for m in (new_mode, old_mode) if m not in (*REGULAR, ABSENT)), old_mode if new_mode == ABSENT else new_mode)
-            found[current].append(Entry(tokens[i + 1].decode("utf-8", "surrogateescape"), mode, None if set(old) == {"0"} else old,
-                                        None if set(new) == {"0"} else new))
+        if tokens[i].startswith(b":"):  # a record, then the path: a path is never taken for a commit id
+            found[current].append(entry(tokens[i], tokens[i + 1]))
             i += 2
         else:
             current, i = tokens[i].decode(), i + 1
             if current not in found:
                 raise InfraError(f"diff-tree printed an unexpected commit {current[:60]!r}")
     return {s: tuple(e) for s, e in found.items()}
+
+
+def between(g: Git, old: str, new: str) -> dict[str, Entry]:
+    """The changed paths of tree ``old`` to tree ``new`` by path (``diff-tree -z``: no commit lines, only records and paths)."""
+    tokens = g.raw("diff-tree", "-z", "-r", "--raw", "--no-renames", old, new).stdout.split(b"\0")[:-1]
+    if len(tokens) % 2 or not all(t.startswith(b":") for t in tokens[::2]):
+        raise InfraError(f"diff-tree {old}..{new}: unexpected output")
+    return {e.path: e for e in (entry(m, p) for m, p in zip(tokens[::2], tokens[1::2]))}
 
 
 def read(g: Git, base_sha: str, tip: str) -> list[Commit]:
@@ -124,6 +167,8 @@ def read(g: Git, base_sha: str, tip: str) -> list[Commit]:
     if declared := [s for s in shas if re.search(rb"^encoding ", raws[s].partition(b"\n\n")[0], re.MULTILINE)]:
         raise Refusal("trailers", f"{declared[0]}: the commit declares an encoding (a message not in UTF-8)")
     commits = [parse(s, raws[s], entries[s]) for s in shas]
+    if dateless := [c.sha for c in commits if not (c.author_date and c.committer_date)]:
+        raise Refusal("identity", f"{dateless[0]}: an author or committer date that does not read")
     for prev, c in zip([base_sha, *shas], commits):
         if c.parents != (prev,):
             raise Refusal("history", f"{c.sha}: parents {list(c.parents)}, expected [{prev}] (merges and non-linear history are refused)")
@@ -195,9 +240,139 @@ def check_paths(g: Git, commits: Sequence[Commit]) -> None:
                 raise Refusal("paths", f"{c.sha}: {e.path!r}: {bad}")
 
 
-def check_identity(g: Git, commits: Sequence[Commit]) -> None:
+PATCH = ("--literal-pathspecs", "diff-tree", "-p", "-r", "-U0", "--binary", "--full-index", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv")
+
+
+def patch_id(g: Git, old: str, new: str, path: str) -> str | None:
+    """The patch-id of one path's diff: no context lines (Base and Dev may differ around a change), whitespace kept (``--verbatim``)."""
+    out = g.raw("patch-id", "--verbatim", input=g.raw(*PATCH, old, new, "--", path).stdout).stdout.split()
+    return out[0].decode() if out else None
+
+
+def check_pick(g: Git, base: str, commits: Sequence[Commit], dev_sha: str) -> None:
+    """Check 3: the dev commit a pick names is on the first-parent chain ``merge-base(base, dev)..dev`` of the anchored ``dev_sha`` (so it is
+    read from Dev's history, never from an object only the bundle carried); every non-lockfile path of the pick has the patch-id, mode and
+    presence of the same path in the dev commit; its lockfiles are among the dev commit's; a ``full`` pick has exactly the dev commit's
+    non-lockfile paths."""
+    picks = [c for c in commits if kind(c) == "pick"]
+    if not picks:
+        return
+    fork = g.raw("merge-base", base, dev_sha, check=False).stdout.decode().strip()
+    chain = set(g.raw("rev-list", "--first-parent", f"{fork}..{dev_sha}").stdout.decode().split()) if fork else set()
+    for c in picks:
+        sha, how = state.stack_ids(c.message)[0].split(":")
+        if sha not in chain:
+            raise Refusal("pick-not-candidate", f"{c.sha}: {sha} is not on the first-parent chain {fork[:12]}..{dev_sha[:12]}")
+        parent = parse(sha, objects(g, [sha])[sha]).parents[0]
+        theirs = between(g, parent, sha)
+        for e in c.entries:
+            d = theirs.get(e.path)
+            if d is None or (not files.is_lock(e.path) and ((e.mode, e.old is None, e.new is None) != (d.mode, d.old is None, d.new is None)
+                                                            or patch_id(g, c.parents[0], c.sha, e.path) != patch_id(g, parent, sha, e.path))):
+                raise Refusal("pick", f"{c.sha}: {e.path!r} is not the change of {sha} to that path")
+        if how == "full" and {p for p in theirs if not files.is_lock(p)} != {e.path for e in c.entries if not files.is_lock(e.path)}:
+            raise Refusal("pick", f"{c.sha}: a full pick of {sha} without all of its paths")
+
+
+def manifest_texts(g: Git, rev: str, key: str, to: str) -> tuple[str, list[bumps.Decl], dict[str, str]]:
+    """What ``bumps.run``/``bumps.apply`` do at ``rev`` for the package ``key`` and the target ``to``: the declared name, the declarations and
+    the edited manifest texts. Raises ``Refusal`` where the producer would have made no commit."""
+    tree = set(g.raw("ls-tree", "-r", "-z", "--name-only", rev).stdout.decode("utf-8", "surrogateescape").split("\0")) - {""}
+    decls, jvm = bumps.declarations(g, tree, key, rev), majors.jvm_files(g, rev)
+    if not decls:
+        name = next((k for k in declared(jvm).versions if norm(k) == key), None)
+        found = bumps.java_edit(jvm, key, to) if name else "no declaration"
+        if isinstance(found, str):
+            raise Refusal("bump", f"{key}: {found}")
+        return name, decls, found[0]
+    if any(not files.matches(d.path, bumps.SUPPORTED) for d in decls):
+        raise Refusal("bump", f"{key}: a declaration in a manifest the bump does not rewrite")
+    texts: dict[str, str] = {}
+    for d in decls:
+        if bumps.admits(d.spec, to):
+            continue
+        new = bumps.retarget(d.spec, to)
+        if not (edited := new and bumps.edit_manifest(d.path, texts.get(d.path) or g.show(rev, d.path), d.name, d.spec, new, d.section)):
+            raise Refusal("bump", f"{key}: {d.spec!r} in {d.path} cannot be rewritten")
+        texts[d.path] = edited
+    return decls[0].name, decls, texts
+
+
+def check_bump(g: Git, commits: Sequence[Commit]) -> None:
+    """Check 4: the trailer ``<pkg>@<from>><to>`` names the package as declared and the version it resolves to before the commit; ``to`` is
+    above ``from`` in the same major; the manifests are exactly what the declaration finder and the rewrite of ``bumps.py`` make of them (no
+    other key, no other byte), and the only other files are the lockfiles of those declarations (their entries are bounded by check 6)."""
+    for c in commits:
+        if kind(c) != "bump":
+            continue
+        pkg, _, change = state.stack_ids(c.message)[0].rpartition("@")
+        old, _, to = change.partition(">")
+        key, rev = norm(pkg), c.parents[0]
+        try:
+            ok = bumps.valid(to) and compare(old, to) < 0 and major_of(old) == major_of(to) is not None
+        except VersionError:
+            ok = False
+        if not ok:
+            raise Refusal("bump", f"{c.sha}: {old!r} to {to!r} is not a version above in the same major")
+        name, decls, texts = manifest_texts(g, rev, key, to)
+        resolved = bumps.lowest_of(filter(None, [bumps.resolved(g, rev, d) for d in decls] + [bumps.java_version(majors.jvm_files(g, rev), key)]))
+        if name != pkg or resolved != old:
+            raise Refusal("bump", f"{c.sha}: {pkg}@{old}, the manifests declare {name}@{resolved}")
+        edits, locks = {p: t for p, t in texts.items() if t != g.show(rev, p)}, {d.lock for d in decls if d.lock}
+        for e in c.entries:
+            if e.path in edits and e.new and g.raw("cat-file", "blob", e.new).stdout == edits[e.path].encode("utf-8"):
+                continue
+            if e.path not in locks or e.new is None:
+                raise Refusal("bump", f"{c.sha}: {e.path!r} is not the rewrite of the {pkg} declaration or its lockfile")
+        if missing := set(edits) - {e.path for e in c.entries}:
+            raise Refusal("bump", f"{c.sha}: the {pkg} declaration of {sorted(missing)[0]!r} is not rewritten")
+
+
+def patch_tag(old: str, new: str) -> bool:
+    """The tag rule of 7.3: a patch tag moves only within its minor, suffix kept, never down; any other tag stays."""
+    a, b = image.PATCH.fullmatch(old), image.PATCH.fullmatch(new)
+    if not a:
+        return new == old
+    return bool(b) and (b[1], b[2], b[4]) == (a[1], a[2], a[4]) and int(b[3]) >= int(a[3])
+
+
+def check_image(g: Git, commits: Sequence[Commit]) -> None:
+    """Check 5: one Dockerfile modified; every changed line is the ``FROM`` of an external image whose token became
+    ``<name as written>:<tag>@<digest>`` (no other byte of the line changed), the tag under the patch-tag rule; the ``Backport-Image``
+    trailers are ``<path>@<digest>`` of those lines, in order, each once."""
+    for c in commits:
+        if kind(c) != "image":
+            continue
+        if len(c.entries) != 1 or not (c.entries[0].old and c.entries[0].new):
+            raise Refusal("image", f"{c.sha}: {len(c.entries)} paths, an image commit modifies one Dockerfile")
+        e = c.entries[0]
+        before, after = (g.raw("cat-file", "blob", b).stdout.decode("utf-8", "surrogateescape").split("\n") for b in (e.old, e.new))
+        stages, ids = {s.line: s for s in image.parse("\n".join(before))}, []
+        if len(before) != len(after):
+            raise Refusal("image", f"{c.sha}: lines added or removed")
+        for n, (x, y) in enumerate(zip(before, after)):
+            if x == y:
+                continue
+            s = stages.get(n)
+            if s is None or s.kind != "external" or not s.ref.tag:
+                raise Refusal("image", f"{c.sha}: line {n + 1} is not the FROM line of a tagged external image")
+            (a, b), tail = s.span, len(x) - s.span[1]
+            token, ref = y[a:len(y) - tail], image.parse_ref(y[a:len(y) - tail])
+            if (len(y) - tail < a or y[:a] != x[:a] or y[len(y) - tail:] != x[b:] or ref is None or not ref.tag or not ref.digest
+                    or token != f"{s.ref.written}:{ref.tag}@{ref.digest}"):
+                raise Refusal("image", f"{c.sha}: line {n + 1} changes more than the image reference, or the name")
+            if not patch_tag(s.ref.tag, ref.tag):
+                raise Refusal("image", f"{c.sha}: tag {s.ref.tag!r} to {ref.tag!r} is outside the patch-tag rule")
+            ids.append(f"{e.path}@{ref.digest}")
+        if not ids or list(dict.fromkeys(ids)) != state.stack_ids(c.message):
+            raise Refusal("image", f"{c.sha}: the trailers do not name the digests of the new FROM lines")
+
+
+def check_identity(g: Git, commits: Sequence[Commit], app: Identity | None = None) -> None:
     """Check 7: the author is the commit's producer: a pick keeps the dev commit's author and names it in its one ``Co-authored-by``; a bump
-    and an image commit carry ``bumps.AUTHOR`` and ``image.AUTHOR``."""
+    and an image commit carry ``bumps.AUTHOR`` and ``image.AUTHOR``. A dev commit is a person's or another producer's, never one of ours
+    (the App, the bump or the image author; by name or by email). Runs after check 3: the dev commit is one of Dev's history."""
+    ours = {part.lower() for who in (bumps.AUTHOR, image.AUTHOR, *([app.author] if app else [])) for part in who[:-1].split(" <")}
     for c in commits:
         k = kind(c)
         if k == "pick":
@@ -206,6 +381,8 @@ def check_identity(g: Git, commits: Sequence[Commit]) -> None:
             if raw.returncode:
                 raise Refusal("identity", f"{c.sha}: dev commit {dev} unknown")
             want = parse(dev, raw.stdout).author
+            if {part.lower() for part in want.removesuffix(">").split(" <", 1)} & ours:
+                raise Refusal("identity", f"{c.sha}: the dev commit {dev} is authored by the backport itself ({want!r})")
             if [line for line in state.trailers(c.message) if line.startswith("Co-authored-by:")] != [f"Co-authored-by: {want}"]:
                 raise Refusal("identity", f"{c.sha}: Co-authored-by is not the dev author {want!r}")
         else:
@@ -224,13 +401,17 @@ def check_trailers(commits: Sequence[Commit]) -> None:
             raise Refusal("trailers", f"{c.sha}: last paragraph {last[-200:]!r} is not the {kind(c)} layout")
 
 
-def verify(g: Git, doc: Mapping, commits: Sequence[Commit], *, dev_sha: str, policy: Policy) -> Verified:
+def verify(g: Git, doc: Mapping, commits: Sequence[Commit], *, dev_sha: str, policy: Policy, app: Identity | None = None) -> Verified:
     """Run the checks and return the verified stack; the first failure raises ``Refusal``. The caps run first (no check walks or reads more
-    than they allow), then checks 1 to 8 in their order."""
+    than they allow), then checks 1 to 8 in their order. ``dev_sha`` is the anchored dev sha, present in the scratch clone (from origin)
+    before the bundle was unpacked; ``app`` the identity the published commits get."""
     check_caps(g, commits)
     check_stack_ids(doc, commits)
     check_paths(g, commits)
-    # checks 3 to 6 (check_pick, check_bump, check_image, check_lock_entries; they use dev_sha and policy) follow in M6 steps 4 and 5
-    check_identity(g, commits)
+    check_pick(g, commits[0].parents[0], commits, dev_sha)
+    check_bump(g, commits)
+    check_image(g, commits)
+    # check 6 (check_lock_entries; it uses policy) follows in M6 step 5
+    check_identity(g, commits, app)
     check_trailers(commits)
     return Verified(commits[0].parents[0], commits[-1].sha, tuple(commits))

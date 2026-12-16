@@ -268,11 +268,11 @@ def lock_of(tree: set[str], path: str) -> str | None:
         folder = posixpath.dirname(folder)
 
 
-def declarations(g: Git, tree: set[str], key: str) -> list[Decl]:
-    """The declarations of the package in the manifests; in a ``package.json`` one per section (``peerDependencies`` is never one)."""
+def declarations(g: Git, tree: set[str], key: str, rev: str = "HEAD") -> list[Decl]:
+    """The declarations of the package in the manifests of ``rev``; in a ``package.json`` one per section (``peerDependencies`` is never one)."""
     out = []
     for path in sorted(p for p in tree if matches(p, majors.MANIFESTS)):
-        text = g.show("HEAD", path)
+        text = g.show(rev, path)
         if posixpath.basename(path) == "package.json":
             try:
                 document = json.loads(text)
