@@ -514,3 +514,13 @@ def test_a_symlinked_dockerfile_and_dotted_paths_are_refused(git_repo):
 def test_doc_files_are_not_dockerfiles():
     assert image.discover("x", ["Dockerfile.md", "Dockerfile.txt", "docs/Dockerfile.rst"], lambda p: "") == (None, "image: no-dockerfile")
     assert image.discover("x", ["Dockerfile.md", "Dockerfile"], lambda p: "") == ("Dockerfile", "")
+
+
+def test_unknown_released_digests_give_a_pin_only_commit_and_a_known_equal_one_is_no_fix(git_repo):
+    git, base = repo(git_repo, {"Dockerfile": "FROM node:20\n"})
+    lane = image.run(git, base, {"app": D3}, [os_rec("CVE-1")], _reg(), no_scan, released={})  # what job.build passes: nothing known
+    assert (git_repo.path / "Dockerfile").read_bytes().decode() == f"FROM node:20@{D1}\n"
+    assert [c.stack_ids for c in lane.commits] == [[f"Dockerfile@{D1}"]] and "CVE-1" not in lane.reasons
+    git2, base2 = repo(git_repo, {"Dockerfile": "FROM node:20\n"})
+    lane = image.run(git2, base2, {"app": D3}, [os_rec("CVE-1")], _reg(), no_scan, released={"docker.io/library/node:20": D1})
+    assert lane.commits == [] and lane.reasons == {"CVE-1": "no-fix"}

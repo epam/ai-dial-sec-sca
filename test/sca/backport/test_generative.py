@@ -201,7 +201,8 @@ def run_world(w: World) -> None:
     assert (sim.out / "backport.json").read_bytes() == first
     sim.fake.run_artifacts[7][0]["files"]["report.json"] = json.dumps(report)
     if doc["pr"]["action"] in ("created", "updated"):  # a second round on top of the published branch
-        sim.publish(doc)
+        out = sim.publish_real(doc)
+        assert out["refusal"] is out["error"] is None and not {"failed", "line: verify-failed", "line: write-conflict"} & set(out["codes"]), out
         w.history(w.rng.randint(1, 3))
         w.recipe.append("round 2")
         properties(w, sim.run())

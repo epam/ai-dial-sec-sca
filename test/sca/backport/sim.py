@@ -1,21 +1,25 @@
-"""A simulated world up to the publish boundary: a local git repo mirrored into ``FakeGitHub`` with the same shas, a ``FakeRegistry``, a fake
-Trivy over ``package.json``, and ``publish`` replaced by what it would do to the world (the branch from ``stack.bundle``, the PR from
-``backport.json`` and ``pr-body.md``)."""
+"""A simulated world: a local git repo mirrored into ``FakeGitHub`` with the same shas (commits, trees and blobs), a ``FakeRegistry``, a fake
+Trivy over ``package.json``, and the real ``publish`` against the fake (two clients: the read token and the App token), whose commits are
+mirrored back into the local repo with the same ids."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
+import subprocess
 from datetime import timedelta
 from pathlib import Path
+from urllib.parse import unquote
 
 import jsonschema
 from conftest import GitRepo
-from fakes import FakeGitHub, FakeRegistry
+from fakes import FakeGitHub, FakeRegistry, git_time
 from worlds import BOT, NOW, REPO, TODAY, vuln
 
 from sca.backport import cli, gitrepo, image, state
 from sca.backport.ghapi import GitHub
+from sca.backport.publish import PublishGit
 
 SCHEMAS = Path(__file__).resolve().parents[3] / "schema"
 
@@ -29,6 +33,47 @@ def check(name: str, document: dict) -> None:
 D1, D2 = "sha256:" + "1" * 64, "sha256:" + "2" * 64
 ALPINE = "docker.io/library/alpine"
 ID = "CVE-1"
+READ, APP = "read-token", "app-token"  # the workflow token (reads) and the App token (writes) of ``publish``
+NAME = "heads/sca-backport/release-1.2"
+ALLOWED = r"^(?:POST git/(?:blobs|trees|commits|refs)|POST pulls|PATCH pulls/\d+|POST issues/\d+/labels|DELETE issues/\d+/labels/[^/]+|POST issues/\d+/comments)$"  # the REST writes of publish
+READ_QUERY = r"^query\(\$owner:String!,\$name:String!\)\{repository\(owner:\$owner,name:\$name\)\{id\}\}$"
+
+
+def allowed(fake: FakeGitHub, start: int = 0, hold: str = state.HOLD) -> None:
+    """The call allow-list of ``publish`` over ``fake.calls[start:]``: GETs and the ``repository{id}`` query with the workflow token; every
+    other call with the App token, only the REST writes of ``ALLOWED`` and GraphQL ``updateRefs``, and on their payloads: a PR is created as a
+    draft from ``sca-backport/*`` into ``release-*``, ``PATCH pulls/{n}`` carries ``body``, ``title`` or ``state`` = ``closed`` only, the hold label is
+    never written, refs are ``refs/heads/sca-backport/*`` only (never a release branch, never a delete)."""
+    for (method, url), token, load in list(zip(fake.calls, fake.tokens, fake.payloads))[start:]:
+        what = (method, url)
+        rel = url.split("/repos/" + REPO + "/")[-1].split("?")[0]
+        if url.endswith("/graphql"):
+            assert method == "POST", what
+            query = load["query"]
+            if "updateRefs" in query:
+                assert token == APP and query.startswith("mutation(") and "deleteRef" not in query, what
+                assert all(u["name"].startswith("refs/heads/sca-backport/") for u in load["variables"]["input"]["refUpdates"]), load
+            else:
+                assert token == READ and re.fullmatch(READ_QUERY, query), what
+            continue
+        if method == "GET":
+            assert token == READ, what
+            continue
+        assert token == APP and re.search(ALLOWED, f"{method} {rel}"), what
+        if rel == "git/refs":
+            assert load["ref"].startswith("refs/heads/sca-backport/"), load
+        elif rel == "pulls":
+            assert load["draft"] is True and load["base"].startswith("release-") and load["head"].startswith("sca-backport/"), load
+        elif method == "PATCH":
+            assert set(load) <= {"body", "title", "state"} and load.get("state", "closed") == "closed", load
+        elif rel == "git/trees":
+            assert not any(str(item["path"]).startswith(".github/") for item in load["tree"]), load  # no commit touches the workflows
+        elif rel == "git/commits":
+            assert load["author"]["name"].endswith("[bot]") and load["author"]["email"].endswith("[bot]@users.noreply.github.com"), load
+        elif rel.endswith("/labels"):
+            assert hold not in load["labels"], load
+        elif method == "DELETE":
+            assert unquote(rel.rsplit("/", 1)[-1]) != hold, what
 
 
 def package(version: str, other: str = "1.0.0") -> dict:
@@ -45,6 +90,7 @@ class Sim:
         self.origin.git("branch", "-m", "development")
         self.origin.git("branch", "release-1.2")
         self.fake, self.registry, self.image_lane = FakeGitHub(REPO), FakeRegistry(NOW), image_lane
+        self.fake.logins[APP] = BOT
         self.registry.available["npm", "lodash"] = ["4.17.15", "4.17.21"]
         self.registry.released["npm", "lodash", "4.17.21"] = NOW - timedelta(days=30)
         self.registry.available["npm", "other"] = ["1.0.0", "1.1.0"]
@@ -90,16 +136,41 @@ class Sim:
         """Mirror every commit and branch of the local repo into the fake with the same shas (the bot commits above Base carry the bot login)."""
         base = self.origin.git("rev-parse", "release-1.2")
         mine = set(self.origin.git("rev-list", f"{base}..sca-backport/release-1.2").split()) if self.branch_tip() else set()
+        self.objects()
         for sha in self.origin.git("rev-list", "--all").split():
-            parents = self.origin.git("show", "-s", "--format=%P", sha).split()
+            parents, tree = self.origin.git("show", "-s", "--format=%P", sha).split(), self.origin.git("rev-parse", f"{sha}^{{tree}}")
             files = self.origin.git("diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", *([] if parents else ["--root"]), sha).split()
-            name = self.origin.git("show", "-s", "--format=%an", sha)
-            self.fake.commits[sha] = {"tree": "", "parents": parents, "message": self.origin.git("show", "-s", "--format=%B", sha), "login": BOT if sha in mine else name,
-                                      "files": files, "date": (self.now - timedelta(hours=1)).isoformat(),
-                                      "author": {"name": name, "email": f"{name}@example.com", "date": (self.now - timedelta(hours=1)).isoformat()}}
+            name, date = self.origin.git("show", "-s", "--format=%an", sha), (self.now - timedelta(hours=1)).isoformat()
+            made = self.fake.commits.get(sha, {})
+            self.fake.commits[sha] = ({**made, "login": BOT if sha in mine else name, "files": files, "date": date} if "committer" in made else  # made by publish
+                                      {"tree": tree, "parents": parents, "message": self.origin.git("show", "-s", "--format=%B", sha), "login": BOT if sha in mine else name,
+                                       "files": files, "date": date, "author": {"name": name, "email": f"{name}@example.com", "date": date}})
         for ref in self.origin.git("for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads").splitlines():
             name, sha = ref.split()
             self.fake.refs[f"heads/{name}"] = sha
+
+    def objects(self) -> None:
+        """Every tree and blob of the local repo into the fake (``git/trees`` of ``publish`` builds on them, as on GitHub)."""
+        listed = self.git_bytes("cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)").decode().split("\n")
+        want = [sha for sha, kind in (x.split() for x in listed if x) if kind in ("tree", "blob") and sha not in self.fake.trees and sha not in self.fake.blobs]
+        out, i = self.git_bytes("cat-file", "--batch", input="".join(f"{s}\n" for s in want).encode()), 0
+        for sha in want:
+            end = out.index(b"\n", i)
+            kind, size = out[i:end].split(b" ")[1:3]
+            data, i = out[end + 1:end + 1 + int(size)], end + 2 + int(size)
+            if kind == b"blob":
+                self.fake.blobs[sha] = data
+                continue
+            entries, j = [], 0
+            while j < len(data):
+                nul = data.index(b"\0", j)
+                mode, _, name = data[j:nul].decode().partition(" ")
+                entries.append((mode, name, data[nul + 1:nul + 21].hex()))
+                j = nul + 21
+            self.fake.trees[sha] = entries
+
+    def git_bytes(self, *args: str, input: bytes | None = None) -> bytes:
+        return subprocess.run(["git", *args], cwd=self.origin.path, input=input, capture_output=True, check=True).stdout
 
     def branch_tip(self) -> str | None:
         tip = self.origin.git("rev-parse", "--verify", "-q", "refs/heads/sca-backport/release-1.2") if self.origin.git("branch", "--list", "sca-backport/release-1.2") else ""
@@ -149,23 +220,47 @@ class Sim:
             check("backport-marker", json.loads(body.rstrip().splitlines()[-1].removeprefix("<!-- sca-backport: ").removesuffix(" -->")))
         return doc
 
-    def publish(self, doc: dict) -> None:
-        """What ``publish`` will do with the artifact: the branch from the bundle, the PR from the body (the planned writes of the document)."""
-        name = state.BRANCH.format(line="1.2")
-        for op in doc["planned_writes"]:
-            if op["op"] in ("create-branch", "update-branch"):
-                self.origin.git("fetch", "-q", "-f", str(self.out / "stack.bundle"), f"refs/heads/sca-backport-work:refs/heads/{name}")
-            elif op["op"] == "create-pr":
-                self.fake.prs.append({"number": len(self.fake.prs) + 1, "state": "open", "body": "", "labels": [], "merged_at": None, "merge_commit_sha": None, "html_url": "u",
-                                      "head": {"ref": name, "sha": None}, "base": {"ref": "release-1.2"}})
-            elif op["op"] == "close-pr":
-                self.fake.prs[op["number"] - 1]["state"] = "closed"
+    def publish_real(self, doc: dict | None = None, artifact: Path | None = None, **over) -> dict:
+        """The real ``publish`` (``cli.publish_job``) of the last run's artifact (or ``artifact``) against the fake; its commits and refs are
+        mirrored back into the local repo with the same ids, the PR head follows the branch. Returns ``publish.json``."""
+        artifact = artifact or self.out
+        assert doc is None or doc == json.loads((artifact / "backport.json").read_text())
+        out = self.tmp / f"publish{self.runs}.json"
+        args = argparse.Namespace(**{"artifact_dir": artifact, "repo": REPO, "app_slug": "app", "app_user_id": 42, "dev_branch": "development", "dry_run": False,
+                                     "policy": None, "output": out, "line": "1.2", "min_release_age_days": 3, **over})
+        calls = len(self.fake.calls)
+        code = cli.publish_job(args, GitHub(READ, self.fake, sleep=lambda s: None), GitHub(APP, self.fake, sleep=lambda s: None),
+                               lambda dest: PublishGit.clone(str(self.origin.path), dest), sleep=lambda s: None, registry=self.registry, now=self.now)
+        result = json.loads(out.read_text())
+        check("backport-publish", result)
+        assert code == (1 if "failed" in result["codes"] else 0)
+        allowed(self.fake, calls)
+        assert ("line: write-conflict" in result["codes"]) == ("note" in result and "policy" not in result["note"])
+        self.mirror(artifact)
+        return result
+
+    def mirror(self, artifact: Path) -> None:
+        """The commits ``publish`` made through the API, recreated in the local repo as identical objects (the fake's ids are git's: signing
+        off), then the branch ref and the PR head."""
+        tip = self.fake.refs.get(NAME)
+        if tip:
+            new, cur = [], tip
+            while subprocess.run(["git", "cat-file", "-e", f"{cur}^{{commit}}"], cwd=self.origin.path, capture_output=True).returncode:
+                new.append(cur)
+                (cur,) = self.fake.commits[cur]["parents"]
+            if new and (artifact / "stack.bundle").exists():  # the trees and blobs of the commits
+                self.git_bytes("fetch", "-q", "-f", str(artifact / "stack.bundle"), "refs/heads/sca-backport-work:refs/sim/bundle")
+            for sha in reversed(new):
+                c = self.fake.commits[sha]
+                who = lambda x: f"{x['name']} <{x['email']}> {git_time(x['date'])}"  # noqa: E731
+                text = "\n".join([f"tree {c['tree']}", *(f"parent {p}" for p in c["parents"]), f"author {who(c['author'])}", f"committer {who(c['committer'])}"])
+                made = self.git_bytes("hash-object", "-t", "commit", "-w", "--stdin", input=(text + "\n\n" + c["message"]).encode()).decode().strip()
+                assert made == sha, (made, sha)
+            self.origin.git("update-ref", f"refs/{NAME}", tip)
+        for pr in self.fake.prs:
+            if pr["state"] == "open" and pr["head"]["ref"] == NAME.removeprefix("heads/") and tip:
+                pr["head"]["sha"] = tip
         self.sync()
-        if doc["pr"]["action"] in ("created", "updated"):
-            pr = self.fake.prs[-1] if doc["pr"]["action"] == "created" else self.fake.prs[doc["pr"]["number"] - 1]
-            pr["body"] = (self.out / "pr-body.md").read_text()
-            pr["labels"] = [{"name": doc["pr"]["label"]}]
-            pr["head"]["sha"] = self.fake.refs[f"heads/{name}"]
         self.ci(None) if self.fake.protection else None
 
     def pr(self) -> dict:

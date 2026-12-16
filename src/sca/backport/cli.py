@@ -8,20 +8,22 @@ import dataclasses
 import json
 import os
 import sys
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import baseimage, evaluate, findings, gitrepo, image, job, ownscan, policy, render
+from . import baseimage, evaluate, findings, gitrepo, image, job, ownscan, policy, publish, render
 from .ghapi import GitHub, GitHubError
 from .locks.solver import Locks
 from .registry import Registry
+from .verify import Identity
 
 JOBS = {
     "evaluate": "decide whether a line needs a run (need hash, triggers, evaluate.json)",
     "run": "build the backport of a line (backport.json, pr-body.md, stack.bundle)",
-    "publish": "verify the result and write the branch and the draft PR",
+    "publish": "verify the result and write the branch and the draft PR (reads with GITHUB_TOKEN, writes with SCA_APP_TOKEN)",
     "summary": "one row per line for the job summary",
 }
 
@@ -53,6 +55,20 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--min-release-age-days", type=int, default=3)
     parser.add_argument("--trivy-version", default=ownscan.PINNED)
     parser.add_argument("--clone-url", help="where to clone from (default https://github.com/<repo>.git)")
+
+
+def add_publish_arguments(parser: argparse.ArgumentParser) -> None:
+    """Reads (and the scratch clone) use ``GITHUB_TOKEN``, writes only ``SCA_APP_TOKEN`` (the App installation token)."""
+    parser.add_argument("--artifact-dir", type=Path, required=True, help="the output of `sca backport run`: backport.json, pr-body.md, stack.bundle")
+    parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"), help="owner/name (default $GITHUB_REPOSITORY); the document must be of it")
+    parser.add_argument("--line", required=True, help="the line X.Y the run built; the document must be of it")
+    parser.add_argument("--app-slug", required=True, help="slug of the App: the published commits are authored by <slug>[bot]")
+    parser.add_argument("--app-user-id", type=int, required=True, help="user id of <slug>[bot] (the noreply email of the commits)")
+    parser.add_argument("--dev-branch", default="development", help="the dev sha of the document must be on it")
+    parser.add_argument("--dry-run", action="store_true", help="verify and list the planned writes in publish.json, write nothing")
+    parser.add_argument("--policy", type=Path, help=f"a local policy file instead of {policy.PATH} at the dev branch tip")
+    parser.add_argument("--min-release-age-days", type=int, default=3, help="as given to `sca backport run`: the min-age hold is judged again")
+    parser.add_argument("--output", type=Path, default=Path("publish.json"))
 
 
 class Stop(Exception):
@@ -141,6 +157,27 @@ def run_job(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | 
     return 1 if "failed" in doc["codes"] else 0
 
 
+def publish_job(args: argparse.Namespace, read: GitHub | None = None, write: GitHub | None = None, clone: Any = None, sleep: Any = time.sleep,
+                registry: Any = None, now: datetime | None = None) -> int:
+    """``sca backport publish``: verify the artifact and write the branch and the PR; ``publish.json`` says what was done. The hooks are for
+    the tests (two clients over one fake, a clone of a local origin)."""
+    token, app = os.environ.get("GITHUB_TOKEN"), os.environ.get("SCA_APP_TOKEN")
+    if read is None and not token or write is None and not app and not args.dry_run:
+        print("failed: set GITHUB_TOKEN (reads) and SCA_APP_TOKEN (writes)", file=sys.stderr)
+        return 2
+    if not args.repo:
+        print("failed: no repo, give --repo or set GITHUB_REPOSITORY", file=sys.stderr)
+        return 2
+    url = f"https://github.com/{args.repo}.git"
+    out = publish.run(publish.Publish(read or GitHub(token), write or GitHub(app or ""), args.repo, args.artifact_dir, Identity(args.app_slug, args.app_user_id),
+                                      args.output, args.line, clone=clone or (lambda dest: publish.PublishGit.clone(url, dest, token)), sleep=sleep,
+                                      dev_branch=args.dev_branch, dry_run=args.dry_run, policy=args.policy, registry=registry or Registry(),
+                                      min_age_days=args.min_release_age_days, now=now or datetime.now(UTC)))
+    print(f"{out['line']}	{', '.join(out['codes']) or 'none'}	branch={out['branch']['action']} pr={out['pr']['action']}"
+          f"{' refusal=' + out['refusal']['rule'] if out['refusal'] else ''}{' error=' + out['error'] if out['error'] else ''}")
+    return publish.exit_code(out)
+
+
 def summary_rows(paths: Sequence[Path]) -> list[dict]:
     """The ``backport.json`` documents under ``paths`` (files or directories); the entries of an ``evaluate.json`` stand in for lines that
     ended in the evaluation and have no ``backport.json``."""
@@ -182,6 +219,8 @@ def main(argv: Sequence[str] | None = None, prog: str = "sca backport") -> int:
             add_evaluate_arguments(job_parser)
         elif name == "run":
             add_run_arguments(job_parser)
+        elif name == "publish":
+            add_publish_arguments(job_parser)
         elif name == "summary":
             job_parser.add_argument("paths", nargs="+", type=Path, help="backport.json or evaluate.json files, or directories of them")
     args = parser.parse_args(argv)
@@ -189,7 +228,6 @@ def main(argv: Sequence[str] | None = None, prog: str = "sca backport") -> int:
         return run_evaluate(args)
     if args.job == "run":
         return run_job(args)
-    if args.job == "summary":
-        return run_summary(args)
-    print(f"{prog} {args.job}: not implemented yet", file=sys.stderr)
-    return 1
+    if args.job == "publish":
+        return publish_job(args)
+    return run_summary(args)

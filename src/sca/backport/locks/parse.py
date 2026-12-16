@@ -45,7 +45,7 @@ class Lock:
 
     @property
     def entries_without_integrity(self) -> int:
-        return sum(1 for e in self.entries if e.integrity is None and e.host != "workspace")
+        return sum(1 for e in self.entries if e.integrity is None and not e.host.startswith("workspace"))
 
 
 HOSTNAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\Z")
@@ -69,6 +69,14 @@ def host(url: str | None) -> str:
     return name if HOSTNAME.match(name) else "url:" + url
 
 
+def link_host(resolved: object) -> str:
+    """The host class of an npm ``link: true`` entry: a relative target without ``..``, backslash, drive or control character stays inside
+    the repo root (``workspace:<target>``); any other target is a ``file:`` source."""
+    r = resolved if isinstance(resolved, str) else ""
+    inside = r and not r.startswith("/") and ".." not in r.split("/") and ":" not in r and not any(c == "\\" or ord(c) < 32 for c in r)
+    return f"workspace:{r}" if inside else f"file:{r}"
+
+
 def npm(text: str) -> Lock:
     data = json.loads(text)
     version = data.get("lockfileVersion")
@@ -81,7 +89,9 @@ def npm(text: str) -> Lock:
     for path, v in packages.items():
         if not path:  # the root project
             continue
-        if v.get("link") or "node_modules/" not in path:  # a workspace symlink or directory
+        if v.get("link"):  # a symlink: ``workspace:<target>`` while the target stays inside the repo root, else a ``file:`` source
+            out.append(Entry(v.get("name") or path.rsplit("node_modules/", 1)[-1], v.get("version"), None, link_host(v.get("resolved"))))
+        elif "node_modules/" not in path:  # a workspace directory
             out.append(Entry(v.get("name") or path.rsplit("node_modules/", 1)[-1], v.get("version"), None, "workspace"))
         else:  # "name" is the alias target
             out.append(Entry(v.get("name") or path.rsplit("node_modules/", 1)[-1], v.get("version"), v.get("integrity"), host(v.get("resolved"))))
@@ -152,6 +162,8 @@ def parse(path: str, text: str) -> Lock:
 def new_sources(head: Lock, base: Lock, dev: Lock, allowed: tuple[str, ...] | list[str], before: Lock | None = None) -> list[Entry]:
     """Entries ``head`` adds or changes against ``before`` (the commit's parent; ``None``: all of them) that are known in neither the
     Base nor the Dev lockfile and whose host is not ``default``, ``workspace`` or allowed (5.5 rule 6). Known = the same key
-    ``(name, version, integrity)`` from the same host: an entry without integrity, or an alias, cannot move to another host unseen."""
-    known = {(e.key, e.host) for lock in (base, dev, before) if lock for e in lock.entries}
-    return [e for e in head.entries if (e.key, e.host) not in known and e.host not in ("default", "workspace", *allowed)]
+    ``(name, version, integrity)`` from the same host: an entry without integrity, or an alias, cannot move to another host unseen. An npm
+    link (``workspace:<target>``) is exempt only as the same link of Base or Dev (a new link is a new source)."""
+    seen = lambda *locks: {(e.key, e.host) for lock in locks if lock for e in lock.entries}
+    known, linked = seen(base, dev, before), seen(base, dev)
+    return [e for e in head.entries if (e.key, e.host) not in (linked if e.host.startswith("workspace:") else known) and e.host not in ("default", "workspace", *allowed)]

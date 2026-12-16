@@ -4,7 +4,7 @@ from email.utils import formatdate
 
 import pytest
 from fakes import FakeGitHub
-from sca.backport.ghapi import BACKOFF, RETRIES, GitHub, GitHubError, Response, wait_of
+from sca.backport.ghapi import BACKOFF, MAX_WAIT, RETRIES, GitHub, GitHubError, Response, wait_of
 
 REPO = "repos/example/repo"
 
@@ -130,3 +130,21 @@ def test_a_redirect_is_followed_without_the_token():
     api, _ = client(fake)
     assert api.send("GET", f"https://api.github.com/{REPO}/actions/artifacts/5000/zip").body.startswith(b"PK")
     assert fake.signed_headers == [{}]
+
+
+@pytest.mark.parametrize("header", [{"retry-after": "100000"}, {"x-ratelimit-reset": str(time.time() + 100000)}])
+def test_a_wait_above_the_cap_is_not_taken_and_the_call_fails(header):
+    fake = FakeGitHub()
+    fake.inject("rulesets", (429, header))
+    api, sleeps = client(fake)
+    with pytest.raises(GitHubError) as error:
+        api.get(f"{REPO}/rulesets")
+    assert error.value.status == 429 and sleeps == [] and len(fake.calls) == 1
+
+
+def test_a_wait_at_the_cap_is_taken():
+    fake = FakeGitHub()
+    fake.rulesets = [{"id": 1}]
+    fake.inject("rulesets", (429, {"retry-after": str(MAX_WAIT)}))
+    api, sleeps = client(fake)
+    assert api.get(f"{REPO}/rulesets") == [{"id": 1}] and sleeps == [float(MAX_WAIT)]

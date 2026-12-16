@@ -59,7 +59,8 @@ class World:
         number = len(self.fake.prs) + 1
         self.fake.prs.append({"number": number, "state": state, "body": body, "labels": [{"name": n} for n in labels],
                               "merged_at": "2026-12-01T00:00:00Z" if merged else None, "merge_commit_sha": merge_sha,
-                              "head": {"ref": f"sca-backport/release-{line}", "sha": head or self.fake.refs.get(f"heads/sca-backport/release-{line}")},
+                              "head": {"ref": f"sca-backport/release-{line}", "sha": head or self.fake.refs.get(f"heads/sca-backport/release-{line}"),
+                                       "repo": {"full_name": self.fake.repo}},
                               "base": {"ref": f"release-{line}"}})
 
     def run(self, policy="", **kwargs):

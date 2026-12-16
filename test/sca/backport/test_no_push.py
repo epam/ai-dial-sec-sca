@@ -1,0 +1,74 @@
+"""No ``git push`` anywhere: the engine's only write path is the GitHub API. A grep over ``src/**/*.py`` and the ``action.yml`` files for a git
+write command in a git command position, and a run of ``publish`` whose scratch clone has no usable remote."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+from sim import APP, READ, REPO, Sim, allowed
+
+from sca.backport import cli
+from sca.backport.ghapi import GitHub
+from sca.backport.publish import PublishGit
+
+ROOT = Path(__file__).resolve().parents[3]
+WRITES = ("push", "send-pack", "receive-pack", "remote-ext")
+# A git write command: ``git ... push`` on one line, or the command as a quoted argument of a ``git`` call list (``["git", "push"]``, ``g.raw("push")``).
+POSITION = re.compile(rf"""\bgit\b[^\n]*?[\s"'](?:{"|".join(WRITES)})\b|[\[(,]\s*["'](?:{"|".join(WRITES)})["']""")
+# word -> reason: a git write word that may appear in a git command position (nothing does today; the reason is the price of adding one)
+ALLOWED: dict[str, str] = {}
+
+
+def hits(root: Path) -> list[str]:
+    files = [*root.joinpath("src").rglob("*.py"), *root.joinpath("actions").rglob("action.yml"), *root.joinpath("gitlab").rglob("*.yml")]
+    return [f"{f.relative_to(root)}:{n}: {line.strip()[:100]}" for f in files for n, line in enumerate(f.read_text("utf-8").splitlines(), 1)
+            if (m := POSITION.search(line)) and not any(w in m.group(0) for w in ALLOWED)]
+
+
+def test_no_git_write_command_in_src_or_the_action_files():
+    assert hits(ROOT) == []
+
+
+@pytest.mark.parametrize("line", ['git push origin x', 'run: git -C d push --force', 'g.raw("push", "origin")', 'subprocess.run(["git", "push"])', 'g.raw("send-pack", url)',
+                                  "git -c a=b receive-pack"])
+def test_the_grep_sees_a_write_in_a_git_command_position(line, tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "x.py").write_text(line + "\n")
+    assert len(hits(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("line", ['"""push the button"""', "# the push of a lever", 'name = "pushover"', "git fetch origin main", 'x = ["pull", "fetch"]'])
+def test_the_grep_leaves_prose_and_reads_alone(line, tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "x.py").write_text(line + "\n")
+    assert hits(tmp_path) == []
+
+
+def test_publish_with_a_scratch_clone_that_cannot_write_to_its_remote_succeeds(tmp_path):
+    (tmp_path / "a").mkdir()
+    w = Sim(tmp_path / "a")
+    w.dev("4.17.21")
+    w.run()
+    before = w.origin.git("for-each-ref", "--format=%(refname) %(objectname)")
+    gone = tmp_path / "no" / "remote"  # a path that fails on any access: a push (or a fetch) would fail
+
+    def clone(dest):
+        g = PublishGit.clone(str(w.origin.path), dest)
+        for key in ("url", "pushurl"):
+            g.raw("config", f"remote.origin.{key}", str(gone))
+        return g
+
+    calls = len(w.fake.calls)
+    out = tmp_path / "publish.json"
+    args = argparse.Namespace(artifact_dir=w.out, repo=REPO, app_slug="app", app_user_id=42, dev_branch="development", dry_run=False, policy=None, output=out,
+                              line="1.2", min_release_age_days=3)
+    assert cli.publish_job(args, GitHub(READ, w.fake, sleep=lambda s: None), GitHub(APP, w.fake, sleep=lambda s: None), clone, sleep=lambda s: None,
+                           registry=w.registry, now=w.now) == 0
+    allowed(w.fake, calls)
+    assert w.fake.refs["heads/sca-backport/release-1.2"] and len(w.fake.prs) == 1 and not gone.exists()
+    assert w.origin.git("for-each-ref", "--format=%(refname) %(objectname)") == before  # the local origin was never written
+    assert subprocess.run(["git", "push", str(gone), "HEAD"], cwd=w.origin.path, capture_output=True).returncode != 0  # the path really fails on write

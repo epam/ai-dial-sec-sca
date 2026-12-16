@@ -22,10 +22,10 @@ def hosts(parsed):
 def test_npm_v3_matches_the_ro1_parser():
     parsed = lock("npm-v3.json")
     assert (parsed.fmt, parsed.version, len(parsed.entries), parsed.entries_without_integrity) == ("npm", "3", 16, 2)
-    assert hosts(parsed) == {"registry.npmjs.org": 11, "workspace": 2, "default": 1, "git:git+ssh://git@github.com/x/pwn.git": 1, "evil.example.com": 1}
+    assert hosts(parsed) == {"registry.npmjs.org": 11, "workspace": 1, "workspace:libs/lib": 1, "default": 1, "git:git+ssh://git@github.com/x/pwn.git": 1, "evil.example.com": 1}
     by = {e.name: e for e in parsed.entries}
     assert by["real-pkg"] == Entry("real-pkg", "1.0.0", "sha512-x", "registry.npmjs.org")  # an alias is the real package
-    assert by["@scope/lib"].host == "workspace" and by["nointeg"].host == "default" and by["evil"].host == "evil.example.com"
+    assert {e.host for e in parsed.entries if e.name == "@scope/lib"} == {"workspace", "workspace:libs/lib"} and by["nointeg"].host == "default" and by["evil"].host == "evil.example.com"
 
 
 def test_npm_other_lock_versions_are_unsupported():
@@ -63,11 +63,12 @@ def test_new_sources_ignore_known_allowed_default_and_workspace_entries():
     npm = lock("npm-v3.json")
     assert new_sources(npm, npm, parse("package-lock.json", ""), ALLOWED) == []  # head == Base: nothing is new
     empty = parse("package-lock.json", "")
-    assert sorted(e.name for e in new_sources(npm, empty, empty, ALLOWED)) == ["evil", "pwn"]
+    assert sorted(e.name for e in new_sources(npm, empty, empty, ALLOWED)) == ["@scope/lib", "evil", "pwn"]  # a link that Base and Dev lack is new
     dev = parse("package-lock.json", (DATA / "npm-v3.json").read_text("utf-8"))
     assert new_sources(npm, empty, dev, ALLOWED) == []  # the same entries in Dev
-    assert [e.name for e in new_sources(npm, empty, empty, (*ALLOWED, "evil.example.com"), before=None)] == ["pwn"]
-    assert new_sources(npm, empty, empty, ALLOWED, before=npm) == []  # unchanged against the commit's parent
+    assert [e.name for e in new_sources(npm, empty, empty, (*ALLOWED, "evil.example.com"), before=None)] == ["@scope/lib", "pwn"]
+    assert [e.name for e in new_sources(npm, empty, empty, ALLOWED, before=npm)] == ["@scope/lib"]  # a link is known from Base or Dev only, not from the parent
+    assert [e.name for e in new_sources(npm, empty, dev, ALLOWED, before=empty)] == []
     assert sorted(e.name for e in new_sources(lock("poetry-2.lock", "poetry.lock"), parse("poetry.lock", ""), parse("poetry.lock", ""), ALLOWED)) == ["model", "torch"]
 
 
@@ -141,3 +142,13 @@ def test_a_lock_over_the_size_cap_is_refused_before_parsing(monkeypatch):
     monkeypatch.setattr(parser, "MAX_LOCK_BYTES", 10)
     with pytest.raises(LockError, match="larger than"):
         parse("uv.lock", "version = 1\n" * 2)
+
+
+@pytest.mark.parametrize(("resolved", "want"), [
+    ("libs/lib", "workspace:libs/lib"), ("../x", "file:../x"), ("a/../../x", "file:a/../../x"), ("/etc", "file:/etc"), ("C:/x", "file:C:/x"),
+    ("a\\b", "file:a\\b"), ("a\nb", "file:a\nb"), (None, "file:"), ("", "file:"), (5, "file:"),
+])
+def test_an_npm_link_is_a_workspace_only_inside_the_repo_root(resolved, want):
+    text = json.dumps({"lockfileVersion": 3, "packages": {"": {}, "node_modules/l": {"resolved": resolved, "link": True}}})
+    (entry,) = parse("package-lock.json", text).entries
+    assert entry.host == want
