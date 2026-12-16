@@ -82,6 +82,9 @@ class FakeGitHub:
         self.signing = False
         self.signatures = 0
         self.repository_id = "R_fake"
+        self.logins: dict[str, str] = {}  # token -> the login GitHub shows as the author of a comment (default: the token)
+        self.comment_logins: dict[int, list[str]] = {}
+        self.ref_updates: list[dict] = []  # the ``refUpdates`` of every ``updateRefs`` that went through
 
     def before(self, match: str, action: Callable[[], None]) -> None:
         self.hooks.append((match, action))
@@ -155,7 +158,11 @@ class FakeGitHub:
             return self.make_commit(payload)
         if method == "POST" and (m := re.fullmatch(r"issues/(\d+)/comments", path)):
             self.comments.setdefault(int(m[1]), []).append(payload["body"])
+            self.comment_logins.setdefault(int(m[1]), []).append(self.logins.get(self.tokens[-1], self.tokens[-1]))
             return reply({"id": sum(map(len, self.comments.values())), "body": payload["body"]}, 201)
+        if method == "GET" and (m := re.fullmatch(r"issues/(\d+)/comments", path)):
+            n = int(m[1])
+            return paged([{"id": i + 1, "body": b, "user": {"login": login}} for i, (b, login) in enumerate(zip(self.comments.get(n, []), self.comment_logins.get(n, [])))], query, url)
         if method == "GET" and (m := re.fullmatch(r"git/trees/([0-9a-f]+)", path)):
             if m[1] in self.trees:
                 files = self.flatten(m[1]) if query.get("recursive") else {n: (mode, s) for mode, n, s in self.trees[m[1]]}
@@ -213,8 +220,9 @@ class FakeGitHub:
                 message = f"A pull request already exists for {self.repo.split('/')[0]}:{payload['head']}."
                 return reply({"message": "Validation Failed", "errors": [{"resource": "PullRequest", "code": "custom", "message": message}]}, 422)
             pr = {"number": len(self.prs) + 1, "state": "open", "draft": payload.get("draft", False),
-                  "title": payload["title"], "body": payload.get("body", ""),
-                  "head": {"ref": payload["head"]}, "base": {"ref": payload["base"]}}
+                  "title": payload["title"], "body": payload.get("body", ""), "labels": [], "merged_at": None, "merge_commit_sha": None,
+                  "html_url": f"https://github.com/{self.repo}/pull/{len(self.prs) + 1}",
+                  "head": {"ref": payload["head"], "sha": self.refs.get(f"heads/{payload['head']}")}, "base": {"ref": payload["base"]}}
             self.prs.append(pr)
             return reply(pr, 201)
         if method == "GET" and (m := re.fullmatch(r"pulls/(\d+)", path)):
@@ -224,14 +232,15 @@ class FakeGitHub:
             pr.update(payload)
             return reply(pr)
         if method == "POST" and (m := re.fullmatch(r"issues/(\d+)/labels", path)):
-            self.labels.setdefault(int(m[1]), []).extend(payload["labels"])
+            labels = self.issue_labels(int(m[1]))
+            self.set_labels(int(m[1]), [*labels, *(x for x in payload["labels"] if x not in labels)])
             return reply([{"name": name} for name in self.labels[int(m[1])]])
         if method == "DELETE" and (m := re.fullmatch(r"issues/(\d+)/labels/(.+)", path)):
-            labels = self.labels.get(int(m[1]), [])
+            labels = self.issue_labels(int(m[1]))
             if (name := unquote(m[2])) not in labels:
                 return reply({"message": "Label does not exist"}, 404)
-            labels.remove(name)
-            return reply([{"name": label} for label in labels])
+            self.set_labels(int(m[1]), [x for x in labels if x != name])
+            return reply([{"name": label} for label in self.labels[int(m[1])]])
         if method == "GET" and (m := re.fullmatch(r"commits/([0-9a-f]+)/check-runs", path)):
             return paged(self.check_runs.get(m[1], []), query, url, "check_runs")
         if method == "GET" and (m := re.fullmatch(r"commits/([0-9a-f]+)/statuses", path)):
@@ -241,6 +250,17 @@ class FakeGitHub:
         if method == "GET" and path == "actions/artifacts":
             return paged(self.artifacts, query, url, "artifacts")
         return missing()
+
+    def issue_labels(self, n: int) -> list[str]:
+        """The labels of issue ``n``: those of the PR of that number when there is one (``prs[n - 1]["labels"]``), else ``labels[n]``."""
+        if 0 < n <= len(self.prs):
+            self.labels[n] = [label["name"] for label in self.prs[n - 1].get("labels", [])]
+        return self.labels.setdefault(n, [])
+
+    def set_labels(self, n: int, names: list[str]) -> None:
+        self.labels[n] = names
+        if 0 < n <= len(self.prs):
+            self.prs[n - 1]["labels"] = [{"name": name} for name in names]
 
     def flatten(self, tree: str) -> dict[str, tuple[str, str]]:
         """Path -> (mode, id) of every file below ``tree``."""
@@ -338,6 +358,7 @@ class FakeGitHub:
                 return {"data": None, "errors": [{"path": ["updateRefs"], "message": f"Ref {name} is not a fast-forward"}]}
         for update in updates:
             self.refs[update["name"].removeprefix("refs/")] = update["afterOid"]
+        self.ref_updates += updates
         return {"data": {"updateRefs": {"clientMutationId": None}}}
 
 
