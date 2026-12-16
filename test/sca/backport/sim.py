@@ -190,7 +190,7 @@ class Sim:
         out = self.tmp / f"out{self.runs}"
         base = {"repo": REPO, "lines": None, "force": False, "dev_branch": "development", "scan_workflow": "sca-scan.yml", "scan_artifact": "sca-report",
                 "scan_max_age_hours": 48, "ci_stale_hours": 24, "app_slug": "app", "policy": None, "line": "1.2", "output_dir": out, "dry_run": False,
-                "min_release_age_days": 3, "trivy_version": "v0.0.0", "clone_url": None}
+                "min_release_age_days": 3, "trivy_version": "v0.0.0", "clone_url": None, "cache_dir": None}
         return argparse.Namespace(**{**base, **over})
 
     def trivy(self, tree: Path) -> dict:
@@ -225,13 +225,13 @@ class Sim:
         mirrored back into the local repo with the same ids, the PR head follows the branch. Returns ``publish.json``."""
         artifact = artifact or self.out
         assert doc is None or doc == json.loads((artifact / "backport.json").read_text())
-        out = self.tmp / f"publish{self.runs}.json"
+        out = self.tmp / f"publish{self.runs}"
         args = argparse.Namespace(**{"artifact_dir": artifact, "repo": REPO, "app_slug": "app", "app_user_id": 42, "dev_branch": "development", "dry_run": False,
-                                     "policy": None, "output": out, "line": "1.2", "min_release_age_days": 3, **over})
+                                     "policy": None, "output_dir": out, "line": "1.2", "min_release_age_days": 3, **over})
         calls = len(self.fake.calls)
         code = cli.publish_job(args, GitHub(READ, self.fake, sleep=lambda s: None), GitHub(APP, self.fake, sleep=lambda s: None),
                                lambda dest: PublishGit.clone(str(self.origin.path), dest), sleep=lambda s: None, registry=self.registry, now=self.now)
-        result = json.loads(out.read_text())
+        result = json.loads((out / "publish.json").read_text())
         check("backport-publish", result)
         assert code == (1 if "failed" in result["codes"] else 0)
         allowed(self.fake, calls)

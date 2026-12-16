@@ -31,8 +31,9 @@ def test_publish_documents_its_inputs_and_needs_both_tokens(capsys, monkeypatch,
     for name in ("GITHUB_TOKEN", "SCA_APP_TOKEN", "GH_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GITHUB_TOKEN", "read")
-    assert main(["backport", "publish", "--artifact-dir", str(tmp_path), "--repo", REPO, "--line", "1.2", "--app-slug", "app", "--app-user-id", "1"]) == 2
+    assert main(["backport", "publish", "--artifact-dir", str(tmp_path), "--repo", REPO, "--line", "1.2", "--app-slug", "app", "--app-user-id", "1", "--output-dir", str(tmp_path / "o")]) == 2
     assert "SCA_APP_TOKEN" in capsys.readouterr().err
+    assert json.loads((tmp_path / "o" / "outputs.json").read_text())["outputs"] == {"status": "failed", "pr-url": ""}
 
 
 def test_a_job_is_required(capsys):
@@ -90,7 +91,7 @@ def test_evaluate_writes_one_entry_per_line_and_nothing_to_github(tmp_path, caps
     w = World(lines=("1.3", "1.2"))
     w.fake.contents[".github/sca-backport.toml"] = f'enabled = true\nschedule = "{TODAY}"\n'
     args = argparse.Namespace(repo=REPO, lines=None, force=False, dev_branch="development", scan_workflow="sca-scan.yml",
-                              scan_artifact="sca-report", scan_max_age_hours=48, ci_stale_hours=24, policy=None, app_slug=None, output=tmp_path / "e.json")
+                              scan_artifact="sca-report", scan_max_age_hours=48, ci_stale_hours=24, policy=None, app_slug=None, output=tmp_path / "e.json", output_dir=tmp_path)
     assert run_evaluate(args, GitHub("t", w.fake), NOW) == 0
     document = json.loads((tmp_path / "e.json").read_text())
     assert [(e["line"], e["effect"], e["triggers"]) for e in document["lines"]] == [("1.3", "run", ["fixable"]), ("1.2", "run", ["fixable"])]
@@ -105,7 +106,7 @@ def test_evaluate_writes_one_entry_per_line_and_nothing_to_github(tmp_path, caps
 def args_for(tmp_path, **over):
     base = {"repo": REPO, "lines": None, "force": False, "dev_branch": "development", "scan_workflow": "sca-scan.yml",
             "scan_artifact": "sca-report", "scan_max_age_hours": 48, "ci_stale_hours": 24, "policy": None, "app_slug": None,
-            "output": tmp_path / "e.json"}
+            "output": tmp_path / "e.json", "output_dir": tmp_path}
     return argparse.Namespace(**{**base, **over})
 
 
@@ -133,8 +134,8 @@ def test_run_gives_the_solvers_only_the_gpr_variables_and_the_registry_the_base_
     for name, value in {"GPR_USERNAME": "u", "GPR_PASSWORD": "p", "NPM_TOKEN": "x", "BASE_REGISTRY_USER": "b", "BASE_REGISTRY_PASSWORD": "s", "GITHUB_TOKEN": "t"}.items():
         monkeypatch.setenv(name, value)
     seen = []
-    monkeypatch.setattr(cli.job, "execute", lambda j: seen.append(j) or {"triggers": [], "codes": ["noop"], "pr": {"action": "none"}, "branch": {"action": "noop"}, "lanes": {"deps": {"closed": []}}, "leftovers": []})
-    args = args_for(tmp_path, line="1.2", output_dir=tmp_path / "out", dry_run=False, min_release_age_days=3, trivy_version="v1", clone_url=None)
+    monkeypatch.setattr(cli.job, "execute", lambda j: seen.append(j) or {"triggers": [], "codes": ["noop"], "pr": {"action": "none"}, "branch": {"action": "noop"}, "lanes": {"deps": {"closed": []}}, "leftovers": [], "planned_writes": []})
+    args = args_for(tmp_path, line="1.2", output_dir=tmp_path / "out", dry_run=False, min_release_age_days=3, trivy_version="v1", clone_url=None, cache_dir=None)
     assert cli.run_job(args, GitHub("t", w.fake), NOW) == 0
     job = seen[0]
     assert job.locks.explicit == {"GPR_USERNAME": "u", "GPR_PASSWORD": "p"}
@@ -149,3 +150,133 @@ def test_a_backport_json_wins_over_an_evaluate_entry_whatever_the_order_of_the_f
     (tmp_path / "a-evaluate.json").write_text(json.dumps({"repo": "o/r", "lines": [{"line": "1.2", "code": "skip: no-trigger", "effect": "none", "triggers": [], "codes": []}]}))
     (tmp_path / "z-backport.json").write_text(json.dumps(doc))
     assert cli.summary_rows([tmp_path]) == [doc]
+
+
+def outputs_of(directory):
+    document = json.loads((directory / "outputs.json").read_text())
+    jsonschema.validate(document, schema("outputs.schema.json"))
+    return document["outputs"]
+
+
+def test_evaluate_writes_outputs_json_with_the_matrix_and_the_codes(tmp_path):
+    w = World(lines=("1.3", "1.2"))
+    w.fake.contents[".github/sca-backport.toml"] = f'enabled = true\nschedule = "{TODAY}"\n[lines."1.3".toolchain]\nnode = "20"\n'
+    out = tmp_path / "out"
+    assert run_evaluate(args_for(tmp_path, output=None, output_dir=out), GitHub("t", w.fake), NOW) == 0
+    outputs = outputs_of(out)
+    assert outputs["matrix"] == [{"line": "1.3", "toolchain": {"node": "20"}}, {"line": "1.2", "toolchain": {}}] and outputs["codes"] == {"1.3": "run", "1.2": "run"}
+    assert json.loads((out / "evaluate.json").read_text())["lines"][0]["toolchain"] == {"node": "20"}
+    w.fake.contents[".github/sca-backport.toml"] = "enabled = false"  # the kill switch: an empty matrix
+    run_evaluate(args_for(tmp_path, output=None, output_dir=out), GitHub("t", w.fake), NOW)
+    assert outputs_of(out) == {"matrix": [], "codes": {}}
+    w.fake.contents[".github/sca-backport.toml"] = "schedule = 5"  # a broken policy still leaves outputs
+    assert run_evaluate(args_for(tmp_path, output=None, output_dir=out), GitHub("t", w.fake), NOW) == 1
+    assert outputs_of(out) == {"matrix": [], "codes": {}}
+
+
+def tree_gh(files, truncated=False, broken=()):
+    """A GitHub client over a Base tree of ``files`` (path -> text): the tree with blob shas, ``git/blobs`` and ``contents``; a URL part in
+    ``broken`` answers 500. ``seen`` lists the calls."""
+    import base64
+    from sca.backport.ghapi import Response
+
+    seen = []
+
+    def transport(method, url, headers, body):
+        seen.append(url)
+        if any(b in url for b in broken):
+            return Response(500, b"{}", {})
+        data = lambda text: json.dumps({"content": base64.b64encode(text.encode()).decode(), "encoding": "base64"}).encode()
+        if "/git/trees/" in url:
+            return Response(200, json.dumps({"truncated": truncated, "tree": [{"path": p, "type": "blob", "sha": f"sha:{p}"} for p in files]}).encode(), {})
+        if "/git/blobs/sha:" in url:
+            return Response(200, data(files[url.split("/git/blobs/sha:")[1]]), {})
+        path = url.split("/contents/")[1].split("?")[0]
+        return Response(200, data(files[path]), {}) if path in files else Response(404, b"{}", {})
+
+    return GitHub("t", transport), seen
+
+
+TREE = {"web/package-lock.json": "{ not read }", "web/package.json": json.dumps({"engines": {"npm": ">=10"}}),
+        "api/poetry.lock": '# This file is automatically @generated by Poetry 2.1.3 and should not be changed by hand.\n[metadata]\nlock-version = "2.1"\ncontent-hash = "x"\n',
+        "api/b/poetry.lock": '# This file is automatically @generated by Poetry 1.8.3 and should not be changed by hand.\n[metadata]\nlock-version = "2.0"\ncontent-hash = "x"\n',
+        "tools/uv.lock": "version = 1\n", "README.md": ""}
+
+
+def test_the_toolchain_is_the_policy_over_what_the_base_tree_shows():
+    from sca.backport import evaluate
+    from sca.backport.policy import LinePolicy
+
+    gh, seen = tree_gh(TREE)
+    want = {"npm": "10", "poetry": "1", "uv": "latest"}  # one major per tool: the first path (api/b/ sorts before api/poetry.lock)
+    assert evaluate.toolchain(gh, REPO, "b" * 40, None) == want
+    assert not [u for u in seen if "package-lock" in u or "uv.lock" in u]  # an npm or uv lock is never downloaded
+    assert evaluate.toolchain(gh, REPO, "b" * 40, LinePolicy(toolchain={"python": "3.11", "node": "18"})) == {**want, "python": "3.11", "node": "18"}
+    assert evaluate.toolchain(gh, REPO, None, LinePolicy(toolchain={"java": "17"})) == {"java": "17"}
+
+
+@pytest.mark.parametrize(("kwargs"), [{"truncated": True}, {"broken": ("/git/trees/",)}, {"broken": ("/git/blobs/",)}, {"broken": ("/contents/",)}])
+def test_a_tree_or_read_github_cannot_give_leaves_the_detected_toolchain_empty(kwargs):
+    from sca.backport import evaluate
+    from sca.backport.policy import LinePolicy
+
+    gh, _ = tree_gh(TREE, **kwargs)
+    assert evaluate.toolchain(gh, REPO, "b" * 40, LinePolicy(toolchain={"java": "17"})) == {"java": "17"}
+
+
+def test_summary_reads_publish_json_and_is_red_on_a_failed_line(tmp_path, capsys):
+    from sca.backport import cli
+
+    (tmp_path / "evaluate.json").write_text(json.dumps({"repo": "o/r", "lines": [{"line": "1.2", "code": None, "effect": "run", "triggers": ["fixable"], "codes": []}]}))
+    publish_doc = {"schema": 1, "repo": "o/r", "line": "1.2", "codes": ["dry-run"], "writes": []}
+    (tmp_path / "publish.json").write_text(json.dumps(publish_doc))
+    (tmp_path / "annotations.json").write_text("[]")
+    args = argparse.Namespace(paths=[tmp_path], output_dir=tmp_path / "s")
+    assert cli.run_summary(args) == 0 and "dry-run" in capsys.readouterr().out and "dry-run" in (tmp_path / "s" / "summary.md").read_text()
+    (tmp_path / "publish.json").write_text(json.dumps({**publish_doc, "codes": ["failed"]}))
+    assert cli.run_summary(args) == 1
+
+
+def test_run_writes_go_and_status(tmp_path, monkeypatch):
+    from sca.backport import cli
+
+    w = World()
+    w.fake.contents[".github/sca-backport.toml"] = "enabled = true"
+    done = {"triggers": [], "codes": ["noop"], "pr": {"action": "none"}, "branch": {"action": "noop"}, "lanes": {"deps": {"closed": []}}, "leftovers": [], "planned_writes": []}
+    out = tmp_path / "out"
+    args = args_for(tmp_path, line="1.2", output_dir=out, dry_run=False, min_release_age_days=3, trivy_version="v1", clone_url=None, cache_dir=None)
+    for doc, code, want in ((done, 0, {"go": "false", "status": "ok"}), ({**done, "planned_writes": [{"op": "close-pr"}]}, 0, {"go": "true", "status": "ok"}),
+                            ({**done, "codes": ["failed"]}, 1, {"go": "false", "status": "failed"})):
+        monkeypatch.setattr(cli.job, "execute", lambda j, doc=doc: doc)
+        assert cli.run_job(args, GitHub("t", w.fake), NOW) == code and outputs_of(out) == want
+    w.fake.contents[".github/sca-backport.toml"] = ""  # not opted in
+    assert cli.run_job(args, GitHub("t", w.fake), NOW) == 0 and outputs_of(out) == {"go": "false", "status": "ok"}
+
+
+def test_run_passes_the_cache_dir_to_every_trivy_call(tmp_path, monkeypatch):
+    import types
+
+    from sca.backport import cli, image, ownscan
+
+    w = World()
+    w.fake.contents[".github/sca-backport.toml"] = "enabled = true"
+    seen, envs = [], []
+    monkeypatch.setattr(cli.job, "execute", lambda j: seen.append(j) or {"triggers": [], "codes": ["noop"], "pr": {"action": "none"}, "branch": {"action": "noop"},
+                                                                         "lanes": {"deps": {"closed": []}}, "leftovers": [], "planned_writes": []})
+    cache = tmp_path / "cache"
+    args = args_for(tmp_path, line="1.2", output_dir=tmp_path / "out", dry_run=False, min_release_age_days=3, trivy_version="v1", clone_url=None, cache_dir=cache)
+    assert cli.run_job(args, GitHub("t", w.fake), NOW) == 0
+    assert seen[0].scan_image.keywords["cache_dir"] == cache
+    import sca.trivy as trivy_module
+
+    def fake_trivy(cmd, env, cwd=None, capture=False):
+        if "--output" in cmd:
+            envs.append(env)
+            open(cmd[cmd.index("--output") + 1], "w").write("{}")
+        return types.SimpleNamespace(returncode=0, stdout="Version: 1", stderr="")
+
+    monkeypatch.setattr(trivy_module, "trivy", fake_trivy)
+    monkeypatch.setattr(ownscan, "trivy", fake_trivy)
+    image.trivy_scan("x", cache_dir=cache)
+    ownscan.trivy_runner(cache, version="v1")(tmp_path)
+    assert [e["TRIVY_CACHE_DIR"] for e in envs if "TRIVY_CACHE_DIR" in e] == [str(cache.resolve())] * 2

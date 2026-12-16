@@ -84,6 +84,7 @@ class PublishGit(Git):
                      auth=True, cwd=Path(path).parent)
         if done.returncode:
             raise InfraError(f"git clone failed: {done.stderr.decode('utf-8', 'replace')[-300:]}")
+        gitrepo.neutral_attributes(path)
         return g
 
 
@@ -282,8 +283,10 @@ def run(p: Publish) -> dict:
 
 
 def proceed(p: Publish, doc: Mapping, pol: policy.Policy, ops: list[str], tip: str) -> dict:
-    """Dry run, the reads of step 2, then the window-exit close or the bundle path."""
-    if p.dry_run or pol.dry_run:  # only the policy and the flag decide, never ``doc.dry_run``
+    """Verification, dry run, the reads of step 2, then the window-exit close or the bundle path."""
+    if p.dry_run or pol.dry_run:  # only the policy and the flag decide, never ``doc.dry_run``; verify is read-only, a refusal is a refusal
+        with tempfile.TemporaryDirectory(prefix="sca-publish-", ignore_cleanup_errors=True) as tmp:
+            check_bundle(p, doc, pol, Path(tmp))
         return finish(p, doc, ["dry-run"], writes=doc["planned_writes"])
     if not ops:
         return finish(p, doc)
@@ -360,20 +363,25 @@ def close_pr(p: Publish, doc: Mapping, pol: policy.Policy) -> dict:
     return finish(p, doc)
 
 
+def check_bundle(p: Publish, doc: Mapping, pol: policy.Policy, tmp: Path) -> tuple[Git | None, Verified | None]:
+    """The scratch clone and the verification of the bundle (10.1), when the artifact has one; reads only."""
+    if not (p.artifact / job.BUNDLE).is_file():
+        return None, None
+    if p.clone is None:
+        bad("no scratch clone to verify the bundle in")
+    g = p.clone(tmp / "repo")
+    base, dev = doc["base"]["sha"], doc["dev"]["sha"]
+    g.have(base, dev)
+    tip = bundle.unpack(g, p.artifact / job.BUNDLE, base, dev_sha=dev)
+    return g, verify.verify(g, doc, verify.read(g, base, tip), dev_sha=dev, policy=pol, age=hygiene.Age(p.registry, p.min_age_days, p.now), app=p.app)
+
+
 def publish_bundle(p: Publish, doc: Mapping, pol: policy.Policy, ops: list[str], repo_id: str | None) -> dict:
     """Steps 4 to 7: verify the bundle (when there is one), read the PR and re-render its body, decide and write the branch, write the PR. Every
     read and check comes before the first write. An open PR labelled ``state.HOLD`` gets no branch write, whatever the plan says (10.3)."""
     codes = []
     with tempfile.TemporaryDirectory(prefix="sca-publish-", ignore_cleanup_errors=True) as tmp:
-        g, verified = None, None
-        if (p.artifact / job.BUNDLE).is_file():
-            if p.clone is None:
-                bad("no scratch clone to verify the bundle in")
-            g = p.clone(Path(tmp) / "repo")
-            base, dev = doc["base"]["sha"], doc["dev"]["sha"]
-            g.have(base, dev)
-            tip = bundle.unpack(g, p.artifact / job.BUNDLE, base, dev_sha=dev)
-            verified = verify.verify(g, doc, verify.read(g, base, tip), dev_sha=dev, policy=pol, age=hygiene.Age(p.registry, p.min_age_days, p.now), app=p.app)
+        g, verified = check_bundle(p, doc, pol, Path(tmp))
         raw = target(p, doc, ops)
         body = rendered(p, doc, raw) if PR_OPS & set(ops) else None
         if doc["pr"]["label"] not in (None, job.label("critical"), job.label("routine")):

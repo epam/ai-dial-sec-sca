@@ -21,7 +21,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install pytest
-        run: python -m pip install -e . pytest jsonschema
+        run: python -m pip install -e . pytest jsonschema pyyaml
       - name: Run tests
         run: python -m pytest test/sca
 
@@ -42,6 +42,44 @@ jobs:
           osv-scanner --version
           oras version
           crane version
+
+  tools-tests:
+    # the tests that run the real package managers and Trivy (markers needs_pm, needs_trivy); a skip fails the job, so a missing tool
+    # or an unreachable registry cannot pass for green
+    runs-on: ubuntu-24.04
+    env:
+      SCA_TEST_NO_SKIP: "1"
+      PYTHON_KEYRING_BACKEND: keyring.backends.null.Keyring
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+      - name: Install the package managers
+        run: |
+          npm install -g npm@10
+          # Poetry 1 and 2 in a venv each: the tests look the major up in the directory named by SCA_TEST_POETRY_1 / _2
+          for major in 1 2; do
+            python -m venv "$RUNNER_TEMP/poetry$major"
+            if [ "$major" = 1 ]; then spec="poetry==1.8.*"; else spec="poetry==2.*"; fi
+            "$RUNNER_TEMP/poetry$major/bin/pip" install -q "$spec"
+            echo "SCA_TEST_POETRY_$major=$RUNNER_TEMP/poetry$major/bin" >> "$GITHUB_ENV"
+          done
+          pipx install uv
+      - name: Install Trivy
+        uses: ./actions/sca_tools
+        with:
+          tools: trivy
+      - name: Install pytest
+        run: python -m pip install -e . pytest jsonschema
+      - name: Run the tool tests
+        run: python -m pytest test/sca -rs -m "needs_pm or needs_trivy"
 
   query-osv-install:
     # runs the install steps of sca_query_osv as a caller uses them (no targets: nothing is scanned)

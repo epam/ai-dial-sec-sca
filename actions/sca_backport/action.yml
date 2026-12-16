@@ -1,0 +1,329 @@
+name: Security backport (read side)
+description: Evaluate the release lines of a repo (evaluate), build the backport of one line without writing to GitHub (run), or print the table of all lines (summary). Holds no write credential; the write side is sca_backport_publish
+
+inputs:
+  command:
+    description: evaluate, run or summary
+    required: true
+  lines:
+    description: Comma list of X.Y that narrows the window (evaluate, run)
+    default: ""
+  line:
+    description: The release line X.Y to build (run)
+    default: ""
+  force:
+    description: "true: on-demand, act at once (evaluate, run)"
+    default: "false"
+  dry-run:
+    description: "true: compute everything, write nothing to GitHub (run); the policy can also turn it on"
+    default: "false"
+  dev-branch:
+    description: The development branch
+    default: development
+  scan-workflow:
+    description: Workflow file of the SCA scan whose artifact holds the findings
+    default: sca-scan.yml
+  scan-artifact:
+    description: Name of the scan artifact
+    default: sca-report
+  scan-max-age-hours:
+    description: Age of the scan artifact after which the own scan is used
+    default: "48"
+  ci-stale-hours:
+    description: Age after which a CI result counts as stale
+    default: "24"
+  min-release-age-days:
+    description: Minimum age of a released version for a bump (run)
+    default: "3"
+  trivy-version:
+    description: Trivy version (release tag); empty means the version pinned in the engine
+    default: ""
+  trivy-sha256:
+    description: sha256 of the Trivy release archive for this runner's architecture; needed only for a trivy-version without a pinned value in the engine
+    default: ""
+  trivy-db-repository:
+    description: Trivy vulnerability DB repositories (comma-separated, tried in order); empty means the engine default (run)
+    default: ""
+  trivy-java-db-repository:
+    description: Trivy Java DB repositories (comma-separated, tried in order); empty means the engine default (run)
+    default: ""
+  app-slug:
+    description: Slug of the GitHub App whose commits are the backport's own (login <slug>[bot])
+    default: ""
+  toolchain:
+    description: "JSON object {node, npm, poetry, uv, python, java} of the line, from the evaluate matrix (run): installed before the build"
+    default: "{}"
+  output-dir:
+    description: Directory for the files the command writes (outputs.json, evaluate.json, backport.json, summary.md ...)
+    default: ${{ runner.temp }}/sca-backport-out
+  paths:
+    description: Whitespace separated files or directories with evaluate.json, backport.json and publish.json files (summary)
+    default: ""
+  gpr-username:
+    description: User for GitHub Packages Maven repositories (run only)
+    default: ""
+  gpr-password:
+    description: Token for GitHub Packages Maven repositories (run only)
+    default: ""
+  base-registry-user:
+    description: User of the private base image registry of the policy (evaluate, run)
+    default: ""
+  base-registry-password:
+    description: Password of the private base image registry of the policy (evaluate, run)
+    default: ""
+  token:
+    description: Token for the reads and the clone; read permissions are enough
+    default: ${{ github.token }}
+
+outputs:
+  matrix:
+    description: "evaluate: JSON list of {line, toolchain} of the lines that go on to run"
+    value: ${{ steps.evaluate.outputs.matrix }}
+  codes:
+    description: "evaluate: JSON object line -> code or effect"
+    value: ${{ steps.evaluate.outputs.codes }}
+  go:
+    description: "run: true when publish has work"
+    value: ${{ steps.run.outputs.go }}
+  status:
+    description: "run: ok or failed"
+    value: ${{ steps.run.outputs.status }}
+
+runs:
+  using: "composite"
+  steps:
+    # the engine runs on this Python; the Python of the toolchain (below) may come later on PATH and must not replace it
+    - name: Set up Python for the engine
+      id: engine-python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.12"
+    # A composite action cannot use a sibling action by a relative path, so the commands of sca_tools are run directly
+    - name: Resolve the tools cache key
+      id: tools-key
+      if: inputs.command == 'run'
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}/../../src
+        PYTHON: ${{ steps.engine-python.outputs.python-path }}
+        TRIVY_VERSION: ${{ inputs.trivy-version }}
+        TRIVY_SHA256: ${{ inputs.trivy-sha256 }}
+        TOOLS_DIR: ${{ runner.temp }}/sca-tools
+        OUT: ${{ runner.temp }}/sca-tools-key-out
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        rm -rf "$OUT"
+        args=(--tools trivy,crane --dir "$TOOLS_DIR" --output-dir "$OUT")
+        if [ -n "$TRIVY_VERSION" ]; then
+          args+=(--trivy-version "$TRIVY_VERSION")
+        fi
+        if [ -n "$TRIVY_SHA256" ]; then
+          args+=(--trivy-sha256 "$TRIVY_SHA256")
+        fi
+        rc=0
+        "$PYTHON" -P -m sca tools key "${args[@]}" || rc=$?
+        "$PYTHON" "$ACTION_PATH/../_github/github_adapter.py" render "$OUT"
+        exit $rc
+    - name: Cache the tools
+      if: inputs.command == 'run'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.tools-key.outputs.downloads }}
+        key: ${{ steps.tools-key.outputs.key }}
+    - name: Install Trivy and crane
+      id: tools
+      if: inputs.command == 'run'
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}/../../src
+        PYTHON: ${{ steps.engine-python.outputs.python-path }}
+        TRIVY_VERSION: ${{ inputs.trivy-version }}
+        TRIVY_SHA256: ${{ inputs.trivy-sha256 }}
+        TOOLS_DIR: ${{ runner.temp }}/sca-tools
+        OUT: ${{ runner.temp }}/sca-tools-out
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        rm -rf "$OUT"
+        args=(--tools trivy,crane --dir "$TOOLS_DIR" --output-dir "$OUT")
+        if [ -n "$TRIVY_VERSION" ]; then
+          args+=(--trivy-version "$TRIVY_VERSION")
+        fi
+        if [ -n "$TRIVY_SHA256" ]; then
+          args+=(--trivy-sha256 "$TRIVY_SHA256")
+        fi
+        rc=0
+        "$PYTHON" -P -m sca tools install "${args[@]}" || rc=$?
+        "$PYTHON" "$ACTION_PATH/../_github/github_adapter.py" render "$OUT"
+        exit $rc
+    - name: Add the tools to PATH
+      if: inputs.command == 'run'
+      shell: bash
+      env:
+        PYTHON: ${{ steps.engine-python.outputs.python-path }}
+        BIN_DIR: ${{ steps.tools.outputs.dir }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: '"$PYTHON" "$ACTION_PATH/../_github/github_adapter.py" path "$BIN_DIR"'
+    # One snapshot of the Trivy databases for the whole run (own scan, prediction, images): the scan profile of the engine never
+    # downloads them itself. As in sca_db, inlined
+    - name: Download the Trivy databases
+      id: db
+      if: inputs.command == 'run'
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}/../../src
+        PYTHON: ${{ steps.engine-python.outputs.python-path }}
+        CACHE_DIR: ${{ runner.temp }}/trivy-cache
+        TRIVY_DB_REPOSITORY: ${{ inputs.trivy-db-repository }}
+        TRIVY_JAVA_DB_REPOSITORY: ${{ inputs.trivy-java-db-repository }}
+        OUT: ${{ runner.temp }}/sca-db-out
+        ACTION_PATH: ${{ github.action_path }}
+        TMPDIR: ${{ runner.temp }}/sca-tmp
+      run: |
+        mkdir -p "$TMPDIR"
+        rm -rf "$OUT"
+        rc=0
+        "$PYTHON" -P -m sca db --cache-dir "$CACHE_DIR" --output-dir "$OUT" || rc=$?
+        "$PYTHON" "$ACTION_PATH/../_github/github_adapter.py" render "$OUT"
+        exit $rc
+    # The toolchain of the line (evaluate decided it): the tool values come from the policy and the Base tree of the repo, so they
+    # only go into inputs and environment variables, never into a command line
+    - name: Set up Node
+      if: inputs.command == 'run'
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: ${{ fromJSON(inputs.toolchain || '{}').node || 'lts/*' }}
+        package-manager-cache: false
+    - name: Install npm
+      if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').npm
+      shell: bash
+      env:
+        MAJOR: ${{ fromJSON(inputs.toolchain || '{}').npm }}
+      run: |
+        [[ "$MAJOR" =~ ^[0-9]+$ ]] || { echo "bad npm major" >&2; exit 1; }
+        npm install -g "npm@$MAJOR"
+    - name: Install Poetry
+      if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').poetry
+      shell: bash
+      env:
+        MAJOR: ${{ fromJSON(inputs.toolchain || '{}').poetry }}
+      run: |
+        [[ "$MAJOR" =~ ^[0-9]+$ ]] || { echo "bad poetry major" >&2; exit 1; }
+        pipx install --force "poetry==$MAJOR.*"
+    - name: Install uv
+      if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').uv
+      shell: bash
+      run: pipx install --force uv
+    - name: Set up the Python of the line
+      if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ fromJSON(inputs.toolchain || '{}').python }}
+    - name: Set up Java
+      if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').java
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with:
+        distribution: temurin
+        java-version: ${{ fromJSON(inputs.toolchain || '{}').java }}
+    - name: Evaluate the lines
+      id: evaluate
+      if: inputs.command == 'evaluate'
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}/../../src
+        PYTHON: ${{ steps.engine-python.outputs.python-path }}
+        GH_TOKEN: ${{ inputs.token }}
+        BASE_REGISTRY_USER: ${{ inputs.base-registry-user }}
+        BASE_REGISTRY_PASSWORD: ${{ inputs.base-registry-password }}
+        FORCE: ${{ inputs.force }}
+        LINES: ${{ inputs.lines }}
+        DEV_BRANCH: ${{ inputs.dev-branch }}
+        SCAN_WORKFLOW: ${{ inputs.scan-workflow }}
+        SCAN_ARTIFACT: ${{ inputs.scan-artifact }}
+        SCAN_MAX_AGE_HOURS: ${{ inputs.scan-max-age-hours }}
+        CI_STALE_HOURS: ${{ inputs.ci-stale-hours }}
+        APP_SLUG: ${{ inputs.app-slug }}
+        OUT: ${{ inputs.output-dir }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        # -P keeps the checked-out workspace off sys.path: it must not shadow the engine
+        args=(--output-dir "$OUT" --dev-branch "$DEV_BRANCH" --scan-workflow "$SCAN_WORKFLOW" --scan-artifact "$SCAN_ARTIFACT"
+              --scan-max-age-hours "$SCAN_MAX_AGE_HOURS" --ci-stale-hours "$CI_STALE_HOURS")
+        if [ "$FORCE" = true ]; then
+          args+=(--force)
+        fi
+        if [ -n "$LINES" ]; then
+          args+=(--lines "$LINES")
+        fi
+        if [ -n "$APP_SLUG" ]; then
+          args+=(--app-slug "$APP_SLUG")
+        fi
+        rc=0
+        "$PYTHON" -P -m sca backport evaluate "${args[@]}" || rc=$?
+        "$PYTHON" "$ACTION_PATH/../_github/github_adapter.py" render "$OUT"
+        exit $rc
+    - name: Build the backport of the line
+      id: run
+      if: inputs.command == 'run'
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}/../../src
+        PYTHON: ${{ steps.engine-python.outputs.python-path }}
+        GH_TOKEN: ${{ inputs.token }}
+        GPR_USERNAME: ${{ inputs.gpr-username }}
+        GPR_PASSWORD: ${{ inputs.gpr-password }}
+        BASE_REGISTRY_USER: ${{ inputs.base-registry-user }}
+        BASE_REGISTRY_PASSWORD: ${{ inputs.base-registry-password }}
+        CACHE_DIR: ${{ runner.temp }}/trivy-cache
+        LINE: ${{ inputs.line }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        FORCE: ${{ inputs.force }}
+        LINES: ${{ inputs.lines }}
+        DEV_BRANCH: ${{ inputs.dev-branch }}
+        SCAN_WORKFLOW: ${{ inputs.scan-workflow }}
+        SCAN_ARTIFACT: ${{ inputs.scan-artifact }}
+        SCAN_MAX_AGE_HOURS: ${{ inputs.scan-max-age-hours }}
+        CI_STALE_HOURS: ${{ inputs.ci-stale-hours }}
+        MIN_RELEASE_AGE_DAYS: ${{ inputs.min-release-age-days }}
+        TRIVY_VERSION: ${{ inputs.trivy-version }}
+        APP_SLUG: ${{ inputs.app-slug }}
+        OUT: ${{ inputs.output-dir }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        args=(--line "$LINE" --cache-dir "$CACHE_DIR" --output-dir "$OUT" --dev-branch "$DEV_BRANCH" --scan-workflow "$SCAN_WORKFLOW" --scan-artifact "$SCAN_ARTIFACT"
+              --scan-max-age-hours "$SCAN_MAX_AGE_HOURS" --ci-stale-hours "$CI_STALE_HOURS" --min-release-age-days "$MIN_RELEASE_AGE_DAYS")
+        if [ "$DRY_RUN" = true ]; then
+          args+=(--dry-run)
+        fi
+        if [ "$FORCE" = true ]; then
+          args+=(--force)
+        fi
+        if [ -n "$LINES" ]; then
+          args+=(--lines "$LINES")
+        fi
+        if [ -n "$APP_SLUG" ]; then
+          args+=(--app-slug "$APP_SLUG")
+        fi
+        if [ -n "$TRIVY_VERSION" ]; then
+          args+=(--trivy-version "$TRIVY_VERSION")
+        fi
+        rc=0
+        "$PYTHON" -P -m sca backport run "${args[@]}" || rc=$?
+        "$PYTHON" "$ACTION_PATH/../_github/github_adapter.py" render "$OUT"
+        exit $rc
+    - name: Print the table of the lines
+      id: summary
+      if: inputs.command == 'summary'
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}/../../src
+        PYTHON: ${{ steps.engine-python.outputs.python-path }}
+        PATHS: ${{ inputs.paths }}
+        OUT: ${{ inputs.output-dir }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -f
+        paths=($PATHS)
+        rc=0
+        "$PYTHON" -P -m sca backport summary "${paths[@]}" --output-dir "$OUT" > /dev/null || rc=$?
+        "$PYTHON" "$ACTION_PATH/../_github/github_adapter.py" render "$OUT"
+        exit $rc

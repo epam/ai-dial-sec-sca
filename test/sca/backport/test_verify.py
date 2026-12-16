@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from conftest import IDENTITY
 from sim import Sim, package
+from test_picks import Line
 from worlds import NOW, vuln
 
 from sca.backport import bumps, bundle, candidates, files, gitrepo, hygiene, image, picks, publish, verify
@@ -323,6 +324,90 @@ def test_a_full_pick_that_drops_a_non_dependency_path_is_refused_and_its_part_pi
     assert world.verified(world.build(part[0]), part[1], dev=dev).commits
     left_out = [{**part[0][0], "changes": {"package.json": part[0][0]["changes"]["package.json"]}}, *part[0][1:]]
     assert world.refused(world.build(left_out), part[1], dev=dev) == "pick"  # a part pick keeps every dependency path of the dev commit
+
+
+def manifest_a_b(a: str, b: str, override: str | None = None) -> str:
+    """Two dependencies with a line between them (their changes are separate hunks) and an ``overrides`` block."""
+    lines = ['{', '  "dependencies": {', f'    "a": "{a}",', '    "p": "1",', '    "q": "1",', f'    "b": "{b}"', '  },', '  "overrides": {', '    "x": "1"' + ("," if override else "")]
+    return "\n".join([*lines, *([f'    "y": "{override}"'] if override else []), "  }", "}"]) + "\n"
+
+
+def partly_in_base(repo, base_text: str, release_text: str, dev_text: str, attributes: str | None = None):
+    """Base carries a release fix of the manifest, Dev the full change and a lockfile change; ``picks.run`` picks the dev commit: the picked
+    work branch is checked out in ``g``. Returns ``(g, dev sha, base sha, pick commits)``."""
+    if attributes:
+        gitrepo.neutral_attributes(repo.path)  # the producer's own clone is neutral as well
+    line = Line(repo, {"package.json": base_text, "poetry.lock": "lock 1\n", **({".gitattributes": attributes} if attributes else {})})
+    line.base("release fix", {"package.json": release_text})
+    dev = line.dev("bump a and b", {"package.json": dev_text, "poetry.lock": "lock 2\n"})
+    stack = line.run()
+    g = gitrepo.Git(repo.path)
+    assert [p.code for p in stack.picks] == ["picked: full"]
+    return g, dev, stack.base, verify.read(g, stack.base, stack.head)
+
+
+def test_a_pick_whose_hunks_are_partly_in_base_verifies(git_repo):
+    """The release carries the bump of ``a``: the pick holds the rest (``b`` and the override), the patch-id of the dev commit differs."""
+    base, release, dev_text = manifest_a_b("1.0.0", "1.0.0"), manifest_a_b("1.0.1", "1.0.0"), manifest_a_b("1.0.1", "1.0.1", "2")
+    g, dev, base_sha, commits = partly_in_base(git_repo, base, release, dev_text)
+    assert g("diff", "--numstat", base_sha, commits[0].sha, "--", "package.json").split()[:2] == ["3", "2"]  # the b line, the override and the comma before it
+    assert 'a": "1.0.1"' in g("show", f"{base_sha}:package.json") and 'y": "2"' in g("show", f"{commits[0].sha}:package.json")
+    verify.check_pick(g, base_sha, commits, dev)
+
+
+def test_a_pick_of_a_manifest_wholly_in_base_carries_only_the_lockfile(git_repo):
+    text = manifest_a_b("1.0.1", "1.0.1", "2")
+    g, dev, base_sha, commits = partly_in_base(git_repo, manifest_a_b("1.0.0", "1.0.0"), text, text)
+    assert {e.path for e in commits[0].entries} == {"poetry.lock"}
+    verify.check_pick(g, base_sha, commits, dev)
+
+
+@pytest.mark.parametrize(("case", "text"), [
+    ("an extra hunk the dev commit does not have", manifest_a_b("1.0.1", "1.0.1", "2").replace('"p": "1"', '"p": "9"')),
+    ("a hunk of the dev commit that is not in Base left out", manifest_a_b("1.0.1", "1.0.1")),
+    ("the dev side of a hunk already in Base", manifest_a_b("1.0.0", "1.0.1", "2")),
+])
+def test_a_pick_that_is_not_the_merge_of_the_dev_commit_is_refused(git_repo, case, text):
+    g, dev, base_sha, commits = partly_in_base(git_repo, manifest_a_b("1.0.0", "1.0.0"), manifest_a_b("1.0.1", "1.0.0"), manifest_a_b("1.0.1", "1.0.1", "2"))
+    (git_repo.path / "package.json").write_text(text)
+    g("commit", "-q", "-a", "--amend", "--no-edit")
+    with pytest.raises(Refusal) as error:
+        verify.check_pick(g, base_sha, verify.read(g, base_sha, g("rev-parse", "HEAD")), dev)
+    assert error.value.rule == "pick", case
+
+
+@pytest.mark.parametrize("driver", ["merge=union", "-merge"])
+def test_a_repo_merge_driver_does_not_change_the_verify_result(git_repo, tmp_path, driver):
+    """``-merge`` (binary) turns the clean 3-way merge of a pick into a conflict where the repo's attributes are read (``merge-tree`` reads
+    the worktree's and the index's, never the tree's: a clone without checkout is immune, one with a checkout is not); the clone's ``info/attributes`` wins."""
+    base, release, dev_text = manifest_a_b("1.0.0", "1.0.0"), manifest_a_b("1.0.1", "1.0.0"), manifest_a_b("1.0.1", "1.0.1", "2")
+    g, dev, base_sha, commits = partly_in_base(git_repo, base, release, dev_text, attributes=f"package.json {driver}\n")
+    scratch = PublishGit.clone(str(git_repo.path), tmp_path / "scratch")
+    verify.check_pick(scratch, base_sha, commits, dev)
+    scratch.raw("checkout", "-q", "--detach", base_sha)  # a worktree with the repo's .gitattributes
+    verify.check_pick(scratch, base_sha, commits, dev)
+    if driver == "-merge":
+        (scratch.path / ".git" / "info" / "attributes").unlink()
+        with pytest.raises(Refusal) as error:
+            verify.check_pick(scratch, base_sha, commits, dev)
+        assert error.value.rule == "pick"
+
+
+def test_a_mode_change_of_a_manifest_in_a_pick_is_refused(git_repo):
+    g, dev, base_sha, commits = partly_in_base(git_repo, manifest_a_b("1.0.0", "1.0.0"), manifest_a_b("1.0.1", "1.0.0"), manifest_a_b("1.0.1", "1.0.1", "2"))
+    g("update-index", "--chmod=+x", "package.json")
+    g("commit", "-q", "--amend", "--no-edit")
+    with pytest.raises(Refusal) as error:
+        verify.check_pick(g, base_sha, verify.read(g, base_sha, g("rev-parse", "HEAD")), dev)
+    assert error.value.rule == "pick"
+
+
+def test_a_git_older_than_2_40_fails_closed(git_repo, monkeypatch):
+    g, dev, base_sha, commits = partly_in_base(git_repo, manifest_a_b("1.0.0", "1.0.0"), manifest_a_b("1.0.1", "1.0.0"), manifest_a_b("1.0.1", "1.0.1"))
+    raw = g.raw
+    monkeypatch.setattr(g, "raw", lambda *a, **k: subprocess.CompletedProcess(a, 0, b"git version 2.39.5\n", b"") if a == ("version",) else raw(*a, **k))
+    with pytest.raises(Refusal, match="older than git 2.40"):
+        verify.check_pick(g, base_sha, commits, dev)
 
 
 @pytest.mark.parametrize("author", [bumps.AUTHOR, APP.author, "Somebody <42+sca-app[bot]@users.noreply.github.com>", None])

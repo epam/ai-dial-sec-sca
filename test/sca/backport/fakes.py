@@ -86,6 +86,7 @@ class FakeGitHub:
         self.logins: dict[str, str] = {}  # token -> the login GitHub shows as the author of a comment (default: the token)
         self.comment_logins: dict[int, list[str]] = {}
         self.ref_updates: list[dict] = []  # the ``refUpdates`` of every ``updateRefs`` that went through
+        self.users: dict[str, int] = {}  # login -> user id (``GET users/<login>``)
         self.payloads: list[object] = []  # the JSON body of each call in ``calls`` (None without one)
 
     def before(self, match: str, action: Callable[[], None]) -> None:
@@ -133,6 +134,8 @@ class FakeGitHub:
         if path == "/graphql":
             return reply(self.graphql(payload))
         prefix = f"/repos/{self.repo}/"
+        if method == "GET" and path.startswith("/users/"):
+            return reply({"login": unquote(path[7:]), "id": self.users[unquote(path[7:])]}) if unquote(path[7:]) in self.users else missing()
         if not path.startswith(prefix):
             return reply({"message": "Not Found"}, 404)
         return self.rest(method, path[len(prefix) :], query, payload, url)
