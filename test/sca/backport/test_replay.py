@@ -3,6 +3,7 @@ Trivy runs, the lock tools, a frozen shallow repo with real shas) and both outpu
 ``backport.json`` and ``pr-body.md``. Recording is manual, see ``data/replay/README.md``."""
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -56,14 +57,24 @@ def test_cassette_is_strict(tmp_path: Path) -> None:
 
 
 def test_cassette_never_keeps_secrets() -> None:
-    """Only the headers the code reads are kept, no signed query string is in a key, no token of GitHub is in the file."""
+    """Only the headers the code reads are kept, no signed query string is in a key; the decoded bodies hold no token of GitHub and no e-mail."""
     for case in CASES:
-        text = (case / "cassette.json").read_text("utf-8")
-        for key, entry in json.loads(text)["http"].items():
+        http = json.loads((case / "cassette.json").read_text("utf-8"))["http"]
+        for key, entry in http.items():
             assert all(h in replay.KEPT or h.startswith("x-ratelimit-") for h in entry["headers"]), f"{case.name}: {key}"
             assert not any(f"{name}=" in key.lower() for name in replay.SIGNED), f"{case.name}: {key}"
-        for needle in ("ghp_", "github_pat_", "gho_", "ghs_", "ghu_", "AccessToken", "Bearer ey"):
-            assert needle not in text, f"{case.name}: {needle}"
+            body = replay.decode(entry).decode("utf-8", "replace")
+            for needle in ("ghp_", "github_pat_", "gho_", "ghs_", "ghu_", "AccessToken", "Bearer ey"):
+                assert needle not in body, f"{case.name}: {key}: {needle}"
+            if key.startswith("GET https://api.github.com/"):
+                assert not re.search(r'"email":\s*"(?!redacted@example\.invalid")', body), f"{case.name}: {key}"
+
+
+def test_scrub_keeps_what_the_engine_reads() -> None:
+    doc = {"commit": {"author": {"name": "A B", "email": "a@b.c", "date": "d"}, "committer": {"name": "x", "email": "y@z", "date": "d2"}, "message": "m"}, "author": {"login": "u"}}
+    out = json.loads(replay.scrub("https://api.github.com/repos/o/r/commits/1", json.dumps(doc).encode()))
+    assert out["commit"]["committer"] == {"name": "redacted", "email": replay.REDACTED, "date": "d2"}
+    assert out["author"] == {"login": "u"} and out["commit"]["message"] == "m"
 
 
 def test_normal_urls() -> None:

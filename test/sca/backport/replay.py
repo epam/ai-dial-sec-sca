@@ -95,6 +95,31 @@ def slim(url: str, body: bytes) -> bytes:
     return json.dumps(doc, separators=(",", ":")).encode()
 
 
+REDACTED = "redacted@example.invalid"
+
+
+def scrub_value(value):
+    """Personal data of a GitHub answer: the ``email`` of a commit's author or committer and, beside it, the ``name``. The engine reads neither
+    (it reads the commit message, the committer date and the ``login`` of the commit, a public handle: kept)."""
+    if isinstance(value, dict):
+        named = "email" in value and "date" in value
+        return {k: (REDACTED if k == "email" else "redacted" if k == "name" and named else scrub_value(v)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [scrub_value(v) for v in value]
+    return value
+
+
+def scrub(url: str, body: bytes) -> bytes:
+    if urlsplit(url).hostname != "api.github.com":
+        return body
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        return body
+    clean = scrub_value(doc)
+    return body if clean == doc else json.dumps(clean, separators=(",", ":")).encode()
+
+
 def encode(body: bytes) -> dict:
     if len(body) > BIG:
         return {"deflated": base64.b64encode(zlib.compress(body, 9)).decode()}
@@ -148,7 +173,7 @@ def record_http(cassette: Cassette, real: Callable) -> Callable:
         data = response.body
         if urlsplit(url).path.endswith("/token"):  # an anonymous registry pull token: not kept
             data = b'{"access_token":"anonymous","token":"anonymous"}'
-        data = slim(url, data)
+        data = scrub(url, slim(url, data))
         kept = {k: v for k, v in response.headers.items() if k.lower() in KEPT or k.lower().startswith("x-ratelimit-")}
         if "location" in kept:
             kept["location"] = normal(kept["location"])
