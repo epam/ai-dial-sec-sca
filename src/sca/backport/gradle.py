@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from typing import NamedTuple
 
 from .change import Change, Diff, changed
+from .files import SHAPE_ERRORS
 
 JVM_FILE = re.compile(r"(^|/)(build\.gradle(\.kts)?|settings\.gradle(\.kts)?|gradle\.properties|libs\.versions\.toml|pom\.xml)$")
 DEPTH = 4  # parent chain and import recursion
@@ -137,7 +138,7 @@ def declared(files: dict[str, str]) -> Declared:
                 parse_catalog(path.rsplit("/", 1)[-1].removesuffix(".versions.toml"), text, out, aliases)
             elif path.endswith("pom.xml"):
                 parse_pom(text, out)
-        except (ValueError, ET.ParseError):
+        except (*SHAPE_ERRORS, ET.ParseError):
             continue
     parse_gradle(files, out, aliases)
     return out

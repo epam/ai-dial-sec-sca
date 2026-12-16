@@ -12,7 +12,7 @@ from functools import cmp_to_key
 from sca.rules import VersionError, compare, norm, version_key
 
 from .change import Change, Diff, changed
-from .files import matches
+from .files import SHAPE_ERRORS, matches
 from .gitrepo import Git
 from .gradle import JVM_FILE, Poms
 from .gradle import diff as jvm_diff
@@ -50,7 +50,7 @@ def specs(path: str, text: str) -> dict[str, str]:
             for requirement in requirements:
                 if m := PY_REQUIREMENT.match(requirement.split(";")[0]):
                     out[norm(m.group(1))] = m.group(2).strip()
-    except (ValueError, AttributeError):
+    except SHAPE_ERRORS:
         return {}
     return out
 
@@ -60,7 +60,7 @@ def lowest(spec: str) -> str | None:
     if spec.startswith(("{", "[")):
         try:
             spec = str(json.loads(spec).get("version") or "")
-        except (ValueError, AttributeError):
+        except SHAPE_ERRORS:
             return None
         if not spec:
             return None

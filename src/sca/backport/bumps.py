@@ -27,6 +27,7 @@ from .gradle import Poms, declared
 from .locks.parse import LockError, parse
 from .locks.solver import Locks
 from .picks import Stack
+from .registry import RegistryError
 
 LANE = "Backport-lane: deps"
 AUTHOR = "sca-backport <sca-backport@users.noreply.github.com>"
@@ -367,7 +368,7 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
                             leave(ids, "no-fix")
                             continue
                         bump.new = safe[0]
-                except LookupError:
+                except (LookupError, RegistryError):  # the registry cannot tell: the target stands
                     pass
             if not valid(bump.new):
                 leave(ids, "version-unparsable")

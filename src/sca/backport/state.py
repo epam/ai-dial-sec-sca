@@ -150,10 +150,16 @@ def is_own(commit: dict, app_slug: str | None) -> bool:
     return app_slug is not None and login == f"{app_slug}[bot]" and bool(STACK_TRAILER.search(commit["commit"]["message"]))
 
 
+def trailers(message: str) -> list[str]:
+    """The lines of the trailer block of a commit message: its last paragraph. The backport appends that paragraph after the dev message, so a
+    trailer line the dev message itself carries (forged, or from a cherry-pick of its own) is not in it."""
+    return re.split(r"\n[ \t]*\r?\n", message.strip())[-1].splitlines()
+
+
 def stack_ids(message: str) -> list[str]:
     """The stack ids a commit message names in its trailers, in order (RK4)."""
     ids = []
-    for line in message.splitlines():
+    for line in trailers(message):
         if m := re.fullmatch(r"\((cherry picked from|dependency part of) commit ([0-9a-f]{40})\)", line):
             ids.append(f"{m[2]}:{'full' if m[1].startswith('cherry') else 'part'}")
         elif m := re.fullmatch(r"Backport-(?:Bump|Image): (\S.*)", line):

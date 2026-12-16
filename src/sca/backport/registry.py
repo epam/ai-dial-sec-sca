@@ -125,32 +125,46 @@ class Registry:
         return response
 
     def json(self, url: str) -> dict:
-        return json.loads(self.fetch(url).body)
+        try:
+            doc = json.loads(self.fetch(url).body)
+        except (ValueError, RecursionError) as error:  # not JSON (an HTML or empty answer), or nested too deep
+            raise RegistryError(f"{url}: not JSON ({type(error).__name__})") from error
+        if not isinstance(doc, dict):
+            raise RegistryError(f"{url}: not a JSON object")
+        return doc
+
+    def listing(self, ecosystem: str, package: str) -> tuple[list[str], dict[str, datetime]]:
+        """The versions the registry names and their publish times, as the answer gives them."""
+        times: dict[str, datetime] = {}
+        if ecosystem == NPM:
+            doc = self.json(f"{HOSTS[NPM]}/{quote(package, safe='@')}")
+            found = list(doc["versions"])
+            times = {v: instant(t) for v, t in doc.get("time", {}).items() if v in doc["versions"]}
+        elif ecosystem == PYPI:
+            found = []
+            for v, files in self.json(f"{HOSTS[PYPI]}/{package}/json")["releases"].items():
+                if files and not all(f.get("yanked") for f in files):
+                    found.append(v)
+                    times[v] = min(instant(f["upload_time_iso_8601"]) for f in files)
+        elif ecosystem == MAVEN:
+            group, artifact = package.split(":")
+            root = ET.fromstring(self.fetch(f"{HOSTS[MAVEN]}/{group.replace('.', '/')}/{artifact}/maven-metadata.xml").body)
+            found = [e.text.strip() for e in root.iter("version") if e.text]
+            last, tag = root.findtext("versioning/lastUpdated"), root.findtext("versioning/release") or root.findtext("versioning/latest")
+            if last and tag in found:  # where it fits: the newest release is the one the metadata was last updated for
+                times[tag] = datetime.strptime(last, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
+        else:
+            raise ValueError(f"unknown ecosystem {ecosystem!r}")
+        return found, times
 
     def load(self, ecosystem: str, package: str) -> tuple[list[str], dict[str, datetime]]:
         """The published versions (oldest first; yanked PyPI releases and versions the order cannot read left out) and their publish times
-        (npm, PyPI; a Maven time comes per version from the pom, see ``release_age``)."""
+        (npm, PyPI; a Maven time comes per version from the pom, see ``release_age``). An answer of another shape is a ``RegistryError``."""
         if (ecosystem, package) not in self.index:
-            times: dict[str, datetime] = {}
-            if ecosystem == NPM:
-                doc = self.json(f"{HOSTS[NPM]}/{quote(package, safe='@')}")
-                found = list(doc["versions"])
-                times = {v: instant(t) for v, t in doc.get("time", {}).items() if v in doc["versions"]}
-            elif ecosystem == PYPI:
-                found = []
-                for v, files in self.json(f"{HOSTS[PYPI]}/{package}/json")["releases"].items():
-                    if files and not all(f.get("yanked") for f in files):
-                        found.append(v)
-                        times[v] = min(instant(f["upload_time_iso_8601"]) for f in files)
-            elif ecosystem == MAVEN:
-                group, artifact = package.split(":")
-                root = ET.fromstring(self.fetch(f"{HOSTS[MAVEN]}/{group.replace('.', '/')}/{artifact}/maven-metadata.xml").body)
-                found = [e.text.strip() for e in root.iter("version") if e.text]
-                last, tag = root.findtext("versioning/lastUpdated"), root.findtext("versioning/release") or root.findtext("versioning/latest")
-                if last and tag in found:  # where it fits: the newest release is the one the metadata was last updated for
-                    times[tag] = datetime.strptime(last, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
-            else:
-                raise ValueError(f"unknown ecosystem {ecosystem!r}")
+            try:
+                found, times = self.listing(ecosystem, package)
+            except (TypeError, AttributeError, KeyError, ValueError, ET.ParseError, RecursionError) as error:
+                raise RegistryError(f"{ecosystem} {package}: unexpected answer ({type(error).__name__})") from error
             usable = []
             for version in found:
                 try:

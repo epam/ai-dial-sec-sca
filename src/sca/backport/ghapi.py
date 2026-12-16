@@ -15,6 +15,7 @@ from typing import Any
 
 API = "https://api.github.com"
 RETRIES = 3  # a rate-limited answer is retried this many times (the only retry rule)
+PAGES = 1000  # the pages of one listing read at most
 BACKOFF = 60  # seconds, times the number of the retry, when GitHub gives no Retry-After
 NEXT = re.compile(r'<([^>]+)>;\s*rel="next"')
 
@@ -139,7 +140,11 @@ class GitHub:
         url: str | None = self.url(path)
         if "per_page=" not in url:
             url += ("&" if "?" in url else "?") + "per_page=100"
+        seen: set[str] = set()
         while url:
+            if url in seen or len(seen) >= PAGES or not url.startswith(f"{self.api}/"):  # a loop, an endless listing, or a link that leaves the API (the token goes with it)
+                raise GitHubError(200, "pagination does not end or leaves the API", url)
+            seen.add(url)
             response = self.send("GET", url)
             data = json.loads(response.body)
             yield from data[key] if key else data

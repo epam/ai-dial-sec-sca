@@ -222,7 +222,7 @@ def frozen(j: Job, ev: evaluate.Result, found, pr, open_pr, marker, mode: str, *
     delivered = {i for i in (marker.fixable_ids if marker else ()) if i not in prior}
     new = {r.id for r in records} - set(marker.fixable_ids if marker else ()) - set(prior) if mode == "blocked" and marker else set()
     messages = [c["commit"]["message"] for c in commits]
-    lanes = {"image" if "Backport-lane: image" in m else "deps" for m in messages if state.stack_ids(m)} if mode == "stopped" else {"deps", "image"}
+    lanes = {"image" if "Backport-lane: image" in state.trailers(m) else "deps" for m in messages if state.stack_ids(m)} if mode == "stopped" else {"deps", "image"}
     if found is None:
         acct = account.Accounting({}, {}, dict(prior))
     else:

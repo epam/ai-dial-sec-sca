@@ -7,6 +7,7 @@ from __future__ import annotations
 import io
 import json
 import zipfile
+import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -19,6 +20,7 @@ from .ghapi import GitHub
 SCHEMA = 4
 SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM")  # the severities with SLA days (the default SLA has none for LOW)
 MISSING, STALE, OK = "missing", "stale", "ok"
+MAX_REPORT = 64 * 1024 * 1024  # the bytes of ``report.json`` read (the cap of the lockfiles and of the registry answers)
 
 
 @dataclass(frozen=True)
@@ -100,7 +102,30 @@ def fetch(gh: GitHub, repo: str, workflow: str, artifact: str, branch: str, max_
         return Findings(MISSING, run["id"])
     try:
         with zipfile.ZipFile(io.BytesIO(gh.send("GET", found[0]["archive_download_url"]).body)) as archive:
+            if archive.getinfo("report.json").file_size > MAX_REPORT:
+                return Findings(MISSING, run["id"])
             report = json.loads(archive.read("report.json"))
-    except (zipfile.BadZipFile, KeyError, ValueError):
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, KeyError, ValueError, RecursionError):  # a damaged archive or report
         return Findings(MISSING, run["id"])
-    return Findings(OK if report.get("schema_version") == SCHEMA else MISSING, run["id"], report)
+    return Findings(OK if readable(report) else MISSING, run["id"], report)
+
+
+def typed(record: Record) -> bool:
+    """The fields the later steps read as text are text (a number or a list there would fail them far from the report)."""
+    return all(isinstance(x, str) for x in (record.id, record.pkg, record.cls, record.severity, record.fixed, *record.installed, *record.images))
+
+
+def readable(report: object) -> bool:
+    """A report of schema 4 whose released versions can all be read: a damaged or hostile one is ``missing``, never an error later."""
+    try:
+        if report.get("schema_version") != SCHEMA:
+            return False
+        for version in report["versions"]:
+            if version["kind"] == "release" and version["status"] == "ok" and line_of(version["ref"]):
+                compare(version["ref"], version["ref"])
+                lists = all(isinstance(v.get(k) or [], list) for v in version["vulns"] for k in ("installed", "upgrades", "where"))
+                if not lists or not all(typed(r) for r in line_findings(report, version).records):
+                    return False
+    except (KeyError, TypeError, AttributeError, ValueError, RecursionError):
+        return False
+    return True
