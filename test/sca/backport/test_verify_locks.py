@@ -135,6 +135,9 @@ ROWS = {
         "a changed lockfile the document does not list": lambda w, s: (s, {**w.doc, "lockfiles": []}),
         "a lockfile the document lists and the stack does not change": lambda w, s: (s, {**w.doc, "lockfiles": [*w.doc["lockfiles"], {**w.doc["lockfiles"][0], "path": "web/" + LOCK}]}),
     },
+    "pick": {
+        "a lockfile deleted that the dev commit changes": lambda w, s: ([{**s[0], "changes": {**s[0]["changes"], LOCK: None}}, *s[1:]], None),
+    },
     "bump": {
         "from unknown while a version resolves": lambda w, s: (lambda i: ([edit(c, "lodash@1.1.0>", "lodash@unknown>") if n == i else c for n, c in enumerate(s)],
                                                                           {**w.doc, "stack": [x.replace("lodash@1.1.0>", "lodash@unknown>") for x in w.doc["stack"]]}))(at(s, "Backport-Bump: lodash")),

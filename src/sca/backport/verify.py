@@ -253,7 +253,8 @@ def patch_id(g: Git, old: str, new: str, path: str) -> str | None:
 def check_pick(g: Git, base: str, commits: Sequence[Commit], dev_sha: str) -> None:
     """Check 3: the dev commit a pick names is on the first-parent chain ``merge-base(base, dev)..dev`` of the anchored ``dev_sha`` (so it is
     read from Dev's history, never from an object only the bundle carried); every non-lockfile path of the pick has the patch-id, mode and
-    presence of the same path in the dev commit; its lockfiles are among the dev commit's; its non-lockfile paths are exactly those of the
+    presence of the same path in the dev commit; its lockfiles are among the dev commit's, deleted only where the dev commit deletes them
+    (their bytes are regenerated, not compared); its non-lockfile paths are exactly those of the
     dev commit that the producer keeps, the dependency files of the live ecosystems (``picks.run``: ``files.is_dep`` outside the ecosystems
     ``files.unsupported_lines`` names at Base); ``full`` exactly when every path of the dev commit is one of them."""
     picks = [c for c in commits if kind(c) == "pick"]
@@ -271,7 +272,7 @@ def check_pick(g: Git, base: str, commits: Sequence[Commit], dev_sha: str) -> No
         theirs = between(g, parent, sha)
         for e in c.entries:
             d = theirs.get(e.path)
-            if d is None or (not files.is_lock(e.path) and (
+            if d is None or (e.new is None and d.new is not None) or (not files.is_lock(e.path) and (
                     (e.mode, e.old is None, e.new is None) != (d.mode, d.old is None, d.new is None)
                     or patch_id(g, c.parents[0], c.sha, e.path) != patch_id(g, parent, sha, e.path))):
                 raise Refusal("pick", f"{c.sha}: {e.path!r} is not the change of {sha} to that path")
