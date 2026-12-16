@@ -28,7 +28,8 @@ class Git:
         return self.raw(*args).stdout.decode("utf-8", "replace").strip()
 
     def lines(self, *args: str) -> list[str]:
-        return self(*args).splitlines()
+        out = self(*args)
+        return out.split("\n") if out else []  # newline only: a path may hold U+0085, U+2028 or U+2029, which ``splitlines`` would cut
 
     def show(self, rev: str, path: str) -> str:
         """The text of ``path`` at ``rev``; empty when the file does not exist there."""

@@ -296,6 +296,15 @@ def test_a_dependency_file_in_a_directory_with_a_non_ascii_name_is_still_a_depen
     assert [p.code for p in stack.picks] == ["picked: full"]  # not skipped as a path git printed in quotes
 
 
+@pytest.mark.parametrize("separator", ["\u0085", "\u2028", "\u2029"])
+def test_a_path_with_a_unicode_line_separator_is_one_path(git_repo, separator):
+    path = f"mod{separator}ule/package.json"
+    line = Line(git_repo, {path: PKG})
+    line.dev("bump", {path: PKG.replace("^1.0.0", "^1.0.1")})
+    stack = bounded(line.run)
+    assert [(p.code, p.files) for p in stack.picks] == [("picked: full", [path])]
+
+
 def test_a_symlink_among_the_dependency_files_is_never_followed_out_of_the_tree(git_repo, tmp_path):
     outside = tmp_path / "outside.json"
     outside.write_text(PKG)
