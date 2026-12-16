@@ -59,6 +59,15 @@ Optional keys of `targets.json` that the caller may add before the merge (the re
 | `image_scan_disabled_reason` | string, on a target | The reason shown for a skipped OSV image scan (next to `image_scan_disabled`). |
 
 
+## Security backport
+
+`sca backport` (`evaluate`, `run`, `publish`, `summary`) runs from two composite actions, called by a reusable workflow of the repository that is backported:
+
+- `actions/sca_backport`: the read side. Input `command` is `evaluate` (output `matrix`, a JSON list of `{line, toolchain}`, and `codes`), `run` (builds one `line`, installs Trivy, crane and the `toolchain` of the line first; outputs `go` and `status`; the artifact is `output-dir`) or `summary` (input `paths`; the table goes to the job summary, the action fails when a line is `failed`). Other inputs: `lines`, `force`, `dry-run`, `dev-branch`, `scan-workflow`, `scan-artifact`, `scan-max-age-hours`, `ci-stale-hours`, `min-release-age-days`, `trivy-version`, `trivy-sha256`, `app-slug`, `token` (default `github.token`). It holds no write credential.
+- `actions/sca_backport_publish`: the write side. Verifies the `artifact-dir` of `run` for `line` and writes the branch and the draft pull request as the GitHub App `app-slug` (its user id is read from GitHub). Inputs: `app-client-id`, `app-private-key`, `dev-branch`, `dry-run`, `min-release-age-days`, `output-dir`, `token`. Outputs: `status` (`ok`, `dry-run`, `refused`, `failed`) and `pr-url`. It installs no tool and runs no code of the repository.
+
+Token rule: the App key and the installation token exist in `sca_backport_publish` only, in a job of their own that runs on a fresh runner. The token is minted for the current repository with `contents` and `pull-requests` write, is passed to the publish step only (`SCA_APP_TOKEN`) and is never an output; with `dry-run: true` none is minted. Every other job and action uses `github.token` with read permissions. `GPR_*` credentials go to the `run` step only, `BASE_REGISTRY_*` to `evaluate` and `run`. `test/sca/backport/test_actions.py` checks these rules.
+
 ## Run context and outputs
 
 The scripts of the engine read no `GITHUB_*` variable and print no workflow command. The composite actions map the GitHub values to the run context the scripts read:
@@ -145,7 +154,7 @@ pip install -e . pytest jsonschema
 python -m pytest test/sca
 ```
 
-The tests need Python 3.12 and no network access. They run in GitHub Actions on every push and pull request to `main`.
+The tests need Python 3.12 and no network access; `pyyaml` also runs the lint of the backport actions. The tests marked `needs_pm` and `needs_trivy` (real npm, Poetry 1 and 2, uv, Trivy; network) are skipped when a tool is missing. They run in GitHub Actions on every push and pull request to `main`; the job `tools-tests` installs the tools and fails on any skip (`SCA_TEST_NO_SKIP=1`).
 
 ## Snyk import
 

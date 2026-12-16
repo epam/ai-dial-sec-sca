@@ -1,0 +1,89 @@
+name: Security backport (write side)
+description: Verify the artifact of sca_backport run and write the backport branch and the draft pull request as the GitHub App. The only action that holds the App key; it installs no tool and runs no code of the repo
+
+inputs:
+  artifact-dir:
+    description: Directory with the artifact of sca_backport run (backport.json, pr-body.md, stack.bundle)
+    required: true
+  line:
+    description: The release line X.Y the artifact was built for
+    required: true
+  app-slug:
+    description: Slug of the GitHub App; its commits are the backport's own (login <slug>[bot]); the user id is read from GitHub
+    required: true
+  app-client-id:
+    description: Client id of the GitHub App (not needed for a dry run)
+    default: ""
+  app-private-key:
+    description: Private key of the GitHub App (not needed for a dry run)
+    default: ""
+  dev-branch:
+    description: The development branch
+    default: development
+  dry-run:
+    description: "true: verify and list the planned writes, mint no token, write nothing; the policy can also turn it on"
+    default: "false"
+  min-release-age-days:
+    description: As given to sca_backport run
+    default: "3"
+  output-dir:
+    description: Directory for publish.json and outputs.json
+    default: ${{ runner.temp }}/sca-backport-publish-out
+  token:
+    description: Token for the reads and the scratch clone; read permissions are enough
+    default: ${{ github.token }}
+
+outputs:
+  status:
+    description: ok, dry-run, refused or failed
+    value: ${{ steps.publish.outputs.status }}
+  pr-url:
+    description: URL of the backport pull request, empty when there is none
+    value: ${{ steps.publish.outputs.pr-url }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      id: python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.12"
+    # The token is scoped to the repo the workflow runs in (no owner, no repositories) and to two permissions; it goes
+    # to the publish step only, never into an output
+    - name: Mint the App token
+      id: mint
+      if: inputs.dry-run != 'true'
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.app-client-id }}
+        private-key: ${{ inputs.app-private-key }}
+        permission-contents: write
+        permission-pull-requests: write
+    - name: Publish
+      id: publish
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}/../../src
+        PYTHON: ${{ steps.python.outputs.python-path }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+        SCA_APP_TOKEN: ${{ steps.mint.outputs.token }}
+        ARTIFACT_DIR: ${{ inputs.artifact-dir }}
+        LINE: ${{ inputs.line }}
+        APP_SLUG: ${{ inputs.app-slug }}
+        DEV_BRANCH: ${{ inputs.dev-branch }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        MIN_RELEASE_AGE_DAYS: ${{ inputs.min-release-age-days }}
+        OUT: ${{ inputs.output-dir }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        # -P keeps the checked-out workspace off sys.path: it must not shadow the engine
+        args=(--artifact-dir "$ARTIFACT_DIR" --line "$LINE" --app-slug "$APP_SLUG" --dev-branch "$DEV_BRANCH"
+              --min-release-age-days "$MIN_RELEASE_AGE_DAYS" --output-dir "$OUT")
+        if [ "$DRY_RUN" = true ]; then
+          args+=(--dry-run)
+        fi
+        rc=0
+        "$PYTHON" -P -m sca backport publish "${args[@]}" || rc=$?
+        "$PYTHON" "$ACTION_PATH/../_github/github_adapter.py" render "$OUT"
+        exit $rc
