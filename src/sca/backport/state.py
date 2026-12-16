@@ -151,9 +151,10 @@ def is_own(commit: dict, app_slug: str | None) -> bool:
 
 
 def stack_ids(message: str) -> list[str]:
-    """The stack ids a commit message names in its trailers, in order (RK4)."""
+    """The stack ids a commit message names in its trailers, in order (RK4). The trailers are the last paragraph: the backport appends it after
+    the dev message, so a trailer line the dev message itself carries (forged, or from a cherry-pick of its own) names nothing."""
     ids = []
-    for line in message.splitlines():
+    for line in re.split(r"\n[ \t]*\r?\n", message.strip())[-1].splitlines():
         if m := re.fullmatch(r"\((cherry picked from|dependency part of) commit ([0-9a-f]{40})\)", line):
             ids.append(f"{m[2]}:{'full' if m[1].startswith('cherry') else 'part'}")
         elif m := re.fullmatch(r"Backport-(?:Bump|Image): (\S.*)", line):
