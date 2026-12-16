@@ -174,7 +174,7 @@ class FakeGitHub:
             found = [{"ref": f"refs/{n}", "object": {"sha": s}} for n, s in self.refs.items() if n.startswith(m[1])]
             return paged(found, query, url)
         if method == "GET" and (m := re.fullmatch(r"compare/(.+)\.\.\.(.+)", path)):
-            return reply(self.compare(m[1], m[2], query))
+            return reply(self.compare(m[1], m[2], query)) if all(self.refs.get(f"heads/{n}") or self.refs.get(f"tags/{n}") or n in self.commits for n in m.groups()) else missing()
         if method == "GET" and (m := re.fullmatch(r"contents/(.+)", path)):
             if m[1] not in self.contents:
                 return missing()
@@ -217,6 +217,8 @@ class FakeGitHub:
                   "head": {"ref": payload["head"]}, "base": {"ref": payload["base"]}}
             self.prs.append(pr)
             return reply(pr, 201)
+        if method == "GET" and (m := re.fullmatch(r"pulls/(\d+)", path)):
+            return reply(self.prs[int(m[1]) - 1]) if 0 < int(m[1]) <= len(self.prs) else missing()
         if method == "PATCH" and (m := re.fullmatch(r"pulls/(\d+)", path)):
             pr = self.prs[int(m[1]) - 1]
             pr.update(payload)
