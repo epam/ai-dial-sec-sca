@@ -25,6 +25,7 @@ UNSUPPORTED_LOCKS = ("yarn.lock", "pnpm-lock.yaml", "Pipfile.lock", "*.lockfile"
 NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json")
 NPM_LOCK_VERSION = 3
 PARSE_ERRORS = (ValueError, RecursionError, MemoryError)  # what a hostile JSON or TOML text can raise
+SHAPE_ERRORS = (*PARSE_ERRORS, AttributeError, TypeError)  # and what a document of another shape than the reader expects raises
 MAX_LOCK_BYTES = 64 * 1024 * 1024
 PM_CONFIG = (".npmrc", "poetry.toml", "uv.toml")
 WRAPPER_HOST = "services.gradle.org"
