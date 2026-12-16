@@ -162,13 +162,40 @@ def test_a_mutated_artifact_is_refused_with_the_rule_slug(made, rule, case):
 CONTROLS = {  # the lockfile content is not re-derived: entries the solver may add pass when Base or Dev has them or their host is allowed
     "an extra transitive entry from the default host": lock("1.1.0", dep={"version": "1.0.0", "integrity": "sha512-d"}),
     "an extra transitive entry from registry.npmjs.org": lock("1.1.0", dep=entry("dep", "1.0.0")),
-    "a workspace link": lock("1.1.0", app={"link": True, "resolved": "packages/app"}),
 }
 
 
 @pytest.mark.parametrize("case", CONTROLS)
 def test_lockfile_entries_the_host_rule_admits_pass(made, case):
     assert made.verified(made.build(picked(made, made.stack(), CONTROLS[case]))).commits
+
+
+def linked(resolved: str) -> str:
+    return lock("1.1.0", app={"link": True, "resolved": resolved})
+
+
+def link_dev(made: Made, resolved: str) -> str:
+    """A dev commit (another history of Dev, the pick's dev commit its parent) whose lockfile holds the link."""
+    made.repo.git("checkout", "-q", "-b", f"link-{abs(hash(resolved))}", made.dev)
+    sha = made.repo.commit("link", {LOCK: linked(resolved)})
+    made.repo.git("checkout", "-q", picks.BRANCH)
+    return sha
+
+
+@pytest.mark.parametrize(("pick", "dev", "ok"), [
+    ("packages/app", "packages/app", True),  # the same link at Dev, inside the root
+    ("packages/app", None, False),  # a link neither Base nor Dev has
+    ("packages/app", "packages/other", False),  # another target than Dev's link
+    ("../outside", "../outside", False),  # the same link at Dev, outside the root
+    ("/etc", "/etc", False),
+    ("a/../../x", "a/../../x", False),
+])
+def test_an_npm_link_passes_only_as_the_same_link_of_base_or_dev_inside_the_root(made, pick, dev, ok):
+    path, sha = made.build(picked(made, made.stack(), linked(pick))), made.dev if dev is None else link_dev(made, dev)
+    if ok:
+        assert made.verified(path, dev=sha).commits
+    else:
+        assert made.refused(path, dev=sha) == "lock-entries"
 
 
 def test_an_entry_from_a_host_the_policy_allows_passes_and_without_it_is_refused(made):
