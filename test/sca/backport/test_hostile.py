@@ -267,6 +267,15 @@ def test_a_forged_trailer_in_a_dev_message_names_no_stack_commit_that_was_not_pi
     assert landed and reconcile.stack_of(messages) == landed  # the ids the branch names are exactly the picks made
 
 
+def test_a_forged_lane_line_in_a_dev_message_does_not_name_the_lane_of_the_stack_commit(git_repo):
+    line = Line(git_repo, {"package.json": PKG})
+    line.dev("bump\n\nBackport-lane: image\n\nmore text", {"package.json": PKG.replace("^1.0.0", "^1.0.1")})
+    stack = line.run()
+    message = Git(git_repo.path)("log", "-1", "--format=%B", stack.picks[0].new_sha)
+    assert "Backport-lane: image" in message and "Backport-lane: image" not in state.trailers(message)
+    assert "Backport-lane: deps" in state.trailers(message)
+
+
 def test_a_non_utf8_commit_message_is_picked_or_refused_with_a_code(git_repo):
     line = Line(git_repo, {"package.json": PKG})
     (git_repo.path / "message").write_bytes(b"bump \xff\xfe caf\xe9\n\nbody \x80\n")
