@@ -84,6 +84,7 @@ class PublishGit(Git):
                      auth=True, cwd=Path(path).parent)
         if done.returncode:
             raise InfraError(f"git clone failed: {done.stderr.decode('utf-8', 'replace')[-300:]}")
+        gitrepo.neutral_attributes(path)
         return g
 
 

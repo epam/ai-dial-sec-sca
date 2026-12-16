@@ -626,7 +626,7 @@ def test_blobs_are_uploaded_once_each_without_listing_the_parent_tree(stand, mon
     """Each blob a commit changes to is uploaded once per run (no ``ls-tree -r`` of the whole parent tree per commit); the tree self-check
     still holds."""
     listed, raw = [], PublishGit.raw
-    monkeypatch.setattr(PublishGit, "raw", lambda self, *args, **kw: (listed.append(args) if args[0] == "ls-tree" and "--name-only" not in args else None) or raw(self, *args, **kw))
+    monkeypatch.setattr(PublishGit, "raw", lambda self, *args, **kw: (listed.append(args) if args[0] == "ls-tree" and "--name-only" not in args and "--" not in args else None) or raw(self, *args, **kw))
     out = stand.publish()
     assert out["branch"]["action"] == "created" and listed == []
     blobs = [x["content"] for (m, u), x in zip(stand.w.fake.calls[stand.start:], stand.w.fake.payloads[stand.start:]) if m == "POST" and u.endswith("/git/blobs")]

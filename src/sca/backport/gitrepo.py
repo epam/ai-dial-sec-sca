@@ -43,17 +43,22 @@ def auth(token: str | None) -> dict[str, str]:
             "GIT_CONFIG_VALUE_0": "AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode()} if token else {}
 
 
+def neutral_attributes(path: Path | str) -> None:
+    """No conversion of the working tree (eol, text, ident, filters such as lfs, working-tree-encoding) and no merge driver of the repo's own
+    ``.gitattributes`` (``!merge``: unspecified, the default text merge; ``-merge`` would mean binary): ``info/attributes`` wins over the tree's
+    files, and ``merge-tree`` and ``cherry-pick`` read it as well (git 2.40)."""
+    info = Path(path) / ".git" / "info"
+    info.mkdir(parents=True, exist_ok=True)
+    (info / "attributes").write_bytes(b"* -text -eol -ident -filter -working-tree-encoding !merge\n")
+
+
 def clone(url: str, path: Path | str, token: str | None = None) -> Git:
     """A full clone without checkout (Base and Dev are fetched by the caller's refs), set up so that no attribute or ``core.autocrlf`` converts a file. The ``token`` goes into the environment of this one
     call as an HTTP header, never into the URL or the repo's config."""
     done = subprocess.run(["git", *CONFIG, "clone", "-q", "--no-checkout", str(url), str(path)], env={**ENV, **auth(token)}, check=False, capture_output=True)
     if done.returncode:
         raise RuntimeError(f"git clone failed: {done.stderr.decode('utf-8', 'replace')[-300:]}")
-    # no conversion of the working tree (eol, text, ident, filters such as lfs, working-tree-encoding): files are bytes, as in the blobs; the repo's own
-    # ``.gitattributes`` is not touched, ``info/attributes`` wins over it for these attributes
-    info = Path(path) / ".git" / "info"
-    info.mkdir(parents=True, exist_ok=True)
-    (info / "attributes").write_bytes(b"* -text -eol -ident -filter -working-tree-encoding\n")
+    neutral_attributes(path)
     g = Git(path)
     g("config", "core.autocrlf", "false")
     return g

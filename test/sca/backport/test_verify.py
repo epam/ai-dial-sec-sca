@@ -332,10 +332,12 @@ def manifest_a_b(a: str, b: str, override: str | None = None) -> str:
     return "\n".join([*lines, *([f'    "y": "{override}"'] if override else []), "  }", "}"]) + "\n"
 
 
-def partly_in_base(repo, base_text: str, release_text: str, dev_text: str):
+def partly_in_base(repo, base_text: str, release_text: str, dev_text: str, attributes: str | None = None):
     """Base carries a release fix of the manifest, Dev the full change and a lockfile change; ``picks.run`` picks the dev commit: the picked
     work branch is checked out in ``g``. Returns ``(g, dev sha, base sha, pick commits)``."""
-    line = Line(repo, {"package.json": base_text, "poetry.lock": "lock 1\n"})
+    if attributes:
+        gitrepo.neutral_attributes(repo.path)  # the producer's own clone is neutral as well
+    line = Line(repo, {"package.json": base_text, "poetry.lock": "lock 1\n", **({".gitattributes": attributes} if attributes else {})})
     line.base("release fix", {"package.json": release_text})
     dev = line.dev("bump a and b", {"package.json": dev_text, "poetry.lock": "lock 2\n"})
     stack = line.run()
@@ -372,6 +374,32 @@ def test_a_pick_that_is_not_the_merge_of_the_dev_commit_is_refused(git_repo, cas
     with pytest.raises(Refusal) as error:
         verify.check_pick(g, base_sha, verify.read(g, base_sha, g("rev-parse", "HEAD")), dev)
     assert error.value.rule == "pick", case
+
+
+@pytest.mark.parametrize("driver", ["merge=union", "-merge"])
+def test_a_repo_merge_driver_does_not_change_the_verify_result(git_repo, tmp_path, driver):
+    """``-merge`` (binary) turns the clean 3-way merge of a pick into a conflict where the repo's attributes are read (``merge-tree`` reads
+    the worktree's and the index's, never the tree's: a clone without checkout is immune, one with a checkout is not); the clone's ``info/attributes`` wins."""
+    base, release, dev_text = manifest_a_b("1.0.0", "1.0.0"), manifest_a_b("1.0.1", "1.0.0"), manifest_a_b("1.0.1", "1.0.1", "2")
+    g, dev, base_sha, commits = partly_in_base(git_repo, base, release, dev_text, attributes=f"package.json {driver}\n")
+    scratch = PublishGit.clone(str(git_repo.path), tmp_path / "scratch")
+    verify.check_pick(scratch, base_sha, commits, dev)
+    scratch.raw("checkout", "-q", "--detach", base_sha)  # a worktree with the repo's .gitattributes
+    verify.check_pick(scratch, base_sha, commits, dev)
+    if driver == "-merge":
+        (scratch.path / ".git" / "info" / "attributes").unlink()
+        with pytest.raises(Refusal) as error:
+            verify.check_pick(scratch, base_sha, commits, dev)
+        assert error.value.rule == "pick"
+
+
+def test_a_mode_change_of_a_manifest_in_a_pick_is_refused(git_repo):
+    g, dev, base_sha, commits = partly_in_base(git_repo, manifest_a_b("1.0.0", "1.0.0"), manifest_a_b("1.0.1", "1.0.0"), manifest_a_b("1.0.1", "1.0.1", "2"))
+    g("update-index", "--chmod=+x", "package.json")
+    g("commit", "-q", "--amend", "--no-edit")
+    with pytest.raises(Refusal) as error:
+        verify.check_pick(g, base_sha, verify.read(g, base_sha, g("rev-parse", "HEAD")), dev)
+    assert error.value.rule == "pick"
 
 
 def test_a_git_older_than_2_40_fails_closed(git_repo, monkeypatch):

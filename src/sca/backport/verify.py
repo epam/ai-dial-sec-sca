@@ -248,13 +248,24 @@ def live_of(g: Git, base: str):
     return lambda path: files.is_dep(path) and files.ecosystem(path) not in dead
 
 
+_GIT_OK: set[str] = set()  # the clone paths whose git is checked: once per process and clone
+
+
+def git_floor(g: Git) -> None:
+    key = str(g.path)
+    if key in _GIT_OK:
+        return
+    version = g.raw("version").stdout.decode()
+    if (m := re.match(r"git version (\d+)\.(\d+)", version)) is None or tuple(map(int, m.groups())) < (2, 40):
+        raise Refusal("pick", f"{version.strip()!r} is older than git 2.40: a partly applied pick cannot be re-derived")
+    _GIT_OK.add(key)
+
+
 def merged(g: Git, ours: str, parent: str, sha: str) -> tuple[str, set[str]]:
     """The 3-way merge ``git cherry-pick -n`` computes: ``parent..sha`` onto ``ours`` (hunks already in ``ours`` drop out). ``merge-tree --write-tree``
     needs git 2.40 (``--merge-base``), older fails closed. Output with ``-z`` (git-merge-tree, OUTPUT): the tree oid, NUL, the conflicted
     paths (``--name-only``) each NUL-terminated, an empty field, then messages; exit 0 clean, 1 conflicts, else an error."""
-    version = g.raw("version").stdout.decode()
-    if (m := re.match(r"git version (\d+)\.(\d+)", version)) is None or tuple(map(int, m.groups())) < (2, 40):
-        raise Refusal("pick", f"{version.strip()!r} is older than git 2.40: a partly applied pick cannot be re-derived")
+    git_floor(g)
     done = g.raw("merge-tree", "--write-tree", "-z", "--name-only", f"--merge-base={parent}", ours, sha, check=False)
     tree, *rest = done.stdout.decode("utf-8", "surrogateescape").split("\0")
     if done.returncode not in (0, 1) or not re.fullmatch(r"[0-9a-f]{40,64}", tree):
@@ -264,6 +275,11 @@ def merged(g: Git, ours: str, parent: str, sha: str) -> tuple[str, set[str]]:
 
 def oid(g: Git, rev: str, path: str) -> str:
     return g.raw("rev-parse", "--verify", "-q", f"{rev}:{path}", check=False).stdout.decode().strip()
+
+
+def mode_oid(g: Git, rev: str, path: str) -> str:
+    """``<mode> <oid>`` of ``path`` at ``rev`` (empty when absent): a mode change is a change too."""
+    return g.raw("ls-tree", "-z", rev, "--", path, check=False).stdout.decode("utf-8", "surrogateescape").split("\t")[0]
 
 
 def check_pick(g: Git, base: str, commits: Sequence[Commit], dev_sha: str) -> None:
@@ -290,7 +306,7 @@ def check_pick(g: Git, base: str, commits: Sequence[Commit], dev_sha: str) -> No
             d = theirs.get(e.path)
             if d is None or (e.new is None and d.new is not None) or (not files.is_lock(e.path) and (
                     (e.mode, e.old is None, e.new is None) != (d.mode, d.old is None, d.new is None)
-                    or e.path in conflicted or oid(g, tree, e.path) != oid(g, c.sha, e.path))):
+                    or e.path in conflicted or mode_oid(g, tree, e.path) != mode_oid(g, c.sha, e.path))):
                 raise Refusal("pick", f"{c.sha}: {e.path!r} is not the change of {sha} to that path")
         kept = {p for p in theirs if live(p)}
         if (how == "full") != (kept == set(theirs)):
