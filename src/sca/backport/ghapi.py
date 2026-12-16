@@ -16,6 +16,7 @@ from typing import Any
 API = "https://api.github.com"
 RETRIES = 3  # a rate-limited answer is retried this many times (the only retry rule)
 PAGES = 1000  # the pages of one listing read at most
+MAX_WAIT = 300  # seconds: a longer wait is not taken (the App token is held while the run sleeps), the call fails
 BACKOFF = 60  # seconds, times the number of the retry, when GitHub gives no Retry-After
 NEXT = re.compile(r'<([^>]+)>;\s*rel="next"')
 
@@ -115,7 +116,9 @@ class GitHub:
             response = self.transport(method, url, self.headers, body)
             if not rate_limited(response) or retry == RETRIES:
                 break
-            self.sleep(wait_of(response, retry, time.time()))
+            if (wait := wait_of(response, retry, time.time())) > MAX_WAIT:
+                break  # answered as it is: the rate limit raises below
+            self.sleep(wait)
         if response.status in (301, 302, 307) and method == "GET" and "location" in response.headers:
             response = self.transport("GET", response.headers["location"], {}, None)  # signed URL: no token
         if response.status >= 400:
