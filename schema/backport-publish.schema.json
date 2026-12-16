@@ -41,6 +41,7 @@
         {"type": "object", "required": ["rule", "detail"], "additionalProperties": false, "properties": {"rule": {"type": "string"}, "detail": {"type": "string"}}}
       ]
     },
-    "error": {"type": ["string", "null"]}
+    "error": {"type": ["string", "null"]},
+    "note": {"type": "string", "description": "why nothing was done when that is no failure: the policy is off, or the write conflict (line: write-conflict)"}
   }
 }

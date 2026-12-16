@@ -1,5 +1,5 @@
-"""``publish.run`` up to the bundle path (step 6 of M6): the checks of section 2 (artifact, identity of repo and line, policy at the anchored dev
-sha, ``failed``, dry run), base moved, the dev anchor and the window-exit close, on the ``Sim`` world. Every test that must not write asserts
+"""``publish.run`` on the ``Sim`` world: the checks of section 2 (artifact, identity of repo and line, policy at the anchored dev sha,
+``failed``, dry run), base moved, the dev anchor, the window-exit close, and the bundle path (re-render, branch decision, writes). Every test that must not write asserts
 that no call but a GET (and the read-only ``repository`` query of the read client) reached GitHub; every write uses the App token, every read
 the workflow token."""
 
@@ -8,15 +8,14 @@ from __future__ import annotations
 import json
 
 import pytest
-from sim import Sim, check
+from sim import APP, READ, Sim, check
 from worlds import REPO
 
 from sca.backport import publish, state
 from sca.backport.ghapi import GitHub
-from sca.backport.publish import Publish, invalid
+from sca.backport.publish import Publish, PublishGit, invalid
 from sca.backport.verify import Identity
 
-READ, APP = "read-token", "app-token"
 APPID = Identity("app", 42)
 NAME = "heads/sca-backport/release-1.2"
 
@@ -27,8 +26,8 @@ def written(w: Sim, start: int = 0) -> list[tuple[str, str]]:
 
 
 def tokens_ok(w: Sim, start: int = 0) -> bool:
-    """Writes with the App token only, reads with the workflow token only."""
-    return all((t == READ) == (m == "GET" or u.endswith("/graphql")) and t in (READ, APP) for (m, u), t in list(zip(w.fake.calls, w.fake.tokens))[start:])
+    """Writes with the App token only, reads with the workflow token only (GraphQL: the ``repository`` query reads, ``updateRefs`` writes)."""
+    return all(t in (READ, APP) if u.endswith("/graphql") else t == (READ if m == "GET" else APP) for (m, u), t in list(zip(w.fake.calls, w.fake.tokens))[start:])
 
 
 class Stand:
@@ -46,7 +45,7 @@ class Stand:
         w = self.w
         self.start = start = len(w.fake.calls)
         args = {"read": GitHub(READ, w.fake, sleep=self.sleeps.append), "write": GitHub(APP, w.fake, sleep=self.sleeps.append), "repo": REPO, "artifact": w.out,
-                "app": APPID, "output": w.tmp / "publish.json", "sleep": self.sleeps.append, **over}
+                "app": APPID, "output": w.tmp / "publish.json", "sleep": self.sleeps.append, "clone": lambda dest: PublishGit.clone(str(w.origin.path), dest), **over}
         out = publish.run(Publish(**args))
         check("backport-publish", out)
         assert json.loads(args["output"].read_text()) == out and tokens_ok(w, start)
@@ -78,7 +77,7 @@ def closing(tmp_path) -> Stand:
     (tmp_path / "b").mkdir()
     w = Sim(tmp_path / "b")
     w.dev("4.17.21")
-    w.publish(w.run())
+    w.publish_real(w.run())
     for line in ("1.3", "1.4"):
         w.origin.git("branch", f"release-{line}", "release-1.2")
     w.sync()
@@ -96,13 +95,15 @@ def failed(out: dict, text: str) -> None:
     assert out["codes"][-1] == "failed" and text in out["error"] and out["writes"] == [] and out["refusal"] is None and publish.exit_code(out) == 1
 
 
-def test_a_clean_bundle_plan_reaches_the_bundle_path_after_the_checks_and_the_reads(stand):
-    with pytest.raises(NotImplementedError):  # the seam of step 7
-        stand.publish()
-    reads = [(m, u.split("/repos/")[-1].split("?")[0]) for m, u in stand.calls]
-    assert reads == [("GET", "example/repo/contents/.github/sca-backport.toml"), ("GET", "example/repo/git/ref/heads/release-1.2"),
-                     ("GET", f"example/repo/compare/{stand.doc['dev']['sha']}...development"), ("POST", "https://api.github.com/graphql")]
-    assert tokens_ok(stand.w, stand.start) and stand.w.fake.tokens[-4:] == [READ] * 4  # the repository query is a read of the read client
+def test_a_clean_bundle_plan_reads_everything_before_the_first_write(stand):
+    out = stand.publish()
+    assert (out["branch"]["action"], out["pr"]["action"], out["codes"][-1]) == ("created", "created", stand.doc["codes"][-1])
+    calls = [(m, u.split("/repos/")[-1].split("?")[0]) for m, u in stand.calls]
+    first = next(i for i, (m, u) in enumerate(calls) if m != "GET" and not u.endswith("graphql"))
+    assert calls[:4] == [("GET", "example/repo/contents/.github/sca-backport.toml"), ("GET", "example/repo/git/ref/heads/release-1.2"),
+                         ("GET", f"example/repo/compare/{stand.doc['dev']['sha']}...development"), ("POST", "https://api.github.com/graphql")]
+    assert stand.w.fake.tokens[stand.start + 3] == READ and calls[first] == ("POST", "example/repo/git/blobs")  # the repository query is a read of the read client
+    assert all(m == "GET" for m, _ in calls[4:first]) and ("GET", "example/repo/git/ref/heads/sca-backport/release-1.2") in calls[4:first]
 
 
 @pytest.mark.parametrize("what", ["another repo", "another line", "a branch of another line"])
@@ -167,8 +168,7 @@ def test_a_dev_sha_on_a_diverged_branch_is_refused_and_one_behind_the_tip_passes
     assert side[:12] in out["refusal"]["detail"] and "diverged" in out["refusal"]["detail"]
     stand.w.dev("4.17.23", "later")  # the branch moved past the run: the document's dev sha is behind the tip
     stand.edit(dev=stand.doc["dev"] | {"sha": stand.w.origin.git("rev-parse", "development~1")})
-    with pytest.raises(NotImplementedError):
-        stand.publish()
+    assert stand.publish()["refusal"] is None
 
 
 def test_a_base_that_moved_after_the_run_is_base_moved_and_nothing_is_written(stand):
@@ -187,7 +187,7 @@ def test_a_close_does_not_read_the_base(closing):
 def test_9_a_line_that_leaves_the_window_gets_one_comment_then_the_close_and_keeps_its_branch(closing):
     w, tip, pr = closing.w, closing.w.fake.refs[NAME], dict(closing.w.fake.prs[0])
     out = closing.publish()
-    assert out["pr"] == {"number": 1, "url": "u", "action": "closed"} and out["branch"]["action"] == "noop" and publish.exit_code(out) == 0
+    assert out["pr"] == {"number": 1, "url": "https://github.com/example/repo/pull/1", "action": "closed"} and out["branch"]["action"] == "noop" and publish.exit_code(out) == 0
     assert out["writes"] == [{"op": "comment", "number": 1, "code": "line: outside-window"}, {"op": "close-pr", "number": 1}]
     assert [(m, u) for m, u in closing.writes] == [("POST", "example/repo/issues/1/comments"), ("PATCH", "example/repo/pulls/1")]
     (comment,) = w.fake.comments[1]
@@ -231,17 +231,117 @@ def test_a_failing_comment_leaves_the_pr_open(closing):
     assert closing.w.fake.prs[0]["state"] == "open" and closing.w.fake.comments == {}
 
 
+def test_a_close_after_a_failed_close_does_not_comment_twice(closing):
+    fake = closing.w.fake
+    fake.before("issues/1/comments", lambda: fake.before("issues/1/comments", lambda: fake.inject("pulls/1", 500)))  # the PATCH after the comment fails
+    failed(closing.publish(), "HTTP 500")
+    assert fake.prs[0]["state"] == "open" and len(fake.comments[1]) == 1
+    out = closing.publish()
+    assert out["pr"]["action"] == "closed" and out["writes"] == [{"op": "close-pr", "number": 1}] and len(fake.comments[1]) == 1
+    assert closing.writes == [("PATCH", "example/repo/pulls/1")]
+
+
+# -- the bundle path ---------------------------------------------------------------------------------------------------------------------
+def test_published_commits_carry_the_app_identity_the_bundle_dates_and_the_trailers(stand):
+    out = stand.publish()
+    fake, tip = stand.w.fake, stand.w.fake.refs[NAME]
+    assert out["branch"] == {"name": NAME.removeprefix("heads/"), "action": "created", "prev_sha": None, "head_sha": tip}
+    bundle_tip = stand.w.origin.git("rev-parse", "HEAD")  # not the published commit: the run's commits live in its own clone
+    made = [c for c in fake.ancestors(tip) if "committer" in fake.commits[c]]
+    assert len(made) == len(stand.doc["stack"]) and bundle_tip not in made
+    for sha in made:
+        c = fake.commits[sha]
+        assert c["author"]["name"] == c["committer"]["name"] == "app[bot]" and c["author"]["email"] == "42+app[bot]@users.noreply.github.com" == c["committer"]["email"]
+        assert state.stack_ids(c["message"]) and "Backport-lane: deps" in c["message"] and not any(p.startswith(".github/") for p in fake.flatten(c["tree"]))
+    assert [i for sha in reversed(made) for i in state.stack_ids(fake.commits[sha]["message"])] == stand.doc["stack"]
+    assert fake.prs[0]["draft"] is True and fake.prs[0]["title"] == "chore(deps): security backport release-1.2 from development"
+
+
+def test_a_rerun_with_signing_on_writes_no_second_commit_branch_pr_or_label(stand):
+    stand.w.fake.signing = True  # every API commit gets a new sha: the rerun rule must not compare shas
+    stand.publish()
+    tip, prs, labels, commits = stand.w.fake.refs[NAME], [dict(p) for p in stand.w.fake.prs], dict(stand.w.fake.labels), len(stand.w.fake.commits)
+    out = stand.publish()
+    assert (out["branch"]["action"], out["pr"]["action"], out["writes"]) == ("noop", "none", []) and stand.writes == []
+    assert stand.w.fake.refs[NAME] == tip and stand.w.fake.prs == prs and stand.w.fake.labels == labels and len(stand.w.fake.commits) == commits
+
+
+def test_two_parallel_instances_leave_one_branch_write_and_one_pr(stand):
+    fake, other = stand.w.fake, {}
+    second = lambda: other.update(publish.run(Publish(GitHub(READ, fake), GitHub(APP, fake), REPO, stand.w.out, APPID, stand.w.tmp / "other.json",  # noqa: E731
+                                                      clone=lambda dest: PublishGit.clone(str(stand.w.origin.path), dest), sleep=lambda s: None)))
+    fake.before("git/refs", second)  # the other instance runs to its end between this one's commits and its ref call
+    out = stand.publish()
+    assert (other["branch"]["action"], other["pr"]["action"]) == ("created", "created")
+    assert (out["branch"]["action"], out["pr"]["action"]) == ("noop", "none") and "line: write-conflict" not in out["codes"]  # 422: ref exists, then 422: PR exists
+    assert len(fake.prs) == 1 and fake.prs[0]["labels"] == [{"name": stand.doc["pr"]["label"]}]
+
+
+def test_an_update_swaps_the_priority_label_and_keeps_hold(stand):
+    stand.publish()
+    fake = stand.w.fake
+    other = "sca-backport:critical" if stand.doc["pr"]["label"] == "sca-backport:routine" else "sca-backport:routine"
+    fake.prs[0]["labels"] = [{"name": other}, {"name": state.HOLD}]
+    out = stand.publish()
+    assert [x["name"] for x in fake.prs[0]["labels"]] == [state.HOLD, stand.doc["pr"]["label"]] and out["pr"]["action"] == "updated"
+    assert stand.writes == [("POST", "example/repo/issues/1/labels"), ("DELETE", f"example/repo/issues/1/labels/{other.replace(':', '%3A')}")]
+    assert fake.prs[0]["draft"] is True and fake.prs[0]["state"] == "open"
+
+
+def test_a_tampered_body_is_failed_and_nothing_is_written(stand):
+    body = stand.w.out / "pr-body.md"
+    body.write_text(body.read_text().replace("## Summary", "## Summary\n\n@everyone see https://evil.example"))
+    failed(stand.publish(), "pr-body.md")
+    assert stand.writes == []
+    stand.edit(pr={**stand.doc["pr"], "label": state.HOLD})  # a label the document may not set
+    body.write_text(publish.render.body(stand.doc))
+    failed(stand.publish(), "priority label")
+    assert stand.writes == []
+
+
+def test_a_tree_that_does_not_come_out_as_the_bundles_is_failed_before_any_ref_write(stand, monkeypatch):
+    fake = stand.w.fake
+    make = fake.make_tree
+    monkeypatch.setattr(fake, "make_tree", lambda payload: make({**payload, "tree": [{**payload["tree"][0], "mode": "100755"}, *payload["tree"][1:]]}))
+    failed(stand.publish(), "self-check")
+    assert NAME not in fake.refs and fake.prs == [] and {u for _, u in stand.writes} == {"example/repo/git/blobs", "example/repo/git/trees"}
+
+
+def test_a_stale_lease_is_a_write_conflict_and_another_graphql_error_is_failed(stand, monkeypatch):
+    from sca.backport.ghapi import GitHubError
+    stale = GitHubError(200, "x", "graphql", [{"path": ["updateRefs"], "message": f"Expected {'a' * 40} but ref refs/heads/x is {'b' * 40}"}])
+    assert publish.stale_lease(stale) and not publish.stale_lease(GitHubError(200, "x", "graphql", [{"message": "Ref x is not a fast-forward"}]))
+    assert not publish.stale_lease(GitHubError(422, "x", "u", stale.errors)) and not publish.stale_lease(GitHubError(200, "x", "graphql", ["Expected"]))
+    w = stand.w
+    stand.publish()
+    w.publish_real()  # the Sim's origin learns the published branch
+    w.dev("4.17.21", "bump other", other="1.1.0")
+    stand.doc = w.run()
+    assert stand.doc["branch"]["action"] in ("updated", "rebuilt")
+    graphql = w.fake.graphql
+    monkeypatch.setattr(w.fake, "graphql", lambda payload: {"data": None, "errors": [{"message": "Something went wrong"}]} if "updateRefs" in payload["query"] else graphql(payload))
+    tip = w.fake.refs[NAME]
+    failed(stand.publish(), "Something went wrong")
+    assert w.fake.refs[NAME] == tip
+
+
 # -- policy, dry run, failed ------------------------------------------------------------------------------------------------------------
-def test_a_policy_that_is_missing_invalid_disabled_or_excludes_the_line_stops_a_branch_write(stand):
-    for text in ("", "enabled = true\nnonsense = 1\n", "enabled = false\n", 'enabled = true\n[lines."1.2"]\nexclude = true\n'):
-        stand.policy(text)
+def test_a_policy_that_is_missing_or_disabled_is_a_quiet_exit_0_and_writes_nothing(stand):
+    for text in ("", "enabled = false\n", None):  # an empty file, the kill switch, no file (not opted in)
+        stand.w.fake.contents.pop(".github/sca-backport.toml") if text is None else stand.policy(text)
         out = stand.publish()
-        assert out["codes"][-1] == "failed" and publish.exit_code(out) == 1 and out["writes"] == [] and stand.writes == []
-    stand.w.fake.contents.pop(".github/sca-backport.toml")
-    failed(stand.publish(), "policy")
+        assert publish.exit_code(out) == 0 and "not enabled" in out["note"] and out["writes"] == [] and stand.writes == [] and out["refusal"] is out["error"] is None
+        assert (out["branch"]["action"], out["pr"]["action"]) == ("noop", "none") and [m for m, _ in stand.calls] == ["GET"]  # the policy only
     stand.policy("enabled = true\n")
-    with pytest.raises(NotImplementedError):
-        stand.publish()
+    assert stand.publish()["branch"]["action"] == "created"
+
+
+def test_an_invalid_policy_is_failed_and_an_excluded_line_refuses_a_branch_write(stand):
+    stand.policy("enabled = true\nnonsense = 1\n")
+    failed(stand.publish(), "policy")
+    stand.policy('enabled = true\n[lines."1.2"]\nexclude = true\n')
+    refused(stand.publish(), "policy")
+    assert stand.writes == [] and [m for m, _ in stand.calls] == ["GET"]
 
 
 def test_an_excluded_line_still_gets_its_pr_closed(closing):
@@ -252,14 +352,12 @@ def test_an_excluded_line_still_gets_its_pr_closed(closing):
 
 
 def test_the_policy_is_the_one_at_the_dev_sha_and_a_local_file_overrides_it(stand, tmp_path):
-    with pytest.raises(NotImplementedError):
-        stand.publish()
+    stand.publish(dry_run=True)
     assert f"ref={stand.doc['dev']['sha']}" in next(u for m, u in stand.calls if "contents" in u)
     local = tmp_path / "off.toml"
     local.write_text("enabled = false\n")
-    stand.calls.clear()
-    failed(stand.publish(policy=local), "not enabled")
-    assert not any("contents" in u for m, u in stand.calls)
+    out = stand.publish(policy=local)
+    assert "not enabled" in out["note"] and stand.calls == [] and stand.writes == []
 
 
 @pytest.mark.parametrize(("flag", "toml", "doc_flag"), [(True, "enabled = true\n", False), (False, "enabled = true\ndry_run = true\n", False), (True, "enabled = true\n", True),
