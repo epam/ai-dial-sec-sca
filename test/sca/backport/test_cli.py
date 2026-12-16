@@ -25,13 +25,13 @@ def test_publish_documents_its_inputs_and_needs_both_tokens(capsys, monkeypatch,
     with pytest.raises(SystemExit) as stop:
         main(["backport", "publish", "--help"])
     out = capsys.readouterr().out
-    assert stop.value.code == 0 and all(x in out for x in ("--artifact-dir", "--app-slug", "--app-user-id", "--dry-run", "SCA_APP_TOKEN"))
+    assert stop.value.code == 0 and all(x in out for x in ("--artifact-dir", "--line", "--app-slug", "--app-user-id", "--dry-run", "SCA_APP_TOKEN"))
     with pytest.raises(SystemExit):
         main(["backport", "publish", "--artifact-dir", str(tmp_path)])  # the App identity is required
     for name in ("GITHUB_TOKEN", "SCA_APP_TOKEN", "GH_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GITHUB_TOKEN", "read")
-    assert main(["backport", "publish", "--artifact-dir", str(tmp_path), "--repo", REPO, "--app-slug", "app", "--app-user-id", "1"]) == 2
+    assert main(["backport", "publish", "--artifact-dir", str(tmp_path), "--repo", REPO, "--line", "1.2", "--app-slug", "app", "--app-user-id", "1"]) == 2
     assert "SCA_APP_TOKEN" in capsys.readouterr().err
 
 

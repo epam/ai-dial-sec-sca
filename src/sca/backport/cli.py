@@ -61,11 +61,12 @@ def add_publish_arguments(parser: argparse.ArgumentParser) -> None:
     """Reads (and the scratch clone) use ``GITHUB_TOKEN``, writes only ``SCA_APP_TOKEN`` (the App installation token)."""
     parser.add_argument("--artifact-dir", type=Path, required=True, help="the output of `sca backport run`: backport.json, pr-body.md, stack.bundle")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"), help="owner/name (default $GITHUB_REPOSITORY); the document must be of it")
+    parser.add_argument("--line", required=True, help="the line X.Y the run built; the document must be of it")
     parser.add_argument("--app-slug", required=True, help="slug of the App: the published commits are authored by <slug>[bot]")
     parser.add_argument("--app-user-id", type=int, required=True, help="user id of <slug>[bot] (the noreply email of the commits)")
     parser.add_argument("--dev-branch", default="development", help="the dev sha of the document must be on it")
     parser.add_argument("--dry-run", action="store_true", help="verify and list the planned writes in publish.json, write nothing")
-    parser.add_argument("--policy", type=Path, help=f"a local policy file instead of {policy.PATH} at the dev sha")
+    parser.add_argument("--policy", type=Path, help=f"a local policy file instead of {policy.PATH} at the dev branch tip")
     parser.add_argument("--min-release-age-days", type=int, default=3, help="as given to `sca backport run`: the min-age hold is judged again")
     parser.add_argument("--output", type=Path, default=Path("publish.json"))
 
@@ -169,7 +170,7 @@ def publish_job(args: argparse.Namespace, read: GitHub | None = None, write: Git
         return 2
     url = f"https://github.com/{args.repo}.git"
     out = publish.run(publish.Publish(read or GitHub(token), write or GitHub(app or ""), args.repo, args.artifact_dir, Identity(args.app_slug, args.app_user_id),
-                                      args.output, clone=clone or (lambda dest: publish.PublishGit.clone(url, dest, token)), sleep=sleep,
+                                      args.output, args.line, clone=clone or (lambda dest: publish.PublishGit.clone(url, dest, token)), sleep=sleep,
                                       dev_branch=args.dev_branch, dry_run=args.dry_run, policy=args.policy, registry=registry or Registry(),
                                       min_age_days=args.min_release_age_days, now=now or datetime.now(UTC)))
     print(f"{out['line']}	{', '.join(out['codes']) or 'none'}	branch={out['branch']['action']} pr={out['pr']['action']}"

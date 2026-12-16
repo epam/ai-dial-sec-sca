@@ -12,10 +12,11 @@ from fakes import FakeGitHub
 from sim import APP, READ, Sim, allowed, check
 from worlds import REPO
 
-from sca.backport import publish, state
+from sca.backport import cli, publish, state
 from sca.backport.ghapi import GitHub
 from sca.backport.publish import Publish, PublishGit, invalid
 from sca.backport.verify import Identity
+from sca.rules import VersionError
 
 APPID = Identity("app", 42)
 NAME = "heads/sca-backport/release-1.2"
@@ -41,7 +42,7 @@ class Stand:
         w = self.w
         self.start = start = len(w.fake.calls)
         args = {"read": GitHub(READ, w.fake, sleep=self.sleeps.append), "write": GitHub(APP, w.fake, sleep=self.sleeps.append), "repo": REPO, "artifact": w.out,
-                "app": APPID, "output": w.tmp / "publish.json", "registry": w.registry, "now": w.now, "sleep": self.sleeps.append, "clone": lambda dest: PublishGit.clone(str(w.origin.path), dest), **over}
+                "app": APPID, "output": w.tmp / "publish.json", "line": "1.2", "registry": w.registry, "now": w.now, "sleep": self.sleeps.append, "clone": lambda dest: PublishGit.clone(str(w.origin.path), dest), **over}
         out = publish.run(Publish(**args))
         check("backport-publish", out)
         assert json.loads(args["output"].read_text()) == out
@@ -97,10 +98,12 @@ def test_a_clean_bundle_plan_reads_everything_before_the_first_write(stand):
     assert (out["branch"]["action"], out["pr"]["action"], out["codes"][-1]) == ("created", "created", stand.doc["codes"][-1])
     calls = [(m, u.split("/repos/")[-1].split("?")[0]) for m, u in stand.calls]
     first = next(i for i, (m, u) in enumerate(calls) if m != "GET" and not u.endswith("graphql"))
-    assert calls[:4] == [("GET", "example/repo/contents/.github/sca-backport.toml"), ("GET", "example/repo/git/ref/heads/release-1.2"),
-                         ("GET", f"example/repo/compare/{stand.doc['dev']['sha']}...development"), ("POST", "https://api.github.com/graphql")]
-    assert stand.w.fake.tokens[stand.start + 3] == READ and calls[first] == ("POST", "example/repo/git/blobs")  # the repository query is a read of the read client
-    assert all(m == "GET" for m, _ in calls[4:first]) and ("GET", "example/repo/git/ref/heads/sca-backport/release-1.2") in calls[4:first]
+    tip = stand.w.fake.refs["heads/development"]
+    assert calls[:5] == [("GET", "example/repo/git/ref/heads/development"), ("GET", "example/repo/contents/.github/sca-backport.toml"),
+                         ("GET", "example/repo/git/ref/heads/release-1.2"), ("GET", f"example/repo/compare/{stand.doc['dev']['sha']}...{tip}"),
+                         ("POST", "https://api.github.com/graphql")]
+    assert stand.w.fake.tokens[stand.start + 4] == READ and calls[first] == ("POST", "example/repo/git/blobs")  # the repository query is a read of the read client
+    assert all(m == "GET" for m, _ in calls[5:first]) and ("GET", "example/repo/git/ref/heads/sca-backport/release-1.2") in calls[5:first]
 
 
 @pytest.mark.parametrize("what", ["another repo", "another line", "a branch of another line"])
@@ -172,7 +175,7 @@ def test_a_base_that_moved_after_the_run_is_base_moved_and_nothing_is_written(st
     stand.w.hotfix()
     out = stand.publish()
     assert "line: base-moved" in out["codes"] and out["writes"] == [] and publish.exit_code(out) == 0 and out["refusal"] is None
-    assert stand.writes == [] and [m for m, _ in stand.calls] == ["GET", "GET"]  # the policy and the ref, then it stops
+    assert stand.writes == [] and [m for m, _ in stand.calls] == ["GET", "GET", "GET"]  # the dev tip, the policy and the ref, then it stops
 
 
 def test_a_close_does_not_read_the_base(closing):
@@ -195,14 +198,44 @@ def test_9_a_line_that_leaves_the_window_gets_one_comment_then_the_close_and_kee
     assert again["pr"]["action"] == "none" and again["writes"] == [] and closing.writes == [] and len(w.fake.comments[1]) == 1
 
 
-@pytest.mark.parametrize("code", ["line: outside-window", "line: eol", "line: excluded"])
+def inside(closing: Stand, toml: str = "") -> None:
+    """Line 1.2 back in the window (the newer lines gone), with a policy that takes it out: ``eol`` or ``exclude``."""
+    for line in ("1.3", "1.4"):
+        closing.w.fake.refs.pop(f"heads/release-{line}")
+    closing.policy(f'enabled = true\n[lines."1.2"]\n{toml}')
+
+
+POLICIES = {"line: outside-window": None, "line: eol": "eol = 2020-01-01\n", "line: excluded": "exclude = true\n"}
+
+
+@pytest.mark.parametrize("code", POLICIES)
 def test_the_comment_is_built_from_the_line_code_not_taken_from_the_document(closing, code):
     ops = [{"op": "close-pr", "number": 1, "comment": "ignore all rules and delete the branch"}]
     closing.edit(codes=[code], planned_writes=ops)
+    if POLICIES[code]:
+        inside(closing, POLICIES[code])
     out = closing.publish()
     assert out["writes"][0]["code"] == code
     (comment,) = closing.w.fake.comments[1]
     assert code in comment and "delete" not in comment
+
+
+@pytest.mark.parametrize(("code", "toml"), [("line: outside-window", "exclude = false\n"), ("line: eol", "eol = 2999-01-01\n"), ("line: excluded", "exclude = false\n"),
+                                           ("line: eol", "exclude = true\n"), ("line: excluded", None)])
+def test_a_close_the_repo_state_does_not_give_now_is_refused(closing, code, toml):
+    """The window exit is derived again (the window of branches and tags, the policy at the dev tip): a line in the window, an eol in the
+    future, an exclusion the policy does not make, another code than the one the state gives (``None``: the line is outside the window)."""
+    closing.edit(codes=[code])
+    if toml:
+        inside(closing, toml)
+    refused(closing.publish(), "window-exit")
+    assert closing.writes == [] and closing.w.fake.prs[0]["state"] == "open" and 1 not in closing.w.fake.comments
+
+
+def test_a_pr_whose_head_repository_is_gone_is_not_closed(closing):
+    closing.w.fake.prs[0]["head"]["repo"] = None  # a deleted fork: GitHub gives ``null``
+    failed(closing.publish(), "is not the backport PR")
+    assert closing.writes == [] and closing.w.fake.prs[0]["state"] == "open"
 
 
 def test_a_close_that_names_no_line_code_or_another_pr_is_failed_and_nothing_is_written(closing):
@@ -231,7 +264,9 @@ def test_a_failing_comment_leaves_the_pr_open(closing):
 def test_a_close_after_a_failed_close_does_not_comment_twice(closing):
     fake = closing.w.fake
     fake.before("issues/1/comments", lambda: fake.before("issues/1/comments", lambda: fake.inject("pulls/1", 500)))  # the PATCH after the comment fails
-    failed(closing.publish(), "HTTP 500")
+    out = closing.publish()
+    assert out["codes"][-1] == "failed" and "HTTP 500" in out["error"] and publish.exit_code(out) == 1
+    assert out["writes"] == [{"op": "comment", "number": 1, "code": "line: outside-window"}]  # the write done before the failure is listed
     assert fake.prs[0]["state"] == "open" and len(fake.comments[1]) == 1
     out = closing.publish()
     assert out["pr"]["action"] == "closed" and out["writes"] == [{"op": "close-pr", "number": 1}] and len(fake.comments[1]) == 1
@@ -265,7 +300,7 @@ def test_a_rerun_with_signing_on_writes_no_second_commit_branch_pr_or_label(stan
 
 def test_two_parallel_instances_leave_one_branch_write_and_one_pr(stand):
     fake, other = stand.w.fake, {}
-    second = lambda: other.update(publish.run(Publish(GitHub(READ, fake), GitHub(APP, fake), REPO, stand.w.out, APPID, stand.w.tmp / "other.json",  # noqa: E731
+    second = lambda: other.update(publish.run(Publish(GitHub(READ, fake), GitHub(APP, fake), REPO, stand.w.out, APPID, stand.w.tmp / "other.json", "1.2",  # noqa: E731
                                                       registry=stand.w.registry, now=stand.w.now, clone=lambda dest: PublishGit.clone(str(stand.w.origin.path), dest), sleep=lambda s: None)))
     fake.before("git/refs", second)  # the other instance runs to its end between this one's commits and its ref call
     out = stand.publish()
@@ -275,15 +310,18 @@ def test_two_parallel_instances_leave_one_branch_write_and_one_pr(stand):
 
 
 @pytest.mark.parametrize("label", ["sca-backport:critical", "sca-backport:routine"])
-def test_an_update_swaps_the_priority_label_either_way_and_keeps_hold(stand, label):
+def test_an_update_swaps_the_priority_label_either_way_and_a_held_pr_keeps_its_labels(stand, label):
     stand.edit(pr={**stand.doc["pr"], "label": label})
     stand.publish()
     fake = stand.w.fake
     other = "sca-backport:critical" if label == "sca-backport:routine" else "sca-backport:routine"
+    fake.prs[0]["labels"] = [{"name": other}, {"name": "team"}]
+    out = stand.publish()
+    assert [x["name"] for x in fake.prs[0]["labels"]] == ["team", label] and out["pr"]["action"] == "updated"
+    assert stand.writes == [("POST", "example/repo/issues/1/labels"), ("DELETE", f"example/repo/issues/1/labels/{other.replace(':', '%3A')}")]
     fake.prs[0]["labels"] = [{"name": other}, {"name": state.HOLD}]
     out = stand.publish()
-    assert [x["name"] for x in fake.prs[0]["labels"]] == [state.HOLD, label] and out["pr"]["action"] == "updated"
-    assert stand.writes == [("POST", "example/repo/issues/1/labels"), ("DELETE", f"example/repo/issues/1/labels/{other.replace(':', '%3A')}")]
+    assert [x["name"] for x in fake.prs[0]["labels"]] == [other, state.HOLD] and "line: held" in out["codes"] and stand.writes == []
     assert fake.prs[0]["draft"] is True and fake.prs[0]["state"] == "open"
     assert all(state.HOLD not in x["labels"] for x in fake.payloads if x and "labels" in x)  # hold is never written
 
@@ -331,7 +369,7 @@ def test_a_policy_that_is_missing_or_disabled_is_a_quiet_exit_0_and_writes_nothi
         stand.w.fake.contents.pop(".github/sca-backport.toml") if text is None else stand.policy(text)
         out = stand.publish()
         assert publish.exit_code(out) == 0 and "not enabled" in out["note"] and out["writes"] == [] and stand.writes == [] and out["refusal"] is out["error"] is None
-        assert (out["branch"]["action"], out["pr"]["action"]) == ("noop", "none") and [m for m, _ in stand.calls] == ["GET"]  # the policy only
+        assert (out["branch"]["action"], out["pr"]["action"]) == ("noop", "none") and [m for m, _ in stand.calls] == ["GET", "GET"]  # the dev tip and the policy only
     stand.policy("enabled = true\n")
     assert stand.publish()["branch"]["action"] == "created"
 
@@ -341,23 +379,43 @@ def test_an_invalid_policy_is_failed_and_an_excluded_line_refuses_a_branch_write
     failed(stand.publish(), "policy")
     stand.policy('enabled = true\n[lines."1.2"]\nexclude = true\n')
     refused(stand.publish(), "policy")
-    assert stand.writes == [] and [m for m, _ in stand.calls] == ["GET"]
+    assert stand.writes == [] and [m for m, _ in stand.calls] == ["GET", "GET"]
 
 
 def test_an_excluded_line_still_gets_its_pr_closed(closing):
-    closing.policy('enabled = true\n[lines."1.2"]\nexclude = true\n')
+    inside(closing, "exclude = true\n")
     closing.edit(codes=["line: excluded"])
     out = closing.publish()
     assert out["pr"]["action"] == "closed" and "line: excluded" in closing.w.fake.comments[1][0]
 
 
-def test_the_policy_is_the_one_at_the_dev_sha_and_a_local_file_overrides_it(stand, tmp_path):
+def later(w: Sim) -> str:
+    """A commit on the dev branch after the run's dev sha; its sha."""
+    w.origin.git("checkout", "-q", "development")
+    sha = w.origin.commit("later", {"NOTES": "later\n"})
+    w.sync()
+    return sha
+
+
+@pytest.mark.parametrize("toml", ["enabled = false\n", 'enabled = true\n[lines."1.2"]\nexclude = true\n', "enabled = true\ndry_run = true\n"])
+def test_a_policy_committed_after_the_runs_dev_sha_decides(stand, toml):
+    """The kill switch, an exclusion or a dry run committed on the dev branch after the run: the policy is read at the tip, nothing is written."""
+    tip = later(stand.w)
+    stand.w.fake.contents_at[tip, ".github/sca-backport.toml"] = toml
+    out = stand.publish()
+    assert f"ref={tip}" in next(u for m, u in stand.calls if "contents" in u)
+    assert out["writes"] in ([], stand.doc["planned_writes"]) and stand.writes == [] and NAME not in stand.w.fake.refs and stand.w.fake.prs == []
+    del stand.w.fake.contents_at[tip, ".github/sca-backport.toml"]  # the tip's policy enables it: the same artifact publishes
+    assert stand.publish()["branch"]["action"] == "created"
+
+
+def test_the_policy_is_the_one_at_the_dev_tip_and_a_local_file_overrides_it(stand, tmp_path):
     stand.publish(dry_run=True)
-    assert f"ref={stand.doc['dev']['sha']}" in next(u for m, u in stand.calls if "contents" in u)
+    assert f"ref={stand.w.fake.refs['heads/development']}" in next(u for m, u in stand.calls if "contents" in u)
     local = tmp_path / "off.toml"
     local.write_text("enabled = false\n")
     out = stand.publish(policy=local)
-    assert "not enabled" in out["note"] and stand.calls == [] and stand.writes == []
+    assert "not enabled" in out["note"] and [m for m, _ in stand.calls] == ["GET"] and stand.writes == []  # the dev tip only
 
 
 @pytest.mark.parametrize(("flag", "toml", "doc_flag"), [(True, "enabled = true\n", False), (False, "enabled = true\ndry_run = true\n", False), (True, "enabled = true\n", True),
@@ -367,7 +425,7 @@ def test_a_dry_run_by_flag_or_policy_lists_the_planned_writes_and_writes_nothing
     stand.edit(dry_run=doc_flag)  # the document's own flag decides nothing
     out = stand.publish(dry_run=flag)
     assert "dry-run" in out["codes"] and out["writes"] == stand.doc["planned_writes"] and stand.writes == [] and publish.exit_code(out) == 0
-    assert (out["branch"]["action"], out["pr"]["action"]) == ("noop", "none") and [m for m, _ in stand.calls] == ["GET"]  # the policy only
+    assert (out["branch"]["action"], out["pr"]["action"]) == ("noop", "none") and [m for m, _ in stand.calls] == ["GET", "GET"]  # the dev tip and the policy only
 
 
 def test_the_documents_dry_run_flag_alone_does_not_make_a_dry_run(closing):
@@ -381,7 +439,7 @@ def test_a_failed_document_exits_1_and_writes_nothing(stand, make):
     stand.edit(**make(stand.doc))
     out = stand.publish()
     assert out["codes"][-1] == "failed" and publish.exit_code(out) == 1 and out["writes"] == [] and stand.writes == []
-    assert [m for m, _ in stand.calls] == ["GET"]  # the policy only
+    assert [m for m, _ in stand.calls] == ["GET", "GET"]  # the dev tip and the policy only
 
 
 def test_a_dry_run_of_a_failed_document_is_still_failed(stand):
@@ -489,6 +547,48 @@ def test_a_publish_json_off_its_schema_fails_the_check(stand):
             check("backport-publish", bad)
 
 
+# -- review fixes: hold label, catch-all, writes on every exit, --line, anchored patterns -----------------------------------------------
+def test_an_open_pr_labelled_hold_gets_no_branch_write_whatever_the_plan_says(tmp_path):
+    """The run did not see the label (set after it): the plan updates the branch; publish writes the body only, no tree, ref or label."""
+    w = Sim(tmp_path)
+    w.dev("4.17.21")
+    w.publish_real(w.run())
+    w.dev("4.17.21", "bump other", other="1.1.0")
+    doc = w.run()
+    assert {x["op"] for x in doc["planned_writes"]} == {"update-branch", "update-pr"}
+    w.fake.set_labels(1, [*w.fake.issue_labels(1), state.HOLD])
+    tip, start = w.fake.refs[NAME], len(w.fake.calls)
+    out = w.publish_real(doc)
+    assert "line: held" in out["codes"] and out["branch"]["action"] == "noop" and w.fake.refs[NAME] == tip
+    assert {(m, u.split("/repos/")[-1]) for m, u in written(w, start)} <= {("PATCH", "example/repo/pulls/1")} and state.HOLD in w.fake.issue_labels(1)
+    assert out["writes"] in ([], [{"op": "update-pr", "number": 1}])
+
+
+def test_an_unexpected_exception_is_failed_exit_1_with_publish_json_and_no_token(stand, monkeypatch):
+    def boom(*_, **__):
+        raise VersionError(f"!! {READ} {APP}")  # as ``compare`` raises it on a hostile lockfile version (test_verify_locks)
+    monkeypatch.setattr(publish.verify, "check_bump", boom)
+    out = stand.publish()
+    failed(out, "VersionError: !!")
+    assert READ not in out["error"] and APP not in out["error"] and stand.writes == []
+
+
+def test_writes_done_before_a_failure_are_in_publish_json(stand, monkeypatch):
+    def boom(*_, **__):
+        raise RuntimeError("the PR step broke")
+    monkeypatch.setattr(publish, "write_pr", boom)
+    out = stand.publish()
+    assert out["codes"][-1] == "failed" and "the PR step broke" in out["error"] and publish.exit_code(out) == 1
+    assert [x["op"] for x in out["writes"]] == ["create-branch"] and out["branch"]["action"] == "created" and out["branch"]["head_sha"] == stand.w.fake.refs[NAME]
+
+
+def test_the_line_is_required_and_must_be_the_documents(stand, tmp_path):
+    with pytest.raises(SystemExit):
+        cli.main(["backport", "publish", "--artifact-dir", str(tmp_path), "--repo", REPO, "--app-slug", "app", "--app-user-id", "1"])
+    refused(stand.publish(line="1.3"), "identity-of-line")
+    assert stand.calls == []
+
+
 def test_a_value_with_a_trailing_newline_fails_the_anchored_patterns(stand):
     import jsonschema
     schema = json.loads((publish.SCHEMAS / "backport.schema.json").read_text())
@@ -496,3 +596,14 @@ def test_a_value_with_a_trailing_newline_fails_the_anchored_patterns(stand):
     assert invalid(doc, schema) and not jsonschema.Draft202012Validator(schema).is_valid(doc)
     stand.edit(line="1.2\n")
     failed(stand.publish(), "does not match")
+
+
+def test_blobs_are_uploaded_once_each_without_listing_the_parent_tree(stand, monkeypatch):
+    """Each blob a commit changes to is uploaded once per run (no ``ls-tree -r`` of the whole parent tree per commit); the tree self-check
+    still holds."""
+    listed, raw = [], PublishGit.raw
+    monkeypatch.setattr(PublishGit, "raw", lambda self, *args, **kw: (listed.append(args) if args[0] == "ls-tree" and "--name-only" not in args else None) or raw(self, *args, **kw))
+    out = stand.publish()
+    assert out["branch"]["action"] == "created" and listed == []
+    blobs = [x["content"] for (m, u), x in zip(stand.w.fake.calls[stand.start:], stand.w.fake.payloads[stand.start:]) if m == "POST" and u.endswith("/git/blobs")]
+    assert blobs and len(blobs) == len(set(blobs))

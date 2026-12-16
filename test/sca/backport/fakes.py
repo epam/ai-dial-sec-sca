@@ -73,6 +73,7 @@ class FakeGitHub:
         self.branch_rules: dict[str, list[dict]] = {}
         self.protection: dict[str, list[str]] = {}
         self.contents: dict[str, str] = {}
+        self.contents_at: dict[tuple[str, str], str] = {}  # (ref, path) -> text: a file at one commit, over ``contents``
         self.tree_paths: list[str] = []  # the files of every tree (``GET git/trees``)
         self.signed_headers: list[Mapping[str, str]] = []
         self.signed: dict[str, bytes] = {}
@@ -184,9 +185,9 @@ class FakeGitHub:
         if method == "GET" and (m := re.fullmatch(r"compare/(.+)\.\.\.(.+)", path)):
             return reply(self.compare(m[1], m[2], query)) if all(self.refs.get(f"heads/{n}") or self.refs.get(f"tags/{n}") or n in self.commits for n in m.groups()) else missing()
         if method == "GET" and (m := re.fullmatch(r"contents/(.+)", path)):
-            if m[1] not in self.contents:
+            if (text := self.contents_at.get((query.get("ref", ""), m[1]), self.contents.get(m[1]))) is None:
                 return missing()
-            return reply({"content": base64.b64encode(self.contents[m[1]].encode()).decode(), "encoding": "base64"})
+            return reply({"content": base64.b64encode(text.encode()).decode(), "encoding": "base64"})
         if method == "GET" and (m := re.fullmatch(r"branches/(.+)", path)):
             if f"heads/{m[1]}" not in self.refs:
                 return missing()
@@ -223,7 +224,7 @@ class FakeGitHub:
             pr = {"number": len(self.prs) + 1, "state": "open", "draft": payload.get("draft", False),
                   "title": payload["title"], "body": payload.get("body", ""), "labels": [], "merged_at": None, "merge_commit_sha": None,
                   "html_url": f"https://github.com/{self.repo}/pull/{len(self.prs) + 1}",
-                  "head": {"ref": payload["head"], "sha": self.refs.get(f"heads/{payload['head']}")}, "base": {"ref": payload["base"]}}
+                  "head": {"ref": payload["head"], "sha": self.refs.get(f"heads/{payload['head']}"), "repo": {"full_name": self.repo}}, "base": {"ref": payload["base"]}}
             self.prs.append(pr)
             return reply(pr, 201)
         if method == "GET" and (m := re.fullmatch(r"pulls/(\d+)", path)):

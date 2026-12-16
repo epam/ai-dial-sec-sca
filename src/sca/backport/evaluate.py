@@ -155,16 +155,16 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
     return result
 
 
-def survey(run: Run) -> tuple[dict[str, str], list[str], list[str]]:
-    """The release branch heads, the tags and the window of the repo."""
-    heads = {r["ref"].removeprefix("refs/heads/"): r["object"]["sha"] for r in run.gh.pages(f"repos/{run.repo}/git/matching-refs/heads/release-")}
-    tags = [r["ref"].removeprefix("refs/tags/") for r in run.gh.pages(f"repos/{run.repo}/git/matching-refs/tags/")]
+def survey(gh: GitHub, repo: str) -> tuple[dict[str, str], list[str], list[str]]:
+    """The release branch heads, the tags and the window of the repo (``publish`` re-derives a window exit with it)."""
+    heads = {r["ref"].removeprefix("refs/heads/"): r["object"]["sha"] for r in gh.pages(f"repos/{repo}/git/matching-refs/heads/release-")}
+    tags = [r["ref"].removeprefix("refs/tags/") for r in gh.pages(f"repos/{repo}/git/matching-refs/tags/")]
     return heads, tags, window.window(window.stable_lines(heads, tags))
 
 
 def evaluate_one(run: Run, line: str) -> Result:
     """The evaluation of one line (a failure is ``failed``)."""
-    heads, tags, in_window = survey(run)
+    heads, tags, in_window = survey(run.gh, run.repo)
     try:
         return evaluate_line(run, line, line in in_window, heads.get(f"release-{line}"), window.line_tags(tags, line))
     except (GitHubError, RegistryError, ValueError) as error:
@@ -174,7 +174,7 @@ def evaluate_one(run: Run, line: str) -> Result:
 def evaluate(run: Run) -> list[Result]:
     """One result per line: the window, then the lines outside it that still have an open backport PR.
     A failure of one line (``failed``) does not stop the others (N.2)."""
-    heads, tags, in_window = survey(run)
+    heads, tags, in_window = survey(run.gh, run.repo)
     outside = sorted(set(state.open_lines(run.gh, run.repo)) - set(in_window), key=lambda l: tuple(map(int, l.split("."))), reverse=True)
     results = []
     for line in in_window + outside:
