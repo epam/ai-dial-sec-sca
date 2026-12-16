@@ -1,5 +1,7 @@
 """pytest configuration of the SCA tests."""
 
+import os
+
 import pytest
 
 RUN_ENV = {
@@ -28,3 +30,12 @@ def run_env(monkeypatch):
 
     set_env()
     return set_env
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    """``SCA_TEST_NO_SKIP=1`` (the ``tools-tests`` CI job): a skipped test is a failure, so that a missing tool cannot pass for a green run."""
+    report = yield
+    if os.environ.get("SCA_TEST_NO_SKIP") and report.skipped:
+        report.outcome, report.longrepr = "failed", f"skipped under SCA_TEST_NO_SKIP: {report.longrepr}"
+    return report
