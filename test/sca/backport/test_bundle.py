@@ -1,3 +1,5 @@
+import subprocess
+
 import pytest
 
 from sca.backport import bundle, picks
@@ -124,3 +126,35 @@ def test_missing_objects_are_an_infrastructure_error_not_a_refusal(git_repo, tmp
     cut.write_bytes(data[:data.index(b"PACK") + 40])  # the pack is cut short
     with pytest.raises(InfraError, match="fetch failed"):
         bundle.unpack(g, cut, base)
+
+
+def test_a_malformed_object_in_the_pack_is_refused_before_the_fetch(git_repo, tmp_path):
+    """A tree with a ``.git`` entry: git 2.39 fetches it from a bundle even with ``transfer.fsckObjects``; the strict check refuses it."""
+    base = git_repo.commit("base", {"a": "1"})
+    def hashed(*args: str, data: bytes) -> str:
+        return subprocess.run(["git", "hash-object", "-w", "--stdin", *args], cwd=git_repo.path, input=data, capture_output=True, check=True).stdout.decode().strip()
+
+    tree = hashed("-t", "tree", "--literally", data=b"100644 .git\0" + bytes.fromhex(hashed(data=b"a\n")))
+    git_repo.git("update-ref", f"refs/heads/{picks.BRANCH}", git_repo.git("commit-tree", tree, "-p", base, "-m", "evil"))
+    path = tmp_path / "evil.bundle"
+    git_repo.git("bundle", "create", str(path), picks.BRANCH, f"^{base}")
+    g = scratch(git_repo, tmp_path, base)
+    with pytest.raises(Refusal) as error:
+        bundle.unpack(g, path, base)
+    assert error.value.rule == "bundle-format" and "hasDotgit" in error.value.detail
+    assert g.raw("cat-file", "-e", tree, check=False).returncode and g.raw("rev-parse", "--verify", "-q", "refs/sca-verify/stack", check=False).returncode
+
+
+def test_base_and_dev_come_from_origin_before_the_bundle(git_repo, tmp_path):
+    """``have`` fetches a missing commit from origin by sha; ``unpack`` with a ``dev_sha`` the clone lacks is an infrastructure error."""
+    base, tip, path = make(git_repo, tmp_path)
+    git_repo.git("checkout", "-q", "-b", "dev", base)
+    dev = git_repo.commit("dev", {"b": "1"})
+    g = scratch(git_repo, tmp_path, base)
+    with pytest.raises(InfraError, match="dev .* is missing"):
+        bundle.unpack(g, path, base, dev_sha=dev)
+    g.raw("remote", "add", "origin", str(git_repo.path))
+    g.have(base, dev)
+    assert bundle.unpack(g, path, base, dev_sha=dev) == tip
+    with pytest.raises(InfraError, match="not in origin"):
+        g.have("e" * 40)

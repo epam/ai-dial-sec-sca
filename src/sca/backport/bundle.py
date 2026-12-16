@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -45,16 +46,32 @@ def prerequisites(path: Path) -> list[str]:
     return header(path)[0]
 
 
-def unpack(g: PublishGit, path: Path, base_sha: str, ref: str = "refs/sca-verify/stack") -> str:
+def strict(g: PublishGit, path: Path) -> None:
+    """Every object of the bundle's pack through ``index-pack --strict`` (fsck, warnings as errors: a tree with a ``.git`` entry, a bad date,
+    a broken link), before the fetch: git 2.39 does not apply ``transfer.fsckObjects`` to a bundle. A pack whose checksum does not hold is
+    cut or corrupt in transit (``InfraError``); a well-formed pack with a malformed object is refused (``bundle-format``)."""
+    data = path.read_bytes()
+    pack = data[data.index(b"\n\n") + 2:]
+    if len(pack) < 32 or pack[:4] != b"PACK" or hashlib.sha1(pack[:-20]).digest() != pack[-20:]:
+        raise InfraError("bundle fetch failed: the pack is cut short or corrupt (checksum)")
+    done = g.raw("index-pack", "--stdin", "--strict", "--fix-thin", input=pack, check=False)
+    if done.returncode:
+        raise Refusal("bundle-format", f"an object fails the strict check: {done.stderr.decode('utf-8', 'replace')[-300:]}")
+
+
+def unpack(g: PublishGit, path: Path, base_sha: str, ref: str = "refs/sca-verify/stack", *, dev_sha: str | None = None) -> str:
     """Fetch the bundle's one head into ``ref`` of the scratch clone ``g`` and return its tip sha; the prerequisites must be exactly ``[base_sha]``.
-    The fetch is the one call that may read a local file (the bundle); every received object is checked (``transfer.fsckObjects``)."""
+    Order: Base and the anchored ``dev_sha`` are already in the clone (from origin, ``PublishGit.have``), so Dev's history is never read from
+    objects only the bundle carried; then the strict object check; then the fetch, the one call that may read a local file (the bundle)."""
     needs, refs = header(path)
     if needs != [base_sha]:
         raise Refusal("prerequisite", f"prerequisites {needs}, expected [{base_sha}]")
     if refs != [f"refs/heads/{picks.BRANCH}"]:
         raise Refusal("bundle-heads", f"heads {refs}, expected exactly refs/heads/{picks.BRANCH}")
-    if g.raw("cat-file", "-e", f"{base_sha}^{{commit}}", check=False).returncode:
-        raise InfraError(f"base {base_sha} is missing in the scratch clone")
+    for name, sha in (("base", base_sha), ("dev", dev_sha)):
+        if sha and g.raw("cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
+            raise InfraError(f"{name} {sha} is missing in the scratch clone")
+    strict(g, path)
     done = g.raw("fetch", "--no-tags", "--no-recurse-submodules", "-q", str(path), f"refs/heads/{picks.BRANCH}:{ref}", check=False, allow="file")
     if done.returncode:
         raise InfraError(f"bundle fetch failed: {done.stderr.decode('utf-8', 'replace')[-300:]}")

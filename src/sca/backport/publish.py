@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -11,7 +12,8 @@ from .gitrepo import Git
 from .verify import InfraError
 
 # no hooks, no fsmonitor, every received object checked, no transport unless a call allows one; ``gitrepo.CONFIG`` (of ``run``) stays as is
-CONFIG = [*gitrepo.CONFIG, "-c", "core.hooksPath=", "-c", "core.fsmonitor=false", "-c", "transfer.fsckObjects=true", "-c", "protocol.allow=never"]
+CONFIG = [*gitrepo.CONFIG, "-c", "core.hooksPath=", "-c", "core.fsmonitor=false", "-c", "transfer.fsckObjects=true", "-c", "protocol.allow=never",
+          "-c", "core.useReplaceRefs=false"]
 
 
 def environment() -> dict[str, str]:
@@ -36,6 +38,19 @@ class PublishGit(Git):
         if check and done.returncode:
             raise RuntimeError(f"git {' '.join(args)}: {done.stderr.decode('utf-8', 'replace')[-500:]}")
         return done
+
+    def have(self, *shas: str) -> None:
+        """Fetch from origin by sha each commit the clone lacks (Base, the anchored dev sha), before any bundle is unpacked; a commit origin
+        does not give is an ``InfraError``."""
+        url = self.raw("remote", "get-url", "origin", check=False).stdout.decode().strip()
+        for sha in shas:
+            if not re.fullmatch(r"[0-9a-f]{40}", sha):
+                raise InfraError(f"not a commit sha: {sha[:60]!r}")
+            if self.raw("cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
+                self.raw("fetch", "-q", "--no-tags", "--no-recurse-submodules", "origin", sha, check=False, auth=True,
+                         allow="https" if url.startswith("https://") else "file")
+            if self.raw("cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
+                raise InfraError(f"{sha} is not in origin")
 
     @classmethod
     def clone(cls, url: str, path: Path | str, token: str | None = None) -> PublishGit:
