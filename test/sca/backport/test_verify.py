@@ -92,14 +92,14 @@ class World:
         self.n += 1
         return PublishGit.clone(str(self.sim.origin.path), self.tmp / f"scratch{self.n}")
 
-    def verified(self, path: Path, doc: dict | None = None, dev: str | None = None, app: Identity | None = None) -> verify.Verified:
+    def verified(self, path: Path, doc: dict | None = None, dev: str | None = None, app: Identity | None = None, policy: Policy | None = None) -> verify.Verified:
         g = self.scratch()
         tip = bundle.unpack(g, path, self.base, dev_sha=dev or self.dev)
-        return verify.verify(g, doc or self.doc, verify.read(g, self.base, tip), dev_sha=dev or self.dev, policy=Policy(), app=app)
+        return verify.verify(g, doc or self.doc, verify.read(g, self.base, tip), dev_sha=dev or self.dev, policy=policy or Policy(), app=app)
 
-    def refused(self, path: Path, doc: dict | None = None, dev: str | None = None, app: Identity | None = None) -> str:
+    def refused(self, path: Path, doc: dict | None = None, dev: str | None = None, app: Identity | None = None, policy: Policy | None = None) -> str:
         with pytest.raises(Refusal) as error:
-            self.verified(path, doc, dev, app)
+            self.verified(path, doc, dev, app, policy)
         return error.value.rule
 
     def side(self, name: str, *steps: tuple[dict, str]) -> str:
@@ -208,6 +208,7 @@ ROWS = {
         "a path that is not UTF-8": lambda w, s: ([add(w, s[0], "\udcff/package.json"), s[1], s[2]], None),
         "a source file": lambda w, s: ([s[0], add(w, s[1], "src/index.js"), s[2]], None),
         "a Dockerfile in a pick": lambda w, s: ([add(w, s[0], "Dockerfile", "FROM evil\n"), s[1], s[2]], None),
+        "a Dockerfile.md in an image commit": lambda w, s: ([s[0], s[1], add(w, s[2], "docs/Dockerfile.md", "FROM alpine:3.21\n")], None),
         "a dependency file in an image commit": lambda w, s: ([s[0], s[1], add(w, s[2], "package.json", "{}\n")], None),
         "the wrapper on another host": lambda w, s: ([s[0], add(w, s[1], WRAPPER, wrapper("8.0", "b" * 64, "evil.example")), s[2]], None),
         "the wrapper sha256 unchanged": lambda w, s: ([s[0], add(w, s[1], WRAPPER, wrapper("8.0", "a" * 64)), s[2]], None),
@@ -217,6 +218,7 @@ ROWS = {
         "a hunk changed": lambda w, s: ([add(w, s[0], "package.json", package("4.17.22")["package.json"]), s[1], s[2]], None),
         "a second dependency file added": lambda w, s: ([add(w, s[0], "requirements.txt", "flask==2.0.1\n"), s[1], s[2]], None),
         "a file of the dev commit left out": lambda w, s: ([{**s[0], "changes": {"package.json": s[0]["changes"]["package.json"]}}, s[1], s[2]], None),
+        "a part pick of a commit the producer picks full": lambda w, s: cite(w, s, w.dev, "part"),
         "a part pick with a changed hunk": lambda w, s: (lambda c, d: ([add(w, c[0], WEB, package("4.17.22")["package.json"]), *c[1:]], d))(*cite(w, s, w.dev, "part")),
         "a file deleted instead of changed": lambda w, s: ([{**s[0], "changes": {**s[0]["changes"], WEB: None}}, s[1], s[2]], None),
         "a lockfile the dev commit does not touch": lambda w, s: ([add(w, s[0], "package-lock.json", "{}\n"), s[1], s[2]], None),
@@ -287,6 +289,8 @@ def test_a_full_pick_that_drops_a_non_dependency_path_is_refused_and_its_part_pi
     assert world.refused(world.build(full[0]), full[1], dev=dev) == "pick"
     part = cite(world, world.stack(), dev, "part")
     assert world.verified(world.build(part[0]), part[1], dev=dev).commits
+    left_out = [{**part[0][0], "changes": {"package.json": part[0][0]["changes"]["package.json"]}}, *part[0][1:]]
+    assert world.refused(world.build(left_out), part[1], dev=dev) == "pick"  # a part pick keeps every dependency path of the dev commit
 
 
 @pytest.mark.parametrize("author", [bumps.AUTHOR, APP.author, "Somebody <42+sca-app[bot]@users.noreply.github.com>", None])

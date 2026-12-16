@@ -13,9 +13,10 @@ from typing import TYPE_CHECKING
 
 from sca.rules import VersionError, compare, norm
 
-from . import bumps, candidates, files, image, majors, state
+from . import bumps, candidates, files, hygiene, image, majors, state
 from .change import major_of
 from .gradle import declared
+from .locks.parse import parse as parse_lock
 
 if TYPE_CHECKING:
     from .gitrepo import Git
@@ -220,8 +221,8 @@ def blob(g: Git, sha: str | None) -> str:
 
 
 def check_paths(g: Git, commits: Sequence[Commit]) -> None:
-    """Check 2: regular files only, printable UTF-8 paths, nothing under ``.github/``, dependency files (``Dockerfile*`` in an image commit),
-    the Gradle wrapper only under the 5.1 rule."""
+    """Check 2: regular files only, printable UTF-8 paths, nothing under ``.github/``, dependency files (in an image commit a Dockerfile as
+    ``image.dockerfiles`` selects it, the one rule of the image lane), the Gradle wrapper only under the 5.1 rule."""
     for c in commits:
         image_commit = kind(c) == "image"
         for e in c.entries:
@@ -232,7 +233,7 @@ def check_paths(g: Git, commits: Sequence[Commit]) -> None:
                 bad = "a control, format or undecodable character"
             elif e.path.lower().startswith(".github/") or any(p.lower() in ("", ".", "..", ".git") for p in e.path.split("/")):
                 bad = "under .github/ or a reserved component"
-            elif not (name.startswith("Dockerfile") if image_commit else files.is_dep(e.path)):
+            elif not (image.dockerfiles([e.path]) == [e.path] if image_commit else files.is_dep(e.path)):
                 bad = "not a Dockerfile" if image_commit else "not a dependency file"
             elif name == "gradle-wrapper.properties" and not files.wrapper_ok(blob(g, e.old), blob(g, e.new)):
                 bad = "a wrapper change outside the 5.1 rule"
@@ -252,11 +253,14 @@ def patch_id(g: Git, old: str, new: str, path: str) -> str | None:
 def check_pick(g: Git, base: str, commits: Sequence[Commit], dev_sha: str) -> None:
     """Check 3: the dev commit a pick names is on the first-parent chain ``merge-base(base, dev)..dev`` of the anchored ``dev_sha`` (so it is
     read from Dev's history, never from an object only the bundle carried); every non-lockfile path of the pick has the patch-id, mode and
-    presence of the same path in the dev commit; its lockfiles are among the dev commit's; a ``full`` pick has exactly the dev commit's
-    non-lockfile paths."""
+    presence of the same path in the dev commit; its lockfiles are among the dev commit's; its non-lockfile paths are exactly those of the
+    dev commit that the producer keeps, the dependency files of the live ecosystems (``picks.run``: ``files.is_dep`` outside the ecosystems
+    ``files.unsupported_lines`` names at Base); ``full`` exactly when every path of the dev commit is one of them."""
     picks = [c for c in commits if kind(c) == "pick"]
     if not picks:
         return
+    tree = g.raw("ls-tree", "-r", "-z", "--name-only", base).stdout.decode("utf-8", "surrogateescape").split("\0")
+    dead = files.unsupported_lines((p, g.show(base, p)) for p in tree if p and files.is_lock(p))
     fork = g.raw("merge-base", base, dev_sha, check=False).stdout.decode().strip()
     chain = set(g.raw("rev-list", "--first-parent", f"{fork}..{dev_sha}").stdout.decode().split()) if fork else set()
     for c in picks:
@@ -267,11 +271,15 @@ def check_pick(g: Git, base: str, commits: Sequence[Commit], dev_sha: str) -> No
         theirs = between(g, parent, sha)
         for e in c.entries:
             d = theirs.get(e.path)
-            if d is None or (not files.is_lock(e.path) and ((e.mode, e.old is None, e.new is None) != (d.mode, d.old is None, d.new is None)
-                                                            or patch_id(g, c.parents[0], c.sha, e.path) != patch_id(g, parent, sha, e.path))):
+            if d is None or (not files.is_lock(e.path) and (
+                    (e.mode, e.old is None, e.new is None) != (d.mode, d.old is None, d.new is None)
+                    or patch_id(g, c.parents[0], c.sha, e.path) != patch_id(g, parent, sha, e.path))):
                 raise Refusal("pick", f"{c.sha}: {e.path!r} is not the change of {sha} to that path")
-        if how == "full" and {p for p in theirs if not files.is_lock(p)} != {e.path for e in c.entries if not files.is_lock(e.path)}:
-            raise Refusal("pick", f"{c.sha}: a full pick of {sha} without all of its paths")
+        live = {p for p in theirs if files.is_dep(p) and files.ecosystem(p) not in dead}
+        if (how == "full") != (live == set(theirs)):
+            raise Refusal("pick", f"{c.sha}: {sha} is picked {how}, the producer picks it {'full' if live == set(theirs) else 'part'}")
+        if {p for p in live if not files.is_lock(p)} != {e.path for e in c.entries if not files.is_lock(e.path)}:
+            raise Refusal("pick", f"{c.sha}: a {how} pick of {sha} without exactly the paths the producer keeps")
 
 
 def manifest_texts(g: Git, rev: str, key: str, to: str) -> tuple[str, list[bumps.Decl], dict[str, str]]:
@@ -301,24 +309,29 @@ def manifest_texts(g: Git, rev: str, key: str, to: str) -> tuple[str, list[bumps
 def check_bump(g: Git, commits: Sequence[Commit]) -> None:
     """Check 4: the trailer ``<pkg>@<from>><to>`` names the package as declared and the version it resolves to before the commit; ``to`` is
     above ``from`` in the same major; the manifests are exactly what the declaration finder and the rewrite of ``bumps.py`` make of them (no
-    other key, no other byte), and the only other files are the lockfiles of those declarations (their entries are bounded by check 6)."""
+    other key, no other byte), and the only other files are the lockfiles of those declarations (their entries are bounded by check 6).
+    ``from`` is ``unknown`` where ``bumps.run`` resolves no version (a range such as ``*`` or ``>=0`` and a lockfile without the package):
+    then no version resolves before the commit either, and with no ``from`` to bound the major the commit may change no manifest, only the
+    lockfiles of the declarations (the targeted update of a range that admits ``to``)."""
     for c in commits:
         if kind(c) != "bump":
             continue
         pkg, _, change = state.stack_ids(c.message)[0].rpartition("@")
         old, _, to = change.partition(">")
-        key, rev = norm(pkg), c.parents[0]
+        key, rev, unknown = norm(pkg), c.parents[0], old == "unknown"
         try:
-            ok = bumps.valid(to) and compare(old, to) < 0 and major_of(old) == major_of(to) is not None
+            ok = bumps.valid(to) and (unknown or (compare(old, to) < 0 and major_of(old) == major_of(to) is not None))
         except VersionError:
             ok = False
         if not ok:
             raise Refusal("bump", f"{c.sha}: {old!r} to {to!r} is not a version above in the same major")
         name, decls, texts = manifest_texts(g, rev, key, to)
         resolved = bumps.lowest_of(filter(None, [bumps.resolved(g, rev, d) for d in decls] + [bumps.java_version(majors.jvm_files(g, rev), key)]))
-        if name != pkg or resolved != old:
+        if name != pkg or resolved != (None if unknown else old):
             raise Refusal("bump", f"{c.sha}: {pkg}@{old}, the manifests declare {name}@{resolved}")
         edits, locks = {p: t for p, t in texts.items() if t != g.show(rev, p)}, {d.lock for d in decls if d.lock}
+        if unknown and edits:
+            raise Refusal("bump", f"{c.sha}: {pkg} from an unknown version with a manifest rewrite")
         for e in c.entries:
             if e.path in edits and e.new and g.raw("cat-file", "blob", e.new).stdout == edits[e.path].encode("utf-8"):
                 continue
@@ -368,6 +381,25 @@ def check_image(g: Git, commits: Sequence[Commit]) -> None:
             raise Refusal("image", f"{c.sha}: the trailers do not name the digests of the new FROM lines")
 
 
+def check_lock_entries(g: Git, doc: Mapping, commits: Sequence[Commit], dev_sha: str, allowed: Sequence[str]) -> None:
+    """Check 6: every changed lockfile is one ``locks/parse.py`` reads and parses at the commit, its parent, Base and Dev, and the commit adds
+    no entry from a host outside ``allowed`` that Base and Dev lack (``hygiene.lock_source``, the producer's own rule 6 check). Then a
+    consistency check of the document: ``doc.lockfiles`` lists, as ``picks.lockfiles`` measures them at the last pick (where ``run`` measures
+    them, before the bumps), the supported lockfiles changed since Base with their ``entries_without_integrity``."""
+    base = commits[0].parents[0]
+    for c in commits:
+        paths = [e.path for e in c.entries if files.is_lock(e.path)]
+        if other := [p for p in paths if not files.matches(p, hygiene.LOCKS)]:
+            raise Refusal("lock-entries", f"{c.sha}: {other[0]!r} is a lockfile the backport does not parse")
+        if hold := hygiene.lock_source(g, c.sha, paths, base, dev_sha, tuple(allowed)):
+            raise Refusal("lock-entries", f"{c.sha}: {hold.code} in {list(hold.detail)}")
+    last = next((c.sha for c in reversed(commits) if kind(c) == "pick"), None)
+    measured = {e.path: parse_lock(e.path, g.show(last, e.path)).entries_without_integrity
+                for e in (between(g, base, last).values() if last else ()) if e.new and files.matches(e.path, hygiene.LOCKS)}
+    if measured != {x["path"]: x["entries_without_integrity"] for x in doc.get("lockfiles", [])}:
+        raise Refusal("lock-entries", f"entries without integrity {measured} at the last pick, {doc.get('lockfiles')} in the document")
+
+
 def check_identity(g: Git, commits: Sequence[Commit], app: Identity | None = None) -> None:
     """Check 7: the author is the commit's producer: a pick keeps the dev commit's author and names it in its one ``Co-authored-by``; a bump
     and an image commit carry ``bumps.AUTHOR`` and ``image.AUTHOR``. A dev commit is a person's or another producer's, never one of ours
@@ -411,7 +443,7 @@ def verify(g: Git, doc: Mapping, commits: Sequence[Commit], *, dev_sha: str, pol
     check_pick(g, commits[0].parents[0], commits, dev_sha)
     check_bump(g, commits)
     check_image(g, commits)
-    # check 6 (check_lock_entries; it uses policy) follows in M6 step 5
+    check_lock_entries(g, doc, commits, dev_sha, policy.allowed_registries)
     check_identity(g, commits, app)
     check_trailers(commits)
     return Verified(commits[0].parents[0], commits[-1].sha, tuple(commits))

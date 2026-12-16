@@ -236,7 +236,7 @@ def discover(image: str, paths: Collection[str], read: Callable[[str], str]) -> 
     ``<image>.Dockerfile``, by the last segment of the image name) wins; else the only Dockerfile of the tree. None: ``image: unsupported-build`` when
     the tree builds an image with Jib, ``bootBuildImage`` or buildpacks, else ``image: no-dockerfile`` (also when several Dockerfiles fit)."""
     stem = image.rsplit("/", 1)[-1].lower()
-    found = sorted(p for p in paths if DOCKERFILE.fullmatch(p) and not p.lower().endswith(DOCS) and safe(p))
+    found = dockerfiles(paths)
     named = [p for p in found if stem in (posixpath.basename(posixpath.dirname(p)).lower(), posixpath.basename(p).lower().removeprefix("dockerfile.").removesuffix(".dockerfile"),
                                           posixpath.basename(p).lower().removeprefix("dockerfile-"))]
     if len(named) == 1:
