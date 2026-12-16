@@ -19,6 +19,7 @@ from .ghapi import GitHub
 SCHEMA = 4
 SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM")  # the severities with SLA days (the default SLA has none for LOW)
 MISSING, STALE, OK = "missing", "stale", "ok"
+MAX_REPORT = 64 * 1024 * 1024  # the bytes of ``report.json`` read (the cap of the lockfiles and of the registry answers)
 
 
 @dataclass(frozen=True)
@@ -100,7 +101,23 @@ def fetch(gh: GitHub, repo: str, workflow: str, artifact: str, branch: str, max_
         return Findings(MISSING, run["id"])
     try:
         with zipfile.ZipFile(io.BytesIO(gh.send("GET", found[0]["archive_download_url"]).body)) as archive:
+            if archive.getinfo("report.json").file_size > MAX_REPORT:
+                return Findings(MISSING, run["id"])
             report = json.loads(archive.read("report.json"))
-    except (zipfile.BadZipFile, KeyError, ValueError):
+    except (zipfile.BadZipFile, KeyError, ValueError, RecursionError):
         return Findings(MISSING, run["id"])
-    return Findings(OK if report.get("schema_version") == SCHEMA else MISSING, run["id"], report)
+    return Findings(OK if readable(report) else MISSING, run["id"], report)
+
+
+def readable(report: object) -> bool:
+    """A report of schema 4 whose released versions can all be read: a damaged or hostile one is ``missing``, never an error later."""
+    try:
+        if report.get("schema_version") != SCHEMA:
+            return False
+        for version in report["versions"]:
+            if version["kind"] == "release" and version["status"] == "ok" and line_of(version["ref"]):
+                compare(version["ref"], version["ref"])
+                line_findings(report, version)
+    except (KeyError, TypeError, AttributeError, ValueError, RecursionError):
+        return False
+    return True
