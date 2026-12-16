@@ -241,15 +241,6 @@ def check_paths(g: Git, commits: Sequence[Commit]) -> None:
                 raise Refusal("paths", f"{c.sha}: {e.path!r}: {bad}")
 
 
-PATCH = ("--literal-pathspecs", "diff-tree", "-p", "-r", "-U0", "--binary", "--full-index", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv")
-
-
-def patch_id(g: Git, old: str, new: str, path: str) -> str | None:
-    """The patch-id of one path's diff: no context lines (Base and Dev may differ around a change), whitespace kept (``--verbatim``)."""
-    out = g.raw("patch-id", "--verbatim", input=g.raw(*PATCH, old, new, "--", path).stdout).stdout.split()
-    return out[0].decode() if out else None
-
-
 def live_of(g: Git, base: str):
     """The producer's ``live`` predicate (``picks.run``): a dependency file outside the ecosystems ``files.unsupported_lines`` names at Base."""
     tree = g.raw("ls-tree", "-r", "-z", "--name-only", base).stdout.decode("utf-8", "surrogateescape").split("\0")
@@ -257,12 +248,30 @@ def live_of(g: Git, base: str):
     return lambda path: files.is_dep(path) and files.ecosystem(path) not in dead
 
 
+def merged(g: Git, ours: str, parent: str, sha: str) -> tuple[str, set[str]]:
+    """The 3-way merge ``git cherry-pick -n`` computes: ``parent..sha`` onto ``ours`` (hunks already in ``ours`` drop out). ``merge-tree --write-tree``
+    needs git 2.40 (``--merge-base``), older fails closed. Output with ``-z`` (git-merge-tree, OUTPUT): the tree oid, NUL, the conflicted
+    paths (``--name-only``) each NUL-terminated, an empty field, then messages; exit 0 clean, 1 conflicts, else an error."""
+    version = g.raw("version").stdout.decode()
+    if (m := re.match(r"git version (\d+)\.(\d+)", version)) is None or tuple(map(int, m.groups())) < (2, 40):
+        raise Refusal("pick", f"{version.strip()!r} is older than git 2.40: a partly applied pick cannot be re-derived")
+    done = g.raw("merge-tree", "--write-tree", "-z", "--name-only", f"--merge-base={parent}", ours, sha, check=False)
+    tree, *rest = done.stdout.decode("utf-8", "surrogateescape").split("\0")
+    if done.returncode not in (0, 1) or not re.fullmatch(r"[0-9a-f]{40,64}", tree):
+        raise Refusal("pick", f"merge-tree of {sha} onto {ours} failed: {done.stderr.decode('utf-8', 'replace')[-200:]}")
+    return tree, set(rest[:rest.index("")] if "" in rest else rest) if done.returncode else set()
+
+
+def oid(g: Git, rev: str, path: str) -> str:
+    return g.raw("rev-parse", "--verify", "-q", f"{rev}:{path}", check=False).stdout.decode().strip()
+
+
 def check_pick(g: Git, base: str, commits: Sequence[Commit], dev_sha: str) -> None:
     """Check 3: the dev commit a pick names is on the first-parent chain ``merge-base(base, dev)..dev`` of the anchored ``dev_sha`` (so it is
-    read from Dev's history, never from an object only the bundle carried); every non-lockfile path of the pick has the patch-id, mode and
-    presence of the same path in the dev commit; its lockfiles are among the dev commit's, deleted only where the dev commit deletes them
+    read from Dev's history, never from an object only the bundle carried); every non-lockfile path of the pick has the mode and presence of the same path in the dev commit and the blob that the 3-way merge of
+    the dev commit onto the pick's parent gives (``merged``: hunks already in Base are not in the pick); its lockfiles are among the dev commit's, deleted only where the dev commit deletes them
     (their bytes are regenerated, not compared); its non-lockfile paths are exactly those of the
-    dev commit that the producer keeps, the dependency files of the live ecosystems (``picks.run``: ``files.is_dep`` outside the ecosystems
+    dev commit that the producer keeps, less those the merge leaves as the parent's blob (all hunks already in Base), the dependency files of the live ecosystems (``picks.run``: ``files.is_dep`` outside the ecosystems
     ``files.unsupported_lines`` names at Base); ``full`` exactly when every path of the dev commit is one of them."""
     picks = [c for c in commits if kind(c) == "pick"]
     if not picks:
@@ -276,16 +285,18 @@ def check_pick(g: Git, base: str, commits: Sequence[Commit], dev_sha: str) -> No
             raise Refusal("pick-not-candidate", f"{c.sha}: {sha} is not on the first-parent chain {fork[:12]}..{dev_sha[:12]}")
         parent = parse(sha, objects(g, [sha])[sha]).parents[0]
         theirs = between(g, parent, sha)
+        tree, conflicted = merged(g, c.parents[0], parent, sha)
         for e in c.entries:
             d = theirs.get(e.path)
             if d is None or (e.new is None and d.new is not None) or (not files.is_lock(e.path) and (
                     (e.mode, e.old is None, e.new is None) != (d.mode, d.old is None, d.new is None)
-                    or patch_id(g, c.parents[0], c.sha, e.path) != patch_id(g, parent, sha, e.path))):
+                    or e.path in conflicted or oid(g, tree, e.path) != oid(g, c.sha, e.path))):
                 raise Refusal("pick", f"{c.sha}: {e.path!r} is not the change of {sha} to that path")
         kept = {p for p in theirs if live(p)}
         if (how == "full") != (kept == set(theirs)):
             raise Refusal("pick", f"{c.sha}: {sha} is picked {how}, the producer picks it {'full' if kept == set(theirs) else 'part'}")
-        if {p for p in kept if not files.is_lock(p)} != {e.path for e in c.entries if not files.is_lock(e.path)}:
+        noop = {p for p in kept if p not in conflicted and oid(g, tree, p) == oid(g, c.parents[0], p)}  # every hunk already in Base
+        if {p for p in kept - noop if not files.is_lock(p)} != {e.path for e in c.entries if not files.is_lock(e.path)}:
             raise Refusal("pick", f"{c.sha}: a {how} pick of {sha} without exactly the paths the producer keeps")
 
 
