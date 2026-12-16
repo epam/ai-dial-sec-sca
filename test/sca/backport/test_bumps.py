@@ -16,6 +16,7 @@ from sca.backport.gitrepo import Git
 from sca.backport.gradle import Poms
 from sca.backport.locks.solver import Locks
 from sca.backport.policy import DEFAULT_REGISTRIES
+from sca.backport.registry import RegistryError
 from sca.rules import norm
 
 
@@ -263,3 +264,13 @@ def test_a_name_that_looks_like_an_option_never_reaches_a_command(tmp_path, pkg,
     r = Runner({"npm": "10.9.2"}, {})
     assert "refused" in Locks(r, env={}).update(tmp_path, LOCK, pkg, version)
     assert r.calls == []
+
+
+def test_a_registry_that_cannot_tell_which_versions_exist_leaves_the_target_standing(git_repo):
+    class Broken(FakeRegistry):
+        def versions(self, ecosystem, package):
+            raise RegistryError("unexpected answer (KeyError)")
+
+    line = Line(git_repo, {"package.json": PACKAGE})
+    _, _, out = bump(line, [rec("CVE-1")], Broken(NOW))
+    assert [(b.pkg, b.new, b.code) for b in out.bumps] == [("lodash", "1.2.0", "")]
