@@ -127,8 +127,8 @@ class Registry:
     def json(self, url: str) -> dict:
         try:
             doc = json.loads(self.fetch(url).body)
-        except RecursionError as error:
-            raise RegistryError(f"{url}: nesting too deep") from error
+        except (ValueError, RecursionError) as error:  # not JSON (an HTML or empty answer), or nested too deep
+            raise RegistryError(f"{url}: not JSON ({type(error).__name__})") from error
         if not isinstance(doc, dict):
             raise RegistryError(f"{url}: not a JSON object")
         return doc
@@ -163,7 +163,7 @@ class Registry:
         if (ecosystem, package) not in self.index:
             try:
                 found, times = self.listing(ecosystem, package)
-            except (TypeError, AttributeError, KeyError, ET.ParseError, RecursionError) as error:
+            except (TypeError, AttributeError, KeyError, ValueError, ET.ParseError, RecursionError) as error:
                 raise RegistryError(f"{ecosystem} {package}: unexpected answer ({type(error).__name__})") from error
             usable = []
             for version in found:

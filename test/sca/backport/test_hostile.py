@@ -622,7 +622,7 @@ def test_npm_answers_of_the_wrong_shape_end_in_a_defined_error(answer):
     r = registry({NPM_URL: answer})
     try:
         bounded(lambda: (r.versions("npm", "a"), r.release_age("npm", "a", "1.0.0")))
-    except (*DEFINED, LookupError, json.JSONDecodeError, RecursionError):
+    except (RegistryError, LookupError):
         pass
 
 
@@ -633,7 +633,7 @@ def test_pypi_answers_of_the_wrong_shape_end_in_a_defined_error(answer):
     r = registry({PYPI_URL: answer})
     try:
         bounded(lambda: (r.versions("pypi", "a"), r.release_age("pypi", "a", "1.0")))
-    except (*DEFINED, LookupError, json.JSONDecodeError, RecursionError):
+    except (RegistryError, LookupError):
         pass
 
 
@@ -650,7 +650,7 @@ def test_maven_metadata_garbage_ends_in_a_defined_error(answer):
     r = registry({"https://repo1.maven.org/maven2/g/a/maven-metadata.xml": answer})
     try:
         bounded(lambda: r.versions("maven", "g:a"))
-    except (*DEFINED, LookupError, RecursionError, ET.ParseError):
+    except (RegistryError, LookupError):
         pass
 
 
