@@ -9,9 +9,9 @@ import io
 import json
 import re
 import zipfile
-from collections.abc import Mapping
-from datetime import datetime, timedelta
-from urllib.parse import parse_qs, urlsplit
+from collections.abc import Callable, Mapping
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from sca.backport.ghapi import Response
 from sca.backport.registry import Denied, Registry
@@ -19,10 +19,24 @@ from sca.backport.registry import Denied, Registry
 PER_PAGE = 30
 ZERO = "0" * 40
 SIGNED = "signed.example"  # host of the artifact download redirect
+TREE_MODE = "40000"  # a directory entry in a git tree object
 
 
 def sha(*parts: object) -> str:
     return hashlib.sha1(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+def git_id(kind: str, data: bytes) -> str:
+    """The git object id: sha1 of ``<kind> <size>\\0`` and the object text."""
+    return hashlib.sha1(f"{kind} {len(data)}".encode() + b"\0" + data).hexdigest()
+
+
+def git_time(date: str) -> str:
+    """``<seconds> <+hhmm>`` of an ISO date (no offset = UTC); a bad date is a ValueError."""
+    moment = datetime.fromisoformat(date)
+    moment = moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+    offset = int(moment.utcoffset().total_seconds() // 60)
+    return f"{int(moment.timestamp())} {'-' if offset < 0 else '+'}{abs(offset) // 60:02d}{abs(offset) % 60:02d}"
 
 
 class FakeGitHub:
@@ -31,14 +45,21 @@ class FakeGitHub:
     ``artifacts`` are served as given. ``runs`` are workflow runs (newest first), ``run_artifacts``
     run id -> [{name, files}] (zip downloads redirect to ``SIGNED``), ``branch_rules`` branch ->
     rules, ``protection`` branch -> classic required contexts, ``contents`` path -> text. ``inject(match, *statuses)`` makes the next calls whose URL contains
-    ``match`` fail with those statuses (``(status, headers)`` for headers)."""
+    ``match`` fail with those statuses (``(status, headers)`` for headers).
+
+    Objects written through the API are real git objects (the ids of ``git hash-object``, ``git mktree``,
+    ``git commit-tree``): ``blobs`` id -> bytes, ``trees`` id -> [(mode, name, id)] (git order),
+    ``commits`` as above plus ``committer``. A commit whose ``tree`` is not a tree made here keeps the
+    old synthetic id. ``signing`` on gives every created commit a fresh id (a signature would), ``tokens``
+    is the token of each call in ``calls``, ``comments`` issue -> [body], ``before(match, action)`` runs
+    ``action`` once before the next call whose URL contains ``match``."""
 
     def __init__(self, repo: str = "example/repo") -> None:
         self.repo = repo
         self.refs: dict[str, str] = {}
         self.commits: dict[str, dict] = {}
-        self.trees: dict[str, dict] = {}
-        self.blobs: dict[str, str] = {}
+        self.trees: dict[str, list[tuple[str, str, str]]] = {}
+        self.blobs: dict[str, bytes] = {}
         self.prs: list[dict] = []
         self.labels: dict[int, list[str]] = {}
         self.check_runs: dict[str, list[dict]] = {}
@@ -55,6 +76,15 @@ class FakeGitHub:
         self.tree_paths: list[str] = []  # the files of every tree (``GET git/trees``)
         self.signed_headers: list[Mapping[str, str]] = []
         self.signed: dict[str, bytes] = {}
+        self.comments: dict[int, list[str]] = {}
+        self.tokens: list[str] = []
+        self.hooks: list[tuple[str, Callable[[], None]]] = []
+        self.signing = False
+        self.signatures = 0
+        self.repository_id = "R_fake"
+
+    def before(self, match: str, action: Callable[[], None]) -> None:
+        self.hooks.append((match, action))
 
     def inject(self, match: str, *failures: int | tuple[int, Mapping[str, str]]) -> None:
         self.injected.append((match, list(failures)))
@@ -78,6 +108,12 @@ class FakeGitHub:
 
     def __call__(self, method: str, url: str, headers: Mapping[str, str], body: bytes | None) -> Response:
         self.calls.append((method, url))
+        self.tokens.append(headers.get("Authorization", "").removeprefix("Bearer "))
+        for index, (match, action) in enumerate(self.hooks):
+            if match in url:
+                del self.hooks[index]
+                action()
+                break
         for entry in self.injected:
             if entry[0] in url and entry[1]:
                 failure = entry[1].pop(0)
@@ -106,23 +142,32 @@ class FakeGitHub:
             self.refs[name] = payload["sha"]
             return reply({"ref": payload["ref"], "object": {"sha": payload["sha"]}}, 201)
         if method == "POST" and path == "git/blobs":
-            self.blobs[digest := sha(payload)] = payload["content"]
+            data = base64.b64decode(payload["content"]) if payload.get("encoding") == "base64" else payload["content"].encode()
+            self.blobs[digest := git_id("blob", data)] = data
             return reply({"sha": digest}, 201)
+        if method == "GET" and (m := re.fullmatch(r"git/blobs/([0-9a-f]+)", path)):
+            if m[1] not in self.blobs:
+                return missing()
+            return reply({"sha": m[1], "encoding": "base64", "content": base64.b64encode(self.blobs[m[1]]).decode(), "size": len(self.blobs[m[1]])})
         if method == "POST" and path == "git/trees":
-            self.trees[digest := sha(payload)] = payload
-            return reply({"sha": digest}, 201)
+            return self.make_tree(payload)
         if method == "POST" and path == "git/commits":
-            author = payload.get("author", {})
-            digest = self.add_commit(payload["message"], payload["parents"], payload["tree"], author.get("name", "dev"))
-            return reply({"sha": digest}, 201)
-        if method == "GET" and re.fullmatch(r"git/trees/[0-9a-f]+", path):
+            return self.make_commit(payload)
+        if method == "POST" and (m := re.fullmatch(r"issues/(\d+)/comments", path)):
+            self.comments.setdefault(int(m[1]), []).append(payload["body"])
+            return reply({"id": sum(map(len, self.comments.values())), "body": payload["body"]}, 201)
+        if method == "GET" and (m := re.fullmatch(r"git/trees/([0-9a-f]+)", path)):
+            if m[1] in self.trees:
+                files = self.flatten(m[1]) if query.get("recursive") else {n: (mode, s) for mode, n, s in self.trees[m[1]]}
+                return reply({"sha": m[1], "truncated": False, "tree": [{"path": p, "mode": mode, "sha": s, "type": "tree" if mode == TREE_MODE else "blob"}
+                                                                          for p, (mode, s) in files.items()]})
             return reply({"truncated": False, "tree": [{"path": p, "type": "blob"} for p in self.tree_paths]})
         if method == "GET" and (m := re.fullmatch(r"git/commits/([0-9a-f]+)", path)):
             if m[1] not in self.commits:
                 return missing()
             commit = self.commits[m[1]]
             return reply({"sha": m[1], "tree": {"sha": commit["tree"]}, "parents": [{"sha": p} for p in commit["parents"]],
-                          "message": commit["message"], "author": commit["author"]})
+                          "message": commit["message"], "author": commit["author"], "committer": commit.get("committer", commit["author"])})
         if method == "GET" and (m := re.fullmatch(r"commits/([0-9a-f]+)", path)):
             return reply({"sha": m[1], **self.commit_view(m[1])}) if m[1] in self.commits else missing()
         if method == "GET" and (m := re.fullmatch(r"git/matching-refs/(.+)", path)):
@@ -179,6 +224,12 @@ class FakeGitHub:
         if method == "POST" and (m := re.fullmatch(r"issues/(\d+)/labels", path)):
             self.labels.setdefault(int(m[1]), []).extend(payload["labels"])
             return reply([{"name": name} for name in self.labels[int(m[1])]])
+        if method == "DELETE" and (m := re.fullmatch(r"issues/(\d+)/labels/(.+)", path)):
+            labels = self.labels.get(int(m[1]), [])
+            if (name := unquote(m[2])) not in labels:
+                return reply({"message": "Label does not exist"}, 404)
+            labels.remove(name)
+            return reply([{"name": label} for label in labels])
         if method == "GET" and (m := re.fullmatch(r"commits/([0-9a-f]+)/check-runs", path)):
             return paged(self.check_runs.get(m[1], []), query, url, "check_runs")
         if method == "GET" and (m := re.fullmatch(r"commits/([0-9a-f]+)/statuses", path)):
@@ -188,6 +239,69 @@ class FakeGitHub:
         if method == "GET" and path == "actions/artifacts":
             return paged(self.artifacts, query, url, "artifacts")
         return missing()
+
+    def flatten(self, tree: str) -> dict[str, tuple[str, str]]:
+        """Path -> (mode, id) of every file below ``tree``."""
+        files = {}
+        for mode, name, digest in self.trees[tree]:
+            if mode == TREE_MODE:
+                files |= {f"{name}/{path}": entry for path, entry in self.flatten(digest).items()}
+            else:
+                files[name] = mode, digest
+        return files
+
+    def store_tree(self, files: Mapping[str, tuple[str, str]]) -> str:
+        """The tree object of a flat path -> (mode, id) map; nested trees are stored too, the id is git's."""
+        nested: dict[str, dict] = {}
+        for path, entry in files.items():
+            head, _, rest = path.partition("/")
+            nested.setdefault(head, {})[rest] = entry
+        listed = [(*(sub[""] if "" in sub else (TREE_MODE, self.store_tree(sub))), name) for name, sub in nested.items()]
+        listed = [(mode, name, digest) for mode, digest, name in listed]
+        listed.sort(key=lambda e: (e[1] + "/" if e[0] == TREE_MODE else e[1]).encode())
+        data = b"".join(f"{mode} {name}".encode() + b"\0" + bytes.fromhex(digest) for mode, name, digest in listed)
+        self.trees[digest := git_id("tree", data)] = listed
+        return digest
+
+    def make_tree(self, payload: dict) -> Response:
+        files = {}
+        if base := payload.get("base_tree"):
+            if base not in self.trees:
+                return reply({"message": "Invalid base_tree"}, 422)
+            files = self.flatten(base)
+        for item in payload["tree"]:
+            path, digest = item["path"], item.get("sha")
+            files = {p: e for p, e in files.items() if p != path and not p.startswith(f"{path}/")}
+            if digest is None:
+                continue
+            if item.get("type") == "tree" or item["mode"] == "040000":
+                files |= {f"{path}/{p}": e for p, e in self.flatten(digest).items()}
+            elif item.get("type") != "commit" and digest not in self.blobs:
+                return reply({"message": f"Invalid blob {digest}"}, 422)
+            else:
+                files[path] = item["mode"], digest
+        return reply({"sha": self.store_tree(files)}, 201)
+
+    def make_commit(self, payload: dict) -> Response:
+        """A commit on a tree made here gets git's id (author and committer lines from the payload, the committer
+        defaults to the author); on any other tree the old synthetic one (``add_commit``)."""
+        author = payload.get("author", {})
+        if payload["tree"] not in self.trees:
+            return reply({"sha": self.add_commit(payload["message"], payload["parents"], payload["tree"], author.get("name", "dev"))}, 201)
+        author = {"name": "dev", "email": "dev@example.com", "date": "2026-12-01T00:00:00Z", **author}
+        committer = {**author, **payload.get("committer", {})}
+        try:
+            idents = [f"{who['name']} <{who['email']}> {git_time(who['date'])}" for who in (author, committer)]
+        except ValueError:
+            return reply({"message": "Invalid date"}, 422)
+        lines = [f"tree {payload['tree']}", *(f"parent {p}" for p in payload["parents"]), f"author {idents[0]}", f"committer {idents[1]}"]
+        if self.signing:
+            self.signatures += 1
+            lines.append(f"gpgsig fake-{self.signatures}")
+        digest = git_id("commit", ("\n".join(lines) + "\n\n" + payload["message"]).encode())
+        self.commits[digest] = {"tree": payload["tree"], "parents": payload["parents"], "message": payload["message"], "login": author["name"],
+                                "files": [], "date": committer["date"], "author": author, "committer": committer}
+        return reply({"sha": digest}, 201)
 
     def commit_view(self, digest: str) -> dict:
         """``GET commits/{sha}``: ``author.login`` (the user), ``commit.author`` (git), ``files``."""
@@ -210,6 +324,8 @@ class FakeGitHub:
     def graphql(self, payload: dict) -> dict:
         """``updateRefs``: every update needs the ref at its ``beforeOid`` (the lease; all zeros = the ref
         must not exist yet) and, unless ``force``, must move it forward (a fast-forward)."""
+        if "updateRefs" not in payload["query"]:  # ``repository(owner, name) { id }``
+            return {"data": {"repository": {"id": self.repository_id}}}
         updates = payload["variables"]["input"]["refUpdates"]
         for update in updates:
             name = update["name"].removeprefix("refs/")
