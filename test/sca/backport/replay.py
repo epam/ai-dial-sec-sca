@@ -25,6 +25,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -46,7 +47,7 @@ from sca.backport.locks.solver import Locks
 from sca.backport.registry import Registry, RegistryError
 from sca.backport.registry import transport as registry_transport
 
-DATA = Path(__file__).resolve().parent / "data" / "replay"
+DATA = Path(os.environ.get("SCA_REPLAY_DIR") or Path(__file__).resolve().parent / "data" / "replay")  # the recorded cases stay local: see data/replay/README.md
 KEPT = ("link", "location", "retry-after", "etag", "content-type", "www-authenticate", "docker-content-digest")  # plus every x-ratelimit-*
 SIGNED = {"sig", "se", "sp", "sv", "sr", "spr", "skoid", "sktid", "skt", "ske", "sks", "skv", "token", "jwt", "signature", "expires", "key-pair-id", "policy",
           "x-amz-signature", "x-amz-credential", "x-amz-security-token", "x-amz-date", "x-amz-expires", "x-amz-signedheaders", "x-amz-algorithm"}
@@ -118,6 +119,22 @@ def scrub(url: str, body: bytes) -> bytes:
         return body
     clean = scrub_value(doc)
     return body if clean == doc else json.dumps(clean, separators=(",", ":")).encode()
+
+
+def leaks(cassette: Mapping) -> list[str]:
+    """What must not be in a cassette: a header the code does not read, a signed query string in a key, a token of GitHub or an e-mail in a
+    GitHub answer (every body decoded first)."""
+    found = []
+    for key, entry in cassette["http"].items():
+        if not all(h in KEPT or h.startswith("x-ratelimit-") for h in entry["headers"]):
+            found.append(f"{key}: header")
+        if any(f"{name}=" in key.lower() for name in SIGNED):
+            found.append(f"{key}: signed query")
+        body = decode(entry).decode("utf-8", "replace")
+        found += [f"{key}: {needle}" for needle in ("ghp_", "github_pat_", "gho_", "ghs_", "ghu_", "AccessToken", "Bearer ey") if needle in body]
+        if key.startswith("GET https://api.github.com/") and re.search(r'"email":\s*"(?!redacted@example\.invalid")', body):
+            found.append(f"{key}: e-mail")
+    return found
 
 
 def encode(body: bytes) -> dict:
@@ -332,7 +349,7 @@ def freeze(full: Path, refs: Mapping[str, str], out: Path) -> str:
         shutil.copyfile(pack, out / "repo.pack")
         if (bare / "shallow").exists():  # no parent of the merge base (a root): the whole history, nothing cut
             shutil.copyfile(bare / "shallow", out / "shallow")
-        (out / "packed-refs").write_text("".join(f"{sha} refs/heads/{name}\n" for name, sha in sorted(refs.items())), "utf-8")
+        (out / "packed-refs").write_text("".join(f"{sha} refs/heads/{name}\n" for name, sha in sorted(refs.items())), "utf-8", newline="\n")
     return since
 
 
@@ -408,7 +425,7 @@ def record(case: Path) -> None:
         sys.exit("GITHUB_TOKEN (a read-only token) is required to record")
     now = datetime.now(UTC).replace(microsecond=0)
     cassette = Cassette(case / "cassette.json", meta={"now": now.isoformat(), "pinned_trivy": ownscan.PINNED})
-    (case / "policy.toml").write_text(f'enabled = true\nschedule = "{policy.WEEKDAYS[now.weekday()]}"\n' + meta.get("policy", ""), "utf-8")
+    (case / "policy.toml").write_text(f'enabled = true\nschedule = "{policy.WEEKDAYS[now.weekday()]}"\n' + meta.get("policy", ""), "utf-8", newline="\n")
     tmp = Path(tempfile.mkdtemp(prefix="sca-record-"))
     url, cloned = f"https://github.com/{meta['repo']}.git", []
 
