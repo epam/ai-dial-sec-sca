@@ -49,6 +49,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       SCA_TEST_NO_SKIP: "1"
+      PYTHON_KEYRING_BACKEND: keyring.backends.null.Keyring
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -2,6 +2,7 @@
 token are in the write side only, the read side holds no write credential, the credentials go to the steps that need them, every
 third-party action is pinned by sha."""
 
+import json
 import re
 from pathlib import Path
 
@@ -51,9 +52,45 @@ def test_the_token_is_scoped_to_the_repo_and_two_permissions_and_reaches_the_pub
     assert where(WRITE, "SCA_APP_TOKEN") == {"publish"} and "mint" not in str(load(WRITE)["outputs"]) and "token" not in str(load(WRITE)["outputs"])
 
 
-def test_the_credentials_go_to_the_steps_that_need_them():
+def reference_violations(action: dict) -> list[str]:
+    """Where a credential is referenced (an expression, not only an env key): the minted token only in the publish step, the App key only in
+    the mint step, ``gpr-*`` only in the run step, ``base-registry-*`` only in the evaluate and run steps; the outputs of the action are
+    a place too."""
+    places = [(s.get("id") or s.get("name"), s, json.dumps(s)) for s in action["runs"]["steps"]] + [("outputs", None, json.dumps(action.get("outputs", {})))]
+    mints = {s["id"] for _, s, _ in places if s and s.get("uses", "").startswith("actions/create-github-app-token@")}
+    rules = [("inputs.app-private-key", {"mint"} & mints), ("inputs.gpr-", {"run"}), ("inputs.base-registry-", {"evaluate", "run"}),
+             *((f"steps.{m}.outputs", {"publish"}) for m in mints)]
+    return [f"{needle} in {name}" for name, _, body in places for needle, allowed in rules if needle in body and name not in allowed]
+
+
+@pytest.mark.parametrize("name", [READ, WRITE])
+def test_credentials_are_referenced_only_where_they_are_needed(name):
+    assert reference_violations(load(name)) == []
+
+
+MINT = "  - id: mint\n    uses: actions/create-github-app-token@" + "a" * 40 + "\n    with: {private-key: '${{ inputs.app-private-key }}'}\n"
+
+
+@pytest.mark.parametrize(("steps_text", "outputs", "violation"), [
+    (MINT + "  - id: other\n    run: echo ${{ steps.mint.outputs.token }}\n", "", "steps.mint.outputs in other"),
+    (MINT, "  token: {value: '${{ steps.mint.outputs.token }}'}\n", "steps.mint.outputs in outputs"),
+    (MINT + "  - id: other\n    env: {K: '${{ inputs.app-private-key }}'}\n", "", "inputs.app-private-key in other"),
+    ("  - id: evaluate\n    env: {P: '${{ inputs.gpr-password }}'}\n", "", "inputs.gpr- in evaluate"),
+    ("  - id: summary\n    if: inputs.base-registry-user\n", "", "inputs.base-registry- in summary"),
+])
+def test_the_reference_lint_fails_a_violation(steps_text, outputs, violation):
+    action = yaml.safe_load(f"runs:\n  steps:\n{steps_text}outputs:\n{outputs or '  x: {value: ok}'}\n")
+    assert violation in reference_violations(action)
+
+
+def test_the_credential_env_keys_are_where_they_belong():
     assert where(READ, "GPR_") == {"run"} and where(WRITE, "GPR_") == set()
     assert where(READ, "BASE_REGISTRY_") == {"evaluate", "run"} and where(WRITE, "BASE_REGISTRY_") == set()
+
+
+def test_the_write_side_has_one_run_step_and_it_publishes():
+    (step,) = [s for s in steps(WRITE) if "run" in s]
+    assert "sca backport publish" in step["run"] and 'github_adapter.py" render' in step["run"]
 
 
 @pytest.mark.parametrize("name", [READ, WRITE])

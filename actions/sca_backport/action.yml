@@ -180,11 +180,11 @@ runs:
         MAJOR: ${{ fromJSON(inputs.toolchain || '{}').poetry }}
       run: |
         [[ "$MAJOR" =~ ^[0-9]+$ ]] || { echo "bad poetry major" >&2; exit 1; }
-        pipx install "poetry==$MAJOR.*"
+        pipx install --force "poetry==$MAJOR.*"
     - name: Install uv
       if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').uv
       shell: bash
-      run: pipx install uv
+      run: pipx install --force uv
     - name: Set up the Python of the line
       if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -223,12 +223,12 @@ runs:
         if [ "$FORCE" = true ]; then
           args+=(--force)
         fi
-        # the optional arguments, as name:value; an empty value is left out
-        for option in "lines:$LINES" "app-slug:$APP_SLUG"; do
-          if [ -n "${option#*:}" ]; then
-            args+=("--${option%%:*}" "${option#*:}")
-          fi
-        done
+        if [ -n "$LINES" ]; then
+          args+=(--lines "$LINES")
+        fi
+        if [ -n "$APP_SLUG" ]; then
+          args+=(--app-slug "$APP_SLUG")
+        fi
         rc=0
         "$PYTHON" -P -m sca backport evaluate "${args[@]}" || rc=$?
         "$PYTHON" "$ACTION_PATH/../_github/github_adapter.py" render "$OUT"
@@ -262,17 +262,21 @@ runs:
       run: |
         args=(--line "$LINE" --output-dir "$OUT" --dev-branch "$DEV_BRANCH" --scan-workflow "$SCAN_WORKFLOW" --scan-artifact "$SCAN_ARTIFACT"
               --scan-max-age-hours "$SCAN_MAX_AGE_HOURS" --ci-stale-hours "$CI_STALE_HOURS" --min-release-age-days "$MIN_RELEASE_AGE_DAYS")
-        for flag in dry-run force; do
-          var=${flag^^}; var=${var//-/_}
-          if [ "${!var}" = true ]; then
-            args+=("--$flag")
-          fi
-        done
-        for option in "lines:$LINES" "app-slug:$APP_SLUG" "trivy-version:$TRIVY_VERSION"; do
-          if [ -n "${option#*:}" ]; then
-            args+=("--${option%%:*}" "${option#*:}")
-          fi
-        done
+        if [ "$DRY_RUN" = true ]; then
+          args+=(--dry-run)
+        fi
+        if [ "$FORCE" = true ]; then
+          args+=(--force)
+        fi
+        if [ -n "$LINES" ]; then
+          args+=(--lines "$LINES")
+        fi
+        if [ -n "$APP_SLUG" ]; then
+          args+=(--app-slug "$APP_SLUG")
+        fi
+        if [ -n "$TRIVY_VERSION" ]; then
+          args+=(--trivy-version "$TRIVY_VERSION")
+        fi
         rc=0
         "$PYTHON" -P -m sca backport run "${args[@]}" || rc=$?
         "$PYTHON" "$ACTION_PATH/../_github/github_adapter.py" render "$OUT"
