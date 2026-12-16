@@ -534,3 +534,42 @@ def test_a_registry_that_cannot_answer_is_an_infra_error_not_a_hold(world, monke
     monkeypatch.setattr(world.registry, "release_age", broken)
     with pytest.raises(InfraError, match=type(error).__name__):
         world.verified(world.path)
+
+
+def commit_bytes(repo, message: str, files: dict[str, bytes]) -> str:
+    for name, data in files.items():
+        (repo.path / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo.path / name).write_bytes(data)
+    repo.git("add", "-A")
+    repo.git("commit", "-q", "-m", message)
+    return repo.git("rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("base_attributes, dev_attributes", [
+    (b"*.json text eol=crlf\n", b"*.json text eol=crlf\n"), (b"*.json text eol=crlf\n", b"*.json text eol=lf\n"),
+    (b"* filter=lfs diff=lfs merge=lfs -text\n", b"*.json text eol=crlf ident\n"), (b"*.json ident text\n", b"* -text\n"),
+])
+def test_picks_are_bytes_under_a_gitattributes_eol_rule(tmp_path, base_attributes, dev_attributes):
+    """Base carries an attribute rule such as ``*.json text eol=crlf`` (Dev keeps or changes it; ``lfs`` and ``ident`` too), with CRLF and LF json files; the pick, the delivered blobs (byte for byte
+    those of the dev commit) and the verification are not touched by the rule or by the host's ``core.autocrlf``."""
+    (tmp_path / "sim").mkdir()
+    sim = Sim(tmp_path / "sim")
+    o = sim.origin
+    (o.path / ".git" / "info").mkdir(exist_ok=True)
+    (o.path / ".git" / "info" / "attributes").write_bytes(b"* -text\n")  # the fixture's own commits keep CRLF blobs
+    pkg = b'{\r\n  "dependencies": {"lodash": "4.17.21", "other": "1.0.0"}\r\n}\r\n'
+    commit_bytes(o, "attributes", {".gitattributes": base_attributes, "data/a.json": b'{"a": 1}\r\n', "data/b.json": b'{"b": 1}\n'})
+    o.git("checkout", "-q", "release-1.2")
+    o.git("merge", "-q", "--ff-only", "development")
+    o.git("checkout", "-q", "development")
+    dev = commit_bytes(o, "bump lodash", {"package.json": pkg, "data/a.json": b'{"a": 2}\n', "data/b.json": b'{"b": 2}\r\n', ".gitattributes": dev_attributes})
+    sim.sync()
+    doc = sim.run()
+    assert len(doc["stack"]) == 1, (doc["codes"], doc.get("error"))
+    g = PublishGit.clone(str(o.path), tmp_path / "scratch")
+    base = doc["base"]["sha"]
+    commits = verify.read(g, base, bundle.unpack(g, sim.out / "stack.bundle", base))
+    verify.verify(g, doc, commits, dev_sha=doc["dev"]["sha"], policy=Policy(), age=hygiene.Age(sim.registry, 3, NOW))
+    tip = commits[-1].sha
+    assert g("rev-parse", f"{tip}:package.json") == o.git("rev-parse", f"{dev}:package.json")
+    assert g.raw("cat-file", "blob", f"{tip}:package.json").stdout == pkg
