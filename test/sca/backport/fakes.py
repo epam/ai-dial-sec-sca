@@ -51,7 +51,7 @@ class FakeGitHub:
     ``git commit-tree``): ``blobs`` id -> bytes, ``trees`` id -> [(mode, name, id)] (git order),
     ``commits`` as above plus ``committer``. A commit whose ``tree`` is not a tree made here keeps the
     old synthetic id. ``signing`` on gives every created commit a fresh id (a signature would), ``tokens``
-    is the token of each call in ``calls``, ``comments`` issue -> [body], ``before(match, action)`` runs
+    is the token and ``payloads`` the JSON body of each call in ``calls``, ``comments`` issue -> [body], ``before(match, action)`` runs
     ``action`` once before the next call whose URL contains ``match``."""
 
     def __init__(self, repo: str = "example/repo") -> None:
@@ -85,6 +85,7 @@ class FakeGitHub:
         self.logins: dict[str, str] = {}  # token -> the login GitHub shows as the author of a comment (default: the token)
         self.comment_logins: dict[int, list[str]] = {}
         self.ref_updates: list[dict] = []  # the ``refUpdates`` of every ``updateRefs`` that went through
+        self.payloads: list[object] = []  # the JSON body of each call in ``calls`` (None without one)
 
     def before(self, match: str, action: Callable[[], None]) -> None:
         self.hooks.append((match, action))
@@ -112,6 +113,7 @@ class FakeGitHub:
     def __call__(self, method: str, url: str, headers: Mapping[str, str], body: bytes | None) -> Response:
         self.calls.append((method, url))
         self.tokens.append(headers.get("Authorization", "").removeprefix("Bearer "))
+        self.payloads.append(payload := json.loads(body) if body else None)
         for index, (match, action) in enumerate(self.hooks):
             if match in url:
                 del self.hooks[index]
@@ -127,7 +129,6 @@ class FakeGitHub:
             self.signed_headers.append(headers)
             return Response(200, self.signed.pop(parts.path))
         path, query = parts.path, {k: v[0] for k, v in parse_qs(parts.query).items()}
-        payload = json.loads(body) if body else None
         if path == "/graphql":
             return reply(self.graphql(payload))
         prefix = f"/repos/{self.repo}/"

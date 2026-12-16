@@ -10,6 +10,7 @@ import re
 import subprocess
 from datetime import timedelta
 from pathlib import Path
+from urllib.parse import unquote
 
 import jsonschema
 from conftest import GitRepo
@@ -34,7 +35,45 @@ ALPINE = "docker.io/library/alpine"
 ID = "CVE-1"
 READ, APP = "read-token", "app-token"  # the workflow token (reads) and the App token (writes) of ``publish``
 NAME = "heads/sca-backport/release-1.2"
-ALLOWED = r"^(?:POST git/(?:blobs|trees|commits|refs)|POST pulls|PATCH pulls/\d+|POST issues/\d+/labels|DELETE issues/\d+/labels/[^/]+|POST issues/\d+/comments)$"  # the writes of publish
+ALLOWED = r"^(?:POST git/(?:blobs|trees|commits|refs)|POST pulls|PATCH pulls/\d+|POST issues/\d+/labels|DELETE issues/\d+/labels/[^/]+|POST issues/\d+/comments)$"  # the REST writes of publish
+READ_QUERY = r"^query\(\$owner:String!,\$name:String!\)\{repository\(owner:\$owner,name:\$name\)\{id\}\}$"
+
+
+def allowed(fake: FakeGitHub, start: int = 0, hold: str = state.HOLD) -> None:
+    """The call allow-list of ``publish`` over ``fake.calls[start:]``: GETs and the ``repository{id}`` query with the workflow token; every
+    other call with the App token, only the REST writes of ``ALLOWED`` and GraphQL ``updateRefs``, and on their payloads: a PR is created as a
+    draft from ``sca-backport/*`` into ``release-*``, ``PATCH pulls/{n}`` carries ``body``, ``title`` or ``state`` = ``closed`` only, the hold label is
+    never written, refs are ``refs/heads/sca-backport/*`` only (never a release branch, never a delete)."""
+    for (method, url), token, load in list(zip(fake.calls, fake.tokens, fake.payloads))[start:]:
+        what = (method, url)
+        rel = url.split("/repos/" + REPO + "/")[-1].split("?")[0]
+        if url.endswith("/graphql"):
+            assert method == "POST", what
+            query = load["query"]
+            if "updateRefs" in query:
+                assert token == APP and query.startswith("mutation(") and "deleteRef" not in query, what
+                assert all(u["name"].startswith("refs/heads/sca-backport/") for u in load["variables"]["input"]["refUpdates"]), load
+            else:
+                assert token == READ and re.fullmatch(READ_QUERY, query), what
+            continue
+        if method == "GET":
+            assert token == READ, what
+            continue
+        assert token == APP and re.search(ALLOWED, f"{method} {rel}"), what
+        if rel == "git/refs":
+            assert load["ref"].startswith("refs/heads/sca-backport/"), load
+        elif rel == "pulls":
+            assert load["draft"] is True and load["base"].startswith("release-") and load["head"].startswith("sca-backport/"), load
+        elif method == "PATCH":
+            assert set(load) <= {"body", "title", "state"} and load.get("state", "closed") == "closed", load
+        elif rel == "git/trees":
+            assert not any(str(item["path"]).startswith(".github/") for item in load["tree"]), load  # no commit touches the workflows
+        elif rel == "git/commits":
+            assert load["author"]["name"].endswith("[bot]") and load["author"]["email"].endswith("[bot]@users.noreply.github.com"), load
+        elif rel.endswith("/labels"):
+            assert hold not in load["labels"], load
+        elif method == "DELETE":
+            assert unquote(rel.rsplit("/", 1)[-1]) != hold, what
 
 
 def package(version: str, other: str = "1.0.0") -> dict:
@@ -195,9 +234,7 @@ class Sim:
         result = json.loads(out.read_text())
         check("backport-publish", result)
         assert code == (1 if "failed" in result["codes"] else 0)
-        for (method, url), token in list(zip(self.fake.calls, self.fake.tokens))[calls:]:  # reads with the workflow token, writes with the App's
-            assert token == (READ if method == "GET" or (url.endswith("/graphql") and token == READ) else APP), (method, url, token)
-            assert method == "GET" or url.endswith("/graphql") or re.search(ALLOWED, f"{method} {url.split('/repos/' + REPO + '/')[-1]}"), (method, url)
+        allowed(self.fake, calls)
         assert ("line: write-conflict" in result["codes"]) == ("note" in result and "policy" not in result["note"])
         self.mirror(artifact)
         return result

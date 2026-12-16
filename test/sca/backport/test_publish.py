@@ -8,7 +8,8 @@ from __future__ import annotations
 import json
 
 import pytest
-from sim import APP, READ, Sim, check
+from fakes import FakeGitHub
+from sim import APP, READ, Sim, allowed, check
 from worlds import REPO
 
 from sca.backport import publish, state
@@ -23,11 +24,6 @@ NAME = "heads/sca-backport/release-1.2"
 def written(w: Sim, start: int = 0) -> list[tuple[str, str]]:
     """The calls from ``start`` that are no read: a GET or the ``repository`` query (POST graphql with the read token)."""
     return [(m, u.split("/repos/")[-1]) for (m, u), t in list(zip(w.fake.calls, w.fake.tokens))[start:] if not (m == "GET" or (u.endswith("/graphql") and t == READ))]
-
-
-def tokens_ok(w: Sim, start: int = 0) -> bool:
-    """Writes with the App token only, reads with the workflow token only (GraphQL: the ``repository`` query reads, ``updateRefs`` writes)."""
-    return all(t in (READ, APP) if u.endswith("/graphql") else t == (READ if m == "GET" else APP) for (m, u), t in list(zip(w.fake.calls, w.fake.tokens))[start:])
 
 
 class Stand:
@@ -48,7 +44,8 @@ class Stand:
                 "app": APPID, "output": w.tmp / "publish.json", "sleep": self.sleeps.append, "clone": lambda dest: PublishGit.clone(str(w.origin.path), dest), **over}
         out = publish.run(Publish(**args))
         check("backport-publish", out)
-        assert json.loads(args["output"].read_text()) == out and tokens_ok(w, start)
+        assert json.loads(args["output"].read_text()) == out
+        allowed(w.fake, start)
         return out
 
     @property
@@ -277,15 +274,18 @@ def test_two_parallel_instances_leave_one_branch_write_and_one_pr(stand):
     assert len(fake.prs) == 1 and fake.prs[0]["labels"] == [{"name": stand.doc["pr"]["label"]}]
 
 
-def test_an_update_swaps_the_priority_label_and_keeps_hold(stand):
+@pytest.mark.parametrize("label", ["sca-backport:critical", "sca-backport:routine"])
+def test_an_update_swaps_the_priority_label_either_way_and_keeps_hold(stand, label):
+    stand.edit(pr={**stand.doc["pr"], "label": label})
     stand.publish()
     fake = stand.w.fake
-    other = "sca-backport:critical" if stand.doc["pr"]["label"] == "sca-backport:routine" else "sca-backport:routine"
+    other = "sca-backport:critical" if label == "sca-backport:routine" else "sca-backport:routine"
     fake.prs[0]["labels"] = [{"name": other}, {"name": state.HOLD}]
     out = stand.publish()
-    assert [x["name"] for x in fake.prs[0]["labels"]] == [state.HOLD, stand.doc["pr"]["label"]] and out["pr"]["action"] == "updated"
+    assert [x["name"] for x in fake.prs[0]["labels"]] == [state.HOLD, label] and out["pr"]["action"] == "updated"
     assert stand.writes == [("POST", "example/repo/issues/1/labels"), ("DELETE", f"example/repo/issues/1/labels/{other.replace(':', '%3A')}")]
     assert fake.prs[0]["draft"] is True and fake.prs[0]["state"] == "open"
+    assert all(state.HOLD not in x["labels"] for x in fake.payloads if x and "labels" in x)  # hold is never written
 
 
 def test_a_tampered_body_is_failed_and_nothing_is_written(stand):
@@ -412,3 +412,78 @@ def test_the_stdlib_schema_check_agrees_with_jsonschema(value, bad):
 def test_the_documents_of_the_sim_pass_the_stdlib_check(stand, closing):
     schema = json.loads((publish.SCHEMAS / "backport.schema.json").read_text())
     assert invalid(stand.doc, schema) == [] and invalid(closing.doc, schema) == []
+
+
+# -- section 7 extras --------------------------------------------------------------------------------------------------------------------
+def test_the_pr_is_created_as_a_draft_into_the_release_branch_from_the_backport_branch(stand):
+    stand.publish()
+    (load,) = [x for (m, u), x in zip(stand.w.fake.calls, stand.w.fake.payloads) if m == "POST" and u.endswith("/pulls")]
+    assert load["draft"] is True and load["base"] == "release-1.2" and load["head"] == "sca-backport/release-1.2" and set(load) == {"title", "head", "base", "body", "draft"}
+
+
+def test_a_body_over_the_limit_is_failed_and_nothing_is_written(stand, monkeypatch):
+    body = stand.w.out / "pr-body.md"
+    big = "x" * publish.render.LIMIT + "\n" + body.read_text()
+    body.write_text(big)
+    monkeypatch.setattr(publish.render, "body", lambda doc: big)
+    failed(stand.publish(), "over the limit")
+    assert stand.writes == []
+
+
+def test_a_marker_that_is_not_the_documents_is_failed_and_nothing_is_written(stand, monkeypatch):
+    body = stand.w.out / "pr-body.md"
+    other = body.read_text().replace(stand.doc["need"]["hash"], "0" * len(stand.doc["need"]["hash"]))
+    assert other != body.read_text()
+    body.write_text(other)
+    monkeypatch.setattr(publish.render, "body", lambda doc: other)
+    failed(stand.publish(), "marker")
+    assert stand.writes == []
+
+
+def test_a_rate_limit_storm_on_writes_stops_after_three_retries_with_a_capped_wait(stand):
+    from sca.backport.ghapi import MAX_WAIT, RETRIES
+    stand.w.fake.inject("git/blobs", *[429] * 10)
+    out = stand.publish()
+    assert out["codes"][-1] == "failed" and NAME not in stand.w.fake.refs and stand.w.fake.prs == []
+    assert sum(u.endswith("git/blobs") for _, u in stand.calls) == RETRIES + 1
+    assert len(stand.sleeps) == RETRIES and sum(stand.sleeps) <= RETRIES * MAX_WAIT and max(stand.sleeps) <= MAX_WAIT
+
+
+def test_the_published_commits_are_checked_on_their_payloads_too(stand):
+    stand.publish()
+    fake = stand.w.fake
+    trees = [x for (m, u), x in zip(fake.calls, fake.payloads) if m == "POST" and u.endswith("/git/trees")]
+    commits = [x for (m, u), x in zip(fake.calls, fake.payloads) if m == "POST" and u.endswith("/git/commits")]
+    assert trees and len(commits) == len(stand.doc["stack"]) and not any(i["path"].startswith(".github/") for t in trees for i in t["tree"])
+    assert all(c["author"]["name"] == "app[bot]" and c["author"]["email"] == "42+app[bot]@users.noreply.github.com" for c in commits)
+
+
+def rejected(method: str, path: str, token: str, load: object) -> None:
+    """``allowed`` on one recorded call (no fake behind it) must fail."""
+    fake = FakeGitHub(REPO)
+    fake.calls.append((method, f"https://api.github.com/repos/{REPO}/{path}"))
+    fake.tokens.append(token)
+    fake.payloads.append(load)
+    with pytest.raises(AssertionError):
+        allowed(fake)
+
+
+@pytest.mark.parametrize("load", [{"body": "b", "draft": False}, {"base": "main"}, {"state": "open"}, {"state": "closed", "title": "t", "draft": True}])
+def test_the_call_allow_list_rejects_what_publish_must_never_send(load):
+    rejected("PATCH", "pulls/1", APP, load)
+
+
+@pytest.mark.parametrize(("method", "path", "token", "load"), [
+    ("PUT", "pulls/1/merge", APP, {}), ("DELETE", "git/refs/heads/sca-backport/release-1.2", APP, None), ("POST", "git/refs", APP, {"ref": "refs/heads/release-1.2", "sha": "a"}),
+    ("POST", "pulls", APP, {"draft": False, "base": "release-1.2", "head": "sca-backport/release-1.2"}), ("POST", "issues/1/labels", APP, {"labels": ["sca-backport:hold"]}),
+    ("DELETE", "issues/1/labels/sca-backport%3Ahold", APP, None), ("POST", "issues/1/labels", READ, {"labels": ["x"]}), ("GET", "pulls", APP, None),
+    ("POST", "git/commits", APP, {"author": {"name": "dev", "email": "d@x"}}), ("POST", "rulesets", APP, {})])
+def test_the_call_allow_list_rejects_calls_outside_it(method, path, token, load):
+    rejected(method, path, token, load)
+
+
+def test_a_publish_json_off_its_schema_fails_the_check(stand):
+    out = stand.publish()
+    for bad in ({**out, "extra": 1}, {**out, "refusal": 3}, {k: v for k, v in out.items() if k != "branch"}, {**out, "branch": {**out["branch"], "action": "x"}}):
+        with pytest.raises(AssertionError):
+            check("backport-publish", bad)
