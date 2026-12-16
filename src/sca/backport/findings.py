@@ -7,6 +7,7 @@ from __future__ import annotations
 import io
 import json
 import zipfile
+import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -104,9 +105,14 @@ def fetch(gh: GitHub, repo: str, workflow: str, artifact: str, branch: str, max_
             if archive.getinfo("report.json").file_size > MAX_REPORT:
                 return Findings(MISSING, run["id"])
             report = json.loads(archive.read("report.json"))
-    except (zipfile.BadZipFile, KeyError, ValueError, RecursionError):
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, KeyError, ValueError, RecursionError):  # a damaged archive or report
         return Findings(MISSING, run["id"])
     return Findings(OK if readable(report) else MISSING, run["id"], report)
+
+
+def typed(record: Record) -> bool:
+    """The fields the later steps read as text are text (a number or a list there would fail them far from the report)."""
+    return all(isinstance(x, str) for x in (record.id, record.pkg, record.cls, record.severity, record.fixed, *record.installed, *record.images))
 
 
 def readable(report: object) -> bool:
@@ -117,7 +123,9 @@ def readable(report: object) -> bool:
         for version in report["versions"]:
             if version["kind"] == "release" and version["status"] == "ok" and line_of(version["ref"]):
                 compare(version["ref"], version["ref"])
-                line_findings(report, version)
+                lists = all(isinstance(v.get(k) or [], list) for v in version["vulns"] for k in ("installed", "upgrades", "where"))
+                if not lists or not all(typed(r) for r in line_findings(report, version).records):
+                    return False
     except (KeyError, TypeError, AttributeError, ValueError, RecursionError):
         return False
     return True

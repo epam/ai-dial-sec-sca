@@ -2,11 +2,13 @@
 ends in a defined result (a value, a reason code, or an error the job reports as ``failed``): never an undefined exception, a hang (every case
 is bounded by ``bounded``), a write outside the tmp dir or a shell interpretation. The data is in ``data/hostile/`` where it is a file."""
 
+import io
 import json
 import subprocess
 import sys
 import threading
 import xml.etree.ElementTree as ET
+import zipfile
 from datetime import timedelta
 from pathlib import Path
 
@@ -451,10 +453,70 @@ def usable(found: findings.Findings, line: str = "1.2") -> None:
     found.line(line)
 
 
-@pytest.mark.parametrize("text", [pytest.param(t, id=i) for i, t in REPORTS])
-def test_a_hostile_report_is_missing_or_usable_never_an_exception(text):
+def vuln_report(**over) -> str:
+    vuln = {"id": "CVE-1", "pkg": "lodash", "class": "lang", "severity": "HIGH", "fixed": "1.2.0", "accepted": None, "upgrades": []}
+    return json.dumps({"schema_version": 4, "targets": [], "versions": [{"ref": "1.2.3", "kind": "release", "status": "ok", "targets": [], "vulns": [{**vuln, **over}]}]})
+
+
+REPORTS += [  # fields that parse but are not what the later steps read
+    ("id-is-int", vuln_report(id=5)),
+    ("pkg-is-list", vuln_report(pkg=["lodash"])),
+    ("class-is-int", vuln_report(**{"class": 3})),
+    ("fixed-is-int", vuln_report(fixed=5)),
+    ("installed-is-string", vuln_report(installed="1.0.0")),
+    ("installed-has-ints", vuln_report(installed=[1, 2])),
+    ("upgrades-is-string", vuln_report(upgrades="x")),
+    ("where-is-int", vuln_report(where=3)),
+]
+MUST_BE_MISSING = {"deep", "nan", "schema-3", "schema-string", "schema-true", "not-json", "empty", "list", "null", "no-versions", "versions-is-string", "version-is-int", "version-without-keys",
+                   "ref-is-list", "vuln-without-keys", "targets-is-int", "id-is-int", "pkg-is-list", "class-is-int", "fixed-is-int", "installed-is-string", "installed-has-ints",
+                   "upgrades-is-string", "where-is-int"}
+
+
+@pytest.mark.parametrize(("name", "text"), [pytest.param(i, t, id=i) for i, t in REPORTS])
+def test_a_hostile_report_is_missing_or_usable_never_an_exception(name, text):
     found = bounded(lambda: fetch(artifact({"report.json": text})))
+    if name in MUST_BE_MISSING:
+        assert found.state == findings.MISSING
+    else:
+        assert found.state in (findings.MISSING, findings.OK)
     bounded(lambda: usable(found))
+
+
+def zip_with(report: bytes, damage) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("report.json", report)
+    return damage(bytearray(buffer.getvalue()))
+
+
+def corrupt_stream(data: bytearray) -> bytes:
+    data[40:60] = b"\xff" * 20  # inside the compressed data
+    return bytes(data)
+
+
+def truncate_stream(data: bytearray) -> bytes:
+    """The deflate stream ends early but the sizes in the headers stay."""
+    return bytes(data[:60] + data[len(data) - 100 :])
+
+
+def unknown_method(data: bytearray) -> bytes:
+    for header, at in ((b"PK\x03\x04", 8), (b"PK\x01\x02", 10)):
+        data[data.index(header) + at : data.index(header) + at + 2] = (99).to_bytes(2, "little")
+    return bytes(data)
+
+
+@pytest.mark.parametrize("damage", [corrupt_stream, truncate_stream, unknown_method], ids=["corrupt-stream", "truncated-stream", "unknown-compression"])
+def test_a_damaged_zip_is_missing(damage):
+    fake = artifact({"report.json": "{}"})
+    original = fake.__call__
+    body = zip_with(json.dumps({**GOOD_REPORT, "pad": "x" * 5000}).encode(), damage)
+
+    def served(method, url, headers, body_):
+        answer = original(method, url, headers, body_)
+        return Response(200, body, {}) if answer.status == 200 and "signed" in url else answer
+
+    assert findings.fetch(GitHub("t", served), "example/repo", "sca-scan.yml", "sca-report", "development", timedelta(hours=48), NOW).state == findings.MISSING
 
 
 def test_the_report_artifact_that_is_not_a_zip_or_has_no_report_is_missing():
