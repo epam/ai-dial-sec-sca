@@ -66,6 +66,7 @@ def add_publish_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dev-branch", default="development", help="the dev sha of the document must be on it")
     parser.add_argument("--dry-run", action="store_true", help="verify and list the planned writes in publish.json, write nothing")
     parser.add_argument("--policy", type=Path, help=f"a local policy file instead of {policy.PATH} at the dev sha")
+    parser.add_argument("--min-release-age-days", type=int, default=3, help="as given to `sca backport run`: the min-age hold is judged again")
     parser.add_argument("--output", type=Path, default=Path("publish.json"))
 
 
@@ -155,7 +156,8 @@ def run_job(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | 
     return 1 if "failed" in doc["codes"] else 0
 
 
-def publish_job(args: argparse.Namespace, read: GitHub | None = None, write: GitHub | None = None, clone: Any = None, sleep: Any = time.sleep) -> int:
+def publish_job(args: argparse.Namespace, read: GitHub | None = None, write: GitHub | None = None, clone: Any = None, sleep: Any = time.sleep,
+                registry: Any = None, now: datetime | None = None) -> int:
     """``sca backport publish``: verify the artifact and write the branch and the PR; ``publish.json`` says what was done. The hooks are for
     the tests (two clients over one fake, a clone of a local origin)."""
     token, app = os.environ.get("GITHUB_TOKEN"), os.environ.get("SCA_APP_TOKEN")
@@ -168,7 +170,8 @@ def publish_job(args: argparse.Namespace, read: GitHub | None = None, write: Git
     url = f"https://github.com/{args.repo}.git"
     out = publish.run(publish.Publish(read or GitHub(token), write or GitHub(app or ""), args.repo, args.artifact_dir, Identity(args.app_slug, args.app_user_id),
                                       args.output, clone=clone or (lambda dest: publish.PublishGit.clone(url, dest, token)), sleep=sleep,
-                                      dev_branch=args.dev_branch, dry_run=args.dry_run, policy=args.policy))
+                                      dev_branch=args.dev_branch, dry_run=args.dry_run, policy=args.policy, registry=registry or Registry(),
+                                      min_age_days=args.min_release_age_days, now=now or datetime.now(UTC)))
     print(f"{out['line']}	{', '.join(out['codes']) or 'none'}	branch={out['branch']['action']} pr={out['pr']['action']}"
           f"{' refusal=' + out['refusal']['rule'] if out['refusal'] else ''}{' error=' + out['error'] if out['error'] else ''}")
     return publish.exit_code(out)

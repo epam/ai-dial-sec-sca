@@ -41,7 +41,7 @@ class Stand:
         w = self.w
         self.start = start = len(w.fake.calls)
         args = {"read": GitHub(READ, w.fake, sleep=self.sleeps.append), "write": GitHub(APP, w.fake, sleep=self.sleeps.append), "repo": REPO, "artifact": w.out,
-                "app": APPID, "output": w.tmp / "publish.json", "sleep": self.sleeps.append, "clone": lambda dest: PublishGit.clone(str(w.origin.path), dest), **over}
+                "app": APPID, "output": w.tmp / "publish.json", "registry": w.registry, "now": w.now, "sleep": self.sleeps.append, "clone": lambda dest: PublishGit.clone(str(w.origin.path), dest), **over}
         out = publish.run(Publish(**args))
         check("backport-publish", out)
         assert json.loads(args["output"].read_text()) == out
@@ -266,7 +266,7 @@ def test_a_rerun_with_signing_on_writes_no_second_commit_branch_pr_or_label(stan
 def test_two_parallel_instances_leave_one_branch_write_and_one_pr(stand):
     fake, other = stand.w.fake, {}
     second = lambda: other.update(publish.run(Publish(GitHub(READ, fake), GitHub(APP, fake), REPO, stand.w.out, APPID, stand.w.tmp / "other.json",  # noqa: E731
-                                                      clone=lambda dest: PublishGit.clone(str(stand.w.origin.path), dest), sleep=lambda s: None)))
+                                                      registry=stand.w.registry, now=stand.w.now, clone=lambda dest: PublishGit.clone(str(stand.w.origin.path), dest), sleep=lambda s: None)))
     fake.before("git/refs", second)  # the other instance runs to its end between this one's commits and its ref call
     out = stand.publish()
     assert (other["branch"]["action"], other["pr"]["action"]) == ("created", "created")

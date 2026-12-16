@@ -385,6 +385,11 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
     return out
 
 
+def message(pkg: str, old: str, new: str, ids: list[str]) -> str:
+    """The message of a bump commit (``publish`` checks the published one against it)."""
+    return f"fix(deps): bump {pkg} from {old} to {new}\n\nCloses: {', '.join(ids)}\n\nBackport-Bump: {pkg}@{old}>{new}\n{LANE}"
+
+
 def why(bump: Bump) -> str:
     """The leftover code of the ids of a bump that did not land."""
     if bump.leftover:
@@ -435,8 +440,7 @@ def apply(g: Git, bump: Bump, key: str, decls: list[Decl], jvm: dict[str, str], 
     if g.raw("diff", "--cached", "--quiet", check=False).returncode == 0:
         return undo("")
     bump.files = g.lines("diff", "--cached", "--name-only", "--no-renames")
-    message = f"fix(deps): bump {bump.pkg} from {bump.old} to {bump.new}\n\nCloses: {', '.join(bump.ids)}\n\nBackport-Bump: {bump.stack_id}\n{LANE}"
-    g("commit", "-q", "--author", AUTHOR, "-m", message)
+    g("commit", "-q", "--author", AUTHOR, "-m", message(bump.pkg, bump.old, bump.new, bump.ids))
     sha = g("rev-parse", "HEAD")
     files = g.lines("diff", "--name-only", "--no-renames", f"{sha}^1", sha)
     if hold := hygiene.judge(g, sha, files, majors.diff(g, sha, [f for f in files if is_dep(f)], poms), sources, age):

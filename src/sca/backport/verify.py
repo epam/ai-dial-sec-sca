@@ -13,9 +13,9 @@ from typing import TYPE_CHECKING
 
 from sca.rules import VersionError, compare, norm
 
-from . import bumps, candidates, files, hygiene, image, majors, state
+from . import bumps, candidates, files, hygiene, image, majors, picks, state
 from .change import major_of
-from .gradle import declared
+from .gradle import Poms, declared
 from .locks.parse import parse as parse_lock
 
 if TYPE_CHECKING:
@@ -86,6 +86,7 @@ LAYOUTS = {  # the last paragraph exactly as picks.py, bumps.py and image.py wri
     "image": re.compile(rf"(?:Backport-Image: {TEXT}+\n)+Backport-lane: image"),
 }
 AUTHORS = {"bump": bumps.AUTHOR, "image": image.AUTHOR}
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")  # a finding id as the schemas take it (``leftovers[].id``, ``fixable_ids``)
 
 
 def when(line: bytes) -> str:
@@ -187,9 +188,7 @@ def kind(c: Commit) -> str:
 
 
 def check_caps(g: Git, commits: Sequence[Commit]) -> None:
-    """Check 9: commits, files per commit and blob sizes within the existing caps."""
-    if len(commits) > candidates.MAX_COMMITS:
-        raise Refusal("caps", f"{len(commits)} commits, at most {candidates.MAX_COMMITS}")
+    """Check 9: files per commit and blob sizes within the existing caps (the commit cap is ``read``'s, before any commit is read)."""
     for c in commits:
         if len(c.entries) > candidates.MAX_FILES:
             raise Refusal("caps", f"{c.sha}: {len(c.entries)} files, at most {candidates.MAX_FILES}")
@@ -250,6 +249,13 @@ def patch_id(g: Git, old: str, new: str, path: str) -> str | None:
     return out[0].decode() if out else None
 
 
+def live_of(g: Git, base: str):
+    """The producer's ``live`` predicate (``picks.run``): a dependency file outside the ecosystems ``files.unsupported_lines`` names at Base."""
+    tree = g.raw("ls-tree", "-r", "-z", "--name-only", base).stdout.decode("utf-8", "surrogateescape").split("\0")
+    dead = files.unsupported_lines((p, g.show(base, p)) for p in tree if p and files.is_lock(p))
+    return lambda path: files.is_dep(path) and files.ecosystem(path) not in dead
+
+
 def check_pick(g: Git, base: str, commits: Sequence[Commit], dev_sha: str) -> None:
     """Check 3: the dev commit a pick names is on the first-parent chain ``merge-base(base, dev)..dev`` of the anchored ``dev_sha`` (so it is
     read from Dev's history, never from an object only the bundle carried); every non-lockfile path of the pick has the patch-id, mode and
@@ -260,8 +266,7 @@ def check_pick(g: Git, base: str, commits: Sequence[Commit], dev_sha: str) -> No
     picks = [c for c in commits if kind(c) == "pick"]
     if not picks:
         return
-    tree = g.raw("ls-tree", "-r", "-z", "--name-only", base).stdout.decode("utf-8", "surrogateescape").split("\0")
-    dead = files.unsupported_lines((p, g.show(base, p)) for p in tree if p and files.is_lock(p))
+    live = live_of(g, base)
     fork = g.raw("merge-base", base, dev_sha, check=False).stdout.decode().strip()
     chain = set(g.raw("rev-list", "--first-parent", f"{fork}..{dev_sha}").stdout.decode().split()) if fork else set()
     for c in picks:
@@ -276,10 +281,10 @@ def check_pick(g: Git, base: str, commits: Sequence[Commit], dev_sha: str) -> No
                     (e.mode, e.old is None, e.new is None) != (d.mode, d.old is None, d.new is None)
                     or patch_id(g, c.parents[0], c.sha, e.path) != patch_id(g, parent, sha, e.path))):
                 raise Refusal("pick", f"{c.sha}: {e.path!r} is not the change of {sha} to that path")
-        live = {p for p in theirs if files.is_dep(p) and files.ecosystem(p) not in dead}
-        if (how == "full") != (live == set(theirs)):
-            raise Refusal("pick", f"{c.sha}: {sha} is picked {how}, the producer picks it {'full' if live == set(theirs) else 'part'}")
-        if {p for p in live if not files.is_lock(p)} != {e.path for e in c.entries if not files.is_lock(e.path)}:
+        kept = {p for p in theirs if live(p)}
+        if (how == "full") != (kept == set(theirs)):
+            raise Refusal("pick", f"{c.sha}: {sha} is picked {how}, the producer picks it {'full' if kept == set(theirs) else 'part'}")
+        if {p for p in kept if not files.is_lock(p)} != {e.path for e in c.entries if not files.is_lock(e.path)}:
             raise Refusal("pick", f"{c.sha}: a {how} pick of {sha} without exactly the paths the producer keeps")
 
 
@@ -434,10 +439,48 @@ def check_trailers(commits: Sequence[Commit]) -> None:
             raise Refusal("trailers", f"{c.sha}: last paragraph {last[-200:]!r} is not the {kind(c)} layout")
 
 
-def verify(g: Git, doc: Mapping, commits: Sequence[Commit], *, dev_sha: str, policy: Policy, app: Identity | None = None) -> Verified:
+def check_messages(g: Git, doc: Mapping, commits: Sequence[Commit]) -> None:
+    """Check 10: each message is the one its producer writes, as ``git commit -m`` stores it (``git stripspace``): a pick's from its dev
+    commit (``picks.message``), a bump's from its stack id and the ids the document says it closes (``bumps.message``; each a finding id),
+    an image commit's from its path and stack ids (``image.message``). Nothing else reaches a published message (``[skip ci]`` included)."""
+    closes = {f"{b['package']}@{b['from']}>{b['to']}": b["closes"] for b in doc.get("lanes", {}).get("deps", {}).get("bumps", []) if b.get("commit")}
+    for c in commits:
+        k, ids = kind(c), state.stack_ids(c.message)
+        if k == "pick":
+            text = picks.message(g, ids[0][:40], ids[0].endswith(":full"))
+        elif k == "image":
+            text = image.message(c.entries[0].path, ids)
+        elif (named := closes.get(ids[0])) is None or not all(isinstance(i, str) and ID.fullmatch(i) for i in named):
+            raise Refusal("message", f"{c.sha}: the document lists no bump {ids[0]!r} with the finding ids it closes")
+        else:
+            pkg, _, change = ids[0].rpartition("@")
+            text = bumps.message(pkg, *change.partition(">")[::2], named)
+        if c.message != g.raw("stripspace", input=text.encode("utf-8", "surrogateescape")).stdout.decode("utf-8", "surrogateescape"):
+            raise Refusal("message", f"{c.sha}: the message is not the one the {k} producer writes")
+
+
+def check_holds(g: Git, commits: Sequence[Commit], dev_sha: str, policy: Policy, age: hygiene.Age) -> None:
+    """Check 11: the producer's holds that follow from git objects (and the registries' release times, ``min-age``) are judged again with
+    its own ``hygiene.judge``: a pick on its dev commit (5.3 major, 5.5 pm-config, new-direct-dep, build-logic, min-age, and the other rules
+    ``judge`` runs), a bump on itself, as ``picks.run`` and ``bumps.apply`` call it. ``new-id`` needs the scans and is not judged here."""
+    base = commits[0].parents[0]
+    live, sources, poms = live_of(g, base), (base, dev_sha, tuple(policy.allowed_registries)), Poms(age.registry)
+    for c in commits:
+        if (k := kind(c)) == "image":
+            continue
+        sha = state.stack_ids(c.message)[0][:40] if k == "pick" else c.sha
+        paths = list(between(g, parse(sha, objects(g, [sha])[sha]).parents[0], sha)) if k == "pick" else [e.path for e in c.entries]
+        deps = [p for p in paths if (live(p) if k == "pick" else files.is_dep(p))]
+        judged = [p for p in paths if live(p) or not files.is_dep(p)] if k == "pick" else paths
+        if hold := hygiene.judge(g, sha, judged, majors.diff(g, sha, deps, poms), sources, age):
+            raise Refusal(k, f"{c.sha}: the producer holds {sha} (hold: {hold.code} {list(hold.detail)})")
+
+
+def verify(g: Git, doc: Mapping, commits: Sequence[Commit], *, dev_sha: str, policy: Policy, age: hygiene.Age, app: Identity | None = None) -> Verified:
     """Run the checks and return the verified stack; the first failure raises ``Refusal``. The caps run first (no check walks or reads more
-    than they allow), then checks 1 to 8 in their order. ``dev_sha`` is the anchored dev sha, present in the scratch clone (from origin)
-    before the bundle was unpacked; ``app`` the identity the published commits get."""
+    than they allow), then checks 1 to 8 and 10 in their order, the holds (11, registry calls) last. ``dev_sha`` is the anchored dev sha,
+    present in the scratch clone (from origin) before the bundle was unpacked; ``age`` the ``min-age`` input; ``app`` the identity the
+    published commits get."""
     check_caps(g, commits)
     check_stack_ids(doc, commits)
     check_paths(g, commits)
@@ -447,4 +490,6 @@ def verify(g: Git, doc: Mapping, commits: Sequence[Commit], *, dev_sha: str, pol
     check_lock_entries(g, doc, commits, dev_sha, policy.allowed_registries)
     check_identity(g, commits, app)
     check_trailers(commits)
+    check_messages(g, doc, commits)
+    check_holds(g, commits, dev_sha, policy, age)
     return Verified(commits[0].parents[0], commits[-1].sha, tuple(commits))

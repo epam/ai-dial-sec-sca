@@ -17,16 +17,17 @@ from test_bumps import rec
 from test_locks_solver import Runner
 from test_picks import Line
 from test_picks_locks import manifest
-from test_verify import World, add, cite, edit, text
+from test_verify import Aged, World, add, cite, edit, text
 from worlds import NOW
 
-from sca.backport import bumps, bundle, image, picks, reconcile, result, verify
+from sca.backport import bumps, bundle, hygiene, image, picks, reconcile, result, verify
 from sca.backport.gitrepo import Git
 from sca.backport.gradle import Poms
 from sca.backport.locks.solver import Locks
 from sca.backport.policy import DEFAULT_REGISTRIES, Policy, parse
 from sca.backport.publish import PublishGit
 from sca.backport.verify import Refusal
+from sca.rules import VersionError
 
 LOCK = "package-lock.json"
 DIGEST = "sha256:" + "3" * 64
@@ -81,7 +82,9 @@ class Made(World):
         subprocess.run(["git", "clone", "-q", "--no-checkout", str(repo.path), str(self.work)], check=True, capture_output=True)
         self.git("fetch", "-q", str(self.path), f"refs/heads/{picks.BRANCH}:refs/heads/orig")
         self.commits = verify.read(PublishGit(self.work), self.base, self.git("rev-parse", "orig"))
-        self.doc = {"stack": reconcile.stack_of(c.message for c in self.commits), "lockfiles": result.lockfiles(stack, made)}
+        self.doc = {"stack": reconcile.stack_of(c.message for c in self.commits), "lockfiles": result.lockfiles(stack, made),
+                    "lanes": {"deps": {"bumps": [{"package": b.pkg, "from": b.old, "to": b.new, "closes": b.ids, "commit": b.new_sha} for b in made.bumps]}}}
+        self.origin, self.registry = repo.path, Aged()
 
     def scratch(self) -> PublishGit:
         self.n += 1
@@ -235,4 +238,13 @@ def test_a_part_pick_keeps_the_dependency_files_of_the_live_ecosystems_only(git_
     tip = bundle.unpack(scratch, tmp_path / "s.bundle", base, dev_sha=dev)
     commits = verify.read(scratch, base, tip)
     assert [e.path for e in commits[0].entries] == ["requirements.txt"]
-    assert verify.verify(scratch, {"stack": [f"{dev}:part"], "lockfiles": []}, commits, dev_sha=dev, policy=Policy()).commits
+    assert verify.verify(scratch, {"stack": [f"{dev}:part"], "lockfiles": []}, commits, dev_sha=dev, policy=Policy(),
+                         age=hygiene.Age(Aged(), 3, NOW)).commits
+
+
+def test_a_hostile_lockfile_version_raises_version_error(made):
+    """Two lodash entries in the pick's lockfile, one with a version ``compare`` cannot read: ``bumps.resolved`` raises ``VersionError`` in
+    check 4 (``publish`` turns it into ``failed``, its catch-all: test_publish)."""
+    s = picked(made, made.stack(), lock("1.1.0", **{"a/node_modules/lodash": entry("lodash", "!!")}))
+    with pytest.raises(VersionError):
+        made.verified(made.build(s))

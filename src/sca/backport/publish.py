@@ -13,14 +13,16 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from . import bundle, gitrepo, job, policy, reconcile, render, state, verify
+from . import bundle, gitrepo, hygiene, job, policy, reconcile, render, state, verify
 from .ghapi import GitHub, GitHubError
 from .gitrepo import Git
+from .registry import Registry
 from .verify import Identity, InfraError, Refusal, Verified
 
 SCHEMAS = Path(__file__).resolve().parents[3] / "schema"
@@ -87,7 +89,8 @@ class PublishGit(Git):
 
 @dataclass
 class Publish:
-    """One publish. ``read`` (the workflow token) makes every read, ``write`` (the App token) every write; ``line`` is checked when given."""
+    """One publish. ``read`` (the workflow token) makes every read, ``write`` (the App token) every write; ``line`` is checked when given;
+    ``registry`` (anonymous) gives the release times and poms of the hold re-check."""
     read: GitHub
     write: GitHub
     repo: str
@@ -100,6 +103,9 @@ class Publish:
     dev_branch: str = "development"
     dry_run: bool = False
     policy: Path | None = None  # a local policy file instead of the one at ``doc.dev.sha``
+    registry: Any = field(default_factory=Registry)
+    min_age_days: int = 3
+    now: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     wrote: bool = False
 
 
@@ -326,7 +332,7 @@ def publish_bundle(p: Publish, doc: Mapping, pol: policy.Policy, ops: list[str],
             base, dev = doc["base"]["sha"], doc["dev"]["sha"]
             g.have(base, dev)
             tip = bundle.unpack(g, p.artifact / job.BUNDLE, base, dev_sha=dev)
-            verified = verify.verify(g, doc, verify.read(g, base, tip), dev_sha=dev, policy=pol, app=p.app)
+            verified = verify.verify(g, doc, verify.read(g, base, tip), dev_sha=dev, policy=pol, age=hygiene.Age(p.registry, p.min_age_days, p.now), app=p.app)
         raw = target(p, doc, ops)
         body = rendered(p, doc, raw) if PR_OPS & set(ops) else None
         if doc["pr"]["label"] not in (None, job.label("critical"), job.label("routine")):

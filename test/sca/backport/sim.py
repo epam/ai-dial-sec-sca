@@ -227,10 +227,10 @@ class Sim:
         assert doc is None or doc == json.loads((artifact / "backport.json").read_text())
         out = self.tmp / f"publish{self.runs}.json"
         args = argparse.Namespace(**{"artifact_dir": artifact, "repo": REPO, "app_slug": "app", "app_user_id": 42, "dev_branch": "development", "dry_run": False,
-                                     "policy": None, "output": out, **over})
+                                     "policy": None, "output": out, "min_release_age_days": 3, **over})
         calls = len(self.fake.calls)
         code = cli.publish_job(args, GitHub(READ, self.fake, sleep=lambda s: None), GitHub(APP, self.fake, sleep=lambda s: None),
-                               lambda dest: PublishGit.clone(str(self.origin.path), dest), sleep=lambda s: None)
+                               lambda dest: PublishGit.clone(str(self.origin.path), dest), sleep=lambda s: None, registry=self.registry, now=self.now)
         result = json.loads(out.read_text())
         check("backport-publish", result)
         assert code == (1 if "failed" in result["codes"] else 0)

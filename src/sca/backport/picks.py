@@ -130,13 +130,18 @@ def apply(g: Git, pick: Pick, changes: list[Change], records: list[Record], live
     if g.raw("diff", "--cached", "--quiet", prev, check=False).returncode == 0:
         return skip("skip: empty")
     changed = g.lines("diff", "--cached", "--name-only", "--no-renames", prev)
-    original = g("show", "-s", "--format=%an <%ae>", sha)
-    body = g("show", "-s", "--format=%B", sha) if full else pick.subject
-    trailer = f"(cherry picked from commit {sha})" if full else f"(dependency part of commit {sha})"
-    g("commit", "-q", "--allow-empty-message", "--author", original, "-m", f"{body}\n\n{trailer}\n{LANE}\nCo-authored-by: {original}")
+    g("commit", "-q", "--allow-empty-message", "--author", g("show", "-s", "--format=%an <%ae>", sha), "-m", message(g, sha, full))
     pick.code, pick.new_sha, pick.locks = f"picked: {'full' if full else 'part'}", g("rev-parse", "HEAD"), unmerged
     pick.lock_only = all(is_lock(f) for f in changed)
     pick.closes = closes(changes, records)
+
+
+def message(g: Git, sha: str, full: bool) -> str:
+    """The message of a pick of ``sha``: its message (``full``) or subject (``part``), then the trailer paragraph with its author
+    (``publish`` checks the published one against it)."""
+    body, original = g("show", "-s", f"--format=%{'B' if full else 's'}", sha), g("show", "-s", "--format=%an <%ae>", sha)
+    trailer = f"(cherry picked from commit {sha})" if full else f"(dependency part of commit {sha})"
+    return f"{body}\n\n{trailer}\n{LANE}\nCo-authored-by: {original}"
 
 
 SUPPORTED = ("package-lock.json", "npm-shrinkwrap.json", "poetry.lock", "uv.lock")
