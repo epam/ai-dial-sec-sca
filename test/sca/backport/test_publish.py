@@ -397,12 +397,12 @@ def test_a_github_error_on_a_read_is_failed(stand):
 
 # -- the stdlib schema check -------------------------------------------------------------------------------------------------------------
 SCHEMA = {"type": "object", "required": ["a"], "additionalProperties": False, "properties": {
-    "a": {"type": "integer", "minimum": 1}, "b": {"enum": ["x", "y"]}, "c": {"type": "array", "maxItems": 2, "items": {"type": "string", "pattern": "^q"}},
+    "a": {"type": "integer", "minimum": 1}, "b": {"enum": ["x", "y"]}, "c": {"type": "array", "maxItems": 2, "items": {"type": "string", "pattern": "^q+$(?!\\n)"}},
     "d": {"anyOf": [{"type": "null"}, {"const": 5}]}, "e": {"type": ["string", "null"]}}}
 
 
 @pytest.mark.parametrize(("value", "bad"), [({"a": 1}, False), ({}, True), ({"a": True}, True), ({"a": 0}, True), ({"a": 1, "z": 1}, True), ({"a": 1, "b": "z"}, True),
-                                           ({"a": 1, "c": ["q", "qq", "q"]}, True), ({"a": 1, "c": ["p"]}, True), ({"a": 1, "d": 5}, False), ({"a": 1, "d": 6}, True),
+                                           ({"a": 1, "c": ["q", "qq", "q"]}, True), ({"a": 1, "c": ["p"]}, True), ({"a": 1, "c": ["q\n"]}, True), ({"a": 1, "c": ["qq"]}, False), ({"a": 1, "d": 5}, False), ({"a": 1, "d": 6}, True),
                                            ({"a": 1, "e": None}, False), ({"a": 1, "e": 1}, True), ([], True)])
 def test_the_stdlib_schema_check_agrees_with_jsonschema(value, bad):
     import jsonschema
@@ -487,3 +487,12 @@ def test_a_publish_json_off_its_schema_fails_the_check(stand):
     for bad in ({**out, "extra": 1}, {**out, "refusal": 3}, {k: v for k, v in out.items() if k != "branch"}, {**out, "branch": {**out["branch"], "action": "x"}}):
         with pytest.raises(AssertionError):
             check("backport-publish", bad)
+
+
+def test_a_value_with_a_trailing_newline_fails_the_anchored_patterns(stand):
+    import jsonschema
+    schema = json.loads((publish.SCHEMAS / "backport.schema.json").read_text())
+    doc = {**stand.doc, "line": "1.2\n"}
+    assert invalid(doc, schema) and not jsonschema.Draft202012Validator(schema).is_valid(doc)
+    stand.edit(line="1.2\n")
+    failed(stand.publish(), "does not match")

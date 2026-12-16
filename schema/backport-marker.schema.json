@@ -23,19 +23,19 @@
     },
     "hash": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}$(?!\\n)"
     },
     "tier_key": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}$(?!\\n)"
     },
     "base_sha": {
       "type": "string",
-      "pattern": "^[0-9a-f]{40}$"
+      "pattern": "^[0-9a-f]{40}$(?!\\n)"
     },
     "findings_source": {
       "type": "string",
-      "pattern": "^(artifact(:[0-9]+)?|own-scan)$"
+      "pattern": "^(artifact(:[0-9]+)?|own-scan)$(?!\\n)"
     },
     "level": {
       "enum": [
@@ -110,7 +110,7 @@
             ]
           },
           {
-            "pattern": "line: unsupported-lock \\((npm|python|java)\\)"
+            "pattern": "^line: unsupported-lock \\((npm|python|java)\\)$(?!\\n)"
           }
         ]
       }
@@ -127,7 +127,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$"
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$(?!\\n)"
           },
           "reason": {
             "enum": [
@@ -172,7 +172,7 @@
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$"
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$(?!\\n)"
       }
     },
     "held": {
@@ -186,11 +186,11 @@
         "properties": {
           "sha": {
             "type": "string",
-            "pattern": "^([0-9a-f]{40}|[\\w@./+-]{1,150}@[\\w.+-]{1,60}>[\\w.+-]{1,60})$"
+            "pattern": "^([0-9a-f]{40}|[\\w@./+-]{1,150}@[\\w.+-]{1,60}>[\\w.+-]{1,60})$(?!\\n)"
           },
           "until": {
             "type": "string",
-            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$(?!\\n)"
           }
         },
         "additionalProperties": false

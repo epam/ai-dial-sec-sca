@@ -8,7 +8,7 @@
   "properties": {
     "schema": {"const": 1},
     "repo": {"type": "string"},
-    "line": {"type": ["string", "null"], "pattern": "^[0-9]+\\.[0-9]+$"},
+    "line": {"type": ["string", "null"], "pattern": "^[0-9]+\\.[0-9]+$(?!\\n)"},
     "codes": {"type": "array", "items": {"type": "string"}},
     "branch": {
       "type": "object",

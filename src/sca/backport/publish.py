@@ -119,7 +119,8 @@ def exit_code(out: Mapping) -> int:
 
 def invalid(value: Any, schema: Mapping, where: str = "$") -> list[str]:
     """The violations of the JSON Schema subset the engine's schemas use (type, enum, const, pattern, minimum, maxItems, items, required,
-    properties, additionalProperties, anyOf); stdlib only, so ``publish`` can check ``backport.json`` without ``jsonschema``."""
+    properties, additionalProperties, anyOf); stdlib only, so ``publish`` can check ``backport.json`` without ``jsonschema``. A pattern must
+    match the whole value: Python's ``$`` alone also matches before a trailing newline."""
     types = {"object": dict, "array": list, "string": str, "boolean": bool, "null": type(None)}
     kinds = schema.get("type")
     kinds = [kinds] if isinstance(kinds, str) else kinds or []
@@ -134,7 +135,7 @@ def invalid(value: Any, schema: Mapping, where: str = "$") -> list[str]:
         errors.append(f"{where}: {value!r} not in {schema['enum']}")
     if "anyOf" in schema and not any(not invalid(value, x, where) for x in schema["anyOf"]):
         errors.append(f"{where}: no alternative fits")
-    if isinstance(value, str) and "pattern" in schema and not re.search(schema["pattern"], value):
+    if isinstance(value, str) and "pattern" in schema and not re.fullmatch(schema["pattern"], value):  # the schemas anchor every pattern
         errors.append(f"{where}: {value[:60]!r} does not match {schema['pattern']}")
     if isinstance(value, (int, float)) and not isinstance(value, bool) and value < schema.get("minimum", value):
         errors.append(f"{where}: below {schema['minimum']}")
