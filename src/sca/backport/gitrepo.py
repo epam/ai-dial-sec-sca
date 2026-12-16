@@ -44,12 +44,19 @@ def auth(token: str | None) -> dict[str, str]:
 
 
 def clone(url: str, path: Path | str, token: str | None = None) -> Git:
-    """A full clone without checkout (Base and Dev are fetched by the caller's refs). The ``token`` goes into the environment of this one
+    """A full clone without checkout (Base and Dev are fetched by the caller's refs), set up so that no attribute or ``core.autocrlf`` converts a file. The ``token`` goes into the environment of this one
     call as an HTTP header, never into the URL or the repo's config."""
     done = subprocess.run(["git", *CONFIG, "clone", "-q", "--no-checkout", str(url), str(path)], env={**ENV, **auth(token)}, check=False, capture_output=True)
     if done.returncode:
         raise RuntimeError(f"git clone failed: {done.stderr.decode('utf-8', 'replace')[-300:]}")
-    return Git(path)
+    # no conversion of the working tree (eol, text, ident, filters such as lfs, working-tree-encoding): files are bytes, as in the blobs; the repo's own
+    # ``.gitattributes`` is not touched, ``info/attributes`` wins over it for these attributes
+    info = Path(path) / ".git" / "info"
+    info.mkdir(parents=True, exist_ok=True)
+    (info / "attributes").write_bytes(b"* -text -eol -ident -filter -working-tree-encoding\n")
+    g = Git(path)
+    g("config", "core.autocrlf", "false")
+    return g
 
 
 DIFF = ("diff-tree", "-p", "-r", "--no-renames", "--no-color", "--no-ext-diff")  # plumbing: no user diff config applies
