@@ -7,7 +7,7 @@ import posixpath
 import re
 import unicodedata
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
@@ -17,6 +17,7 @@ from . import bumps, candidates, files, hygiene, image, majors, picks, state
 from .change import major_of
 from .gradle import Poms, declared
 from .locks.parse import parse as parse_lock
+from .registry import RegistryError
 
 if TYPE_CHECKING:
     from .gitrepo import Git
@@ -459,11 +460,30 @@ def check_messages(g: Git, doc: Mapping, commits: Sequence[Commit]) -> None:
             raise Refusal("message", f"{c.sha}: the message is not the one the {k} producer writes")
 
 
+class Strict:
+    """The registry of the hold re-check: an error or an unknown release time or pom is an ``InfraError`` (``failed``, a retry), never the
+    hold the producer makes of it (``hygiene.too_young``: unknown day; ``majors``: bom unreadable). Only a definite hold refuses."""
+
+    def __init__(self, registry) -> None:
+        self.registry = registry
+
+    def __getattr__(self, name: str):
+        call = getattr(self.registry, name)
+
+        def strict(*args, **kwargs):
+            try:
+                return call(*args, **kwargs)
+            except (LookupError, RegistryError, OSError) as error:  # OSError: a timeout or a refused connection
+                raise InfraError(f"registry {name} {list(args)}: {type(error).__name__}: {error}") from error
+        return strict
+
+
 def check_holds(g: Git, commits: Sequence[Commit], dev_sha: str, policy: Policy, age: hygiene.Age) -> None:
     """Check 11: the producer's holds that follow from git objects (and the registries' release times, ``min-age``) are judged again with
     its own ``hygiene.judge``: a pick on its dev commit (5.3 major, 5.5 pm-config, new-direct-dep, build-logic, min-age, and the other rules
-    ``judge`` runs), a bump on itself, as ``picks.run`` and ``bumps.apply`` call it. ``new-id`` needs the scans and is not judged here."""
-    base = commits[0].parents[0]
+    ``judge`` runs), a bump on itself, as ``picks.run`` and ``bumps.apply`` call it. ``new-id`` needs the scans and is not judged here. The
+    registry is ``Strict``: what it cannot answer is a failure, not a hold."""
+    base, age = commits[0].parents[0], replace(age, registry=Strict(age.registry))
     live, sources, poms = live_of(g, base), (base, dev_sha, tuple(policy.allowed_registries)), Poms(age.registry)
     for c in commits:
         if (k := kind(c)) == "image":

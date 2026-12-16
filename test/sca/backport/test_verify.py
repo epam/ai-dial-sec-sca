@@ -17,6 +17,7 @@ from worlds import NOW, vuln
 from sca.backport import bumps, bundle, candidates, files, gitrepo, hygiene, image, picks, publish, verify
 from sca.backport.policy import Policy
 from sca.backport.publish import PublishGit
+from sca.backport.registry import RegistryError
 from sca.backport.verify import Identity, InfraError, Refusal
 
 WRAPPER = "gradle/wrapper/gradle-wrapper.properties"
@@ -523,3 +524,13 @@ def test_a_version_younger_than_min_age_is_refused(world, monkeypatch, package_,
     with pytest.raises(Refusal, match="hold: min-age") as error:
         world.verified(world.path)
     assert error.value.rule == rule
+
+
+@pytest.mark.parametrize("error", [RegistryError("HTTP 503"), TimeoutError("timed out"), KeyError("lodash 4.17.21")])
+def test_a_registry_that_cannot_answer_is_an_infra_error_not_a_hold(world, monkeypatch, error):
+    """At publish an outage or an unknown release time is a retry (``failed``), never ``hold: min-age`` with an unknown day."""
+    def broken(*_):
+        raise error
+    monkeypatch.setattr(world.registry, "release_age", broken)
+    with pytest.raises(InfraError, match=type(error).__name__):
+        world.verified(world.path)

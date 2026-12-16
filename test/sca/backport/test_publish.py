@@ -15,6 +15,7 @@ from worlds import REPO
 from sca.backport import cli, publish, state
 from sca.backport.ghapi import GitHub
 from sca.backport.publish import Publish, PublishGit, invalid
+from sca.backport.registry import RegistryError
 from sca.backport.verify import Identity
 from sca.rules import VersionError
 
@@ -607,3 +608,13 @@ def test_blobs_are_uploaded_once_each_without_listing_the_parent_tree(stand, mon
     assert out["branch"]["action"] == "created" and listed == []
     blobs = [x["content"] for (m, u), x in zip(stand.w.fake.calls[stand.start:], stand.w.fake.payloads[stand.start:]) if m == "POST" and u.endswith("/git/blobs")]
     assert blobs and len(blobs) == len(set(blobs))
+
+
+@pytest.mark.parametrize("error", [RegistryError("HTTP 503"), TimeoutError("timed out")])
+def test_a_registry_outage_while_judging_the_holds_is_failed_not_a_refusal(stand, monkeypatch, error):
+    def broken(*_):
+        raise error
+    monkeypatch.setattr(stand.w.registry, "release_age", broken)
+    out = stand.publish()
+    failed(out, type(error).__name__)
+    assert stand.writes == [] and json.loads((stand.w.tmp / "publish.json").read_text()) == out
