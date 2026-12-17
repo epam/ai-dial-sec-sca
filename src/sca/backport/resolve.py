@@ -6,7 +6,9 @@ with a reason. The Trivy diff is a cross-check per id (``agree``, ``trivy-open``
 from __future__ import annotations
 
 import os
+import posixpath
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -32,7 +34,7 @@ PIN = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*==\s*([A-
 ECOSYSTEM = {"npm": "npm", "poetry": "pypi", "uv": "pypi", "gradle": "maven"}  # lock format -> ecosystem
 RESOLUTION_BUDGET = 30 * 60  # seconds of Gradle resolution per line (all its trees); past it the Maven ids are ``unpredicted: time-budget``
 ATTEMPT_TIMEOUT = 15 * 60  # the script's default timeout of one Gradle attempt; the remaining budget caps it
-BUILD_LOGIC = ("*.gradle", "*.gradle.kts", "gradle.properties", "*.versions.toml")  # file names, any directory, besides ``gradle/`` and ``buildSrc/``
+BUILD_LOGIC = ("*.gradle", "*.gradle.kts", "*.properties", "*.toml")  # file names, any directory (also refreshVersions ``versions.properties``); besides ``gradle/``, ``buildSrc/`` and the included builds
 
 
 class Unresolved(RuntimeError):
@@ -53,14 +55,18 @@ def script_generator(env: Mapping[str, str] | None = None) -> Generator:
     def run(tree: Path, seconds: float) -> None:
         limit = {"GRADLE_ATTEMPT_TIMEOUT": f"{max(1, min(ATTEMPT_TIMEOUT, int(seconds)))}s"}
         with tempfile.TemporaryDirectory(prefix="sca-gradle-graph-") as graph, tempfile.TemporaryDirectory(prefix="sca-gradle-out-") as out:
+            # its own session (POSIX): at the budget the whole process group dies, Gradle and its daemons with the script
+            proc = subprocess.Popen(["bash", str(GENERATOR)], cwd=tree, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                                    env={**os.environ, **limit, **(env or {}), "PYTHON": sys.executable, "GRAPH_DIR": f"{graph}/graph", "GITHUB_OUTPUT": f"{out}/output"})
             try:
-                done = subprocess.run(["bash", str(GENERATOR)], cwd=tree, capture_output=True, text=True, check=False, timeout=max(1, seconds),
-                                      env={**os.environ, **limit, **(env or {}), "PYTHON": sys.executable, "GRAPH_DIR": f"{graph}/graph", "GITHUB_OUTPUT": f"{out}/output"})
+                stdout, stderr = proc.communicate(timeout=max(1, seconds))
             except subprocess.TimeoutExpired as error:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
                 raise Unresolved(TIME_BUDGET, "gradle: the time budget of the line ran out") from error
-        if done.returncode:
-            rate = done.stdout.strip().endswith("gradle-failure: rate-limit")
-            raise Unresolved(RATE_LIMIT if rate else GRADLE_FAILED, f"gradle: {(done.stdout + done.stderr).strip()[-300:]}")
+        if proc.returncode:
+            rate = stdout.strip().endswith("gradle-failure: rate-limit")
+            raise Unresolved(RATE_LIMIT if rate else GRADLE_FAILED, f"gradle: {(stdout + stderr).strip()[-300:]}")
 
     return run
 
@@ -72,11 +78,12 @@ def has_gradle(g: Git, rev: str) -> bool:
 
 
 def build_key(g: Git, sha: str) -> str:
-    """What the Gradle resolution of a tree depends on, as the git object ids of its build logic (``BUILD_LOGIC`` files, ``gradle/``, ``buildSrc/``):
-    commits with the same key resolve the same. Included builds are not looked for (they are in ``*.gradle`` files, and a change there is a change
-    of these files)."""
-    rows = (line.partition("\t")[::2] for line in g.lines("ls-tree", "-r", "--full-tree", sha))
-    return "\n".join(sorted(f"{info.split()[2]} {path}" for info, path in rows if matches(path, BUILD_LOGIC) or path.startswith(("gradle/", "buildSrc/"))))
+    """What the Gradle resolution of a tree depends on, as the git object ids of its build logic: the ``BUILD_LOGIC`` files, ``gradle/``, ``buildSrc/``
+    and every file under a directory that has its own ``settings.gradle(.kts)`` (an included build such as ``build-logic/``). Commits with the same
+    key resolve the same. Included builds are found by that settings file only."""
+    rows = [(info.split()[2], path) for info, _, path in (line.partition("\t") for line in g.lines("ls-tree", "-r", "--full-tree", sha))]
+    included = tuple(posixpath.dirname(p) + "/" for _, p in rows if posixpath.basename(p) in ("settings.gradle", "settings.gradle.kts") and "/" in p)
+    return "\n".join(sorted(f"{oid} {path}" for oid, path in rows if matches(path, BUILD_LOGIC) or path.startswith(("gradle/", "buildSrc/", *included))))
 
 
 @dataclass
@@ -152,9 +159,16 @@ class Tree:
     blank: set[str] = field(default_factory=set)
     failures: dict[str, str] = field(default_factory=dict)
     seen: dict[str, set[str]] = field(default_factory=dict)
+    pins: set[str] = field(default_factory=set)  # packages with a version from an exact pin of a requirements file
+    locked: set[str] = field(default_factory=set)  # packages with a version from a lockfile
 
-    def add(self, name: str, version: str | None, eco: str, *, local: bool = False) -> None:
+    def pinned_only(self, pkg: str) -> bool:
+        """The version of the package is a pin alone: a missing package at the result then means "not known", not "removed"."""
+        return pkg in self.pins and pkg not in self.locked
+
+    def add(self, name: str, version: str | None, eco: str, *, local: bool = False, pin: bool = False) -> None:
         if version:
+            (self.pins if pin else self.locked).add(norm(name))
             self.versions.setdefault(norm(name), set()).add(version)
             self.seen.setdefault(norm(name), set()).add(eco)
         elif not local:
@@ -186,7 +200,7 @@ def read(g: Git, rev: str, gradle: Gradle | None = None) -> Tree:
     for path in pins:
         for line in g.show(rev, path).splitlines():
             if found := PIN.fullmatch(line):
-                tree.add(found[1], found[2], "pypi")
+                tree.add(found[1], found[2], "pypi", pin=True)
     return tree
 
 
@@ -212,8 +226,8 @@ def judge(r: Record, base: Tree, head: Tree) -> bool | str:
         return reason
     if pkg in base.blank or pkg in head.blank:
         return NO_VERSION
-    if not base.versions.get(pkg):
-        return NO_LOCK
+    if not base.versions.get(pkg) or (base.pinned_only(pkg) and not head.versions.get(pkg)):
+        return NO_LOCK  # no resolved version at Base, or a pin that is gone at the result (relaxed, moved to a file not read): it may still be installed
     try:
         unsafe = lambda versions: [v for v in versions if not safe_for(v, {"fixed": r.fixed})]
         return bool(unsafe(base.versions[pkg])) and not unsafe(head.versions.get(pkg, ()))

@@ -371,3 +371,54 @@ def test_a_scan_that_ran_without_the_generated_lockfiles_is_recorded_and_shown(g
     gradle = resolve.Gradle(Generator(fail=resolve.GRADLE_FAILED))
     assert gradle.scan_files(g, base) == {} and gradle.scan_files(g, "HEAD") == {} and gradle.scan_files(g, "HEAD") == {}
     assert [(r["failure"], r["used_for_scans"]) for r in gradle.runs] == [(resolve.GRADLE_FAILED, False), (None, False)]
+
+
+@pytest.mark.parametrize("head", [{"requirements.txt": "flask>=1.0\n"}, {"requirements.txt": "flask~=1.0\n"}, {"requirements.in": "flask==2.0\n", "requirements.txt": "-r requirements.in\n"},
+                                  {"requirements.txt": "-r base.txt\n", "base.txt": "flask==2.0\n"}, {"requirements.txt": "# flask==2.0\n"}])
+def test_a_pin_gone_at_the_result_is_not_a_closure(versions, head):
+    base, after = versions({"requirements.txt": "flask==1.0\n"}, head)
+    out = resolve.closure([rec(pkg="flask", fixed="1.5")], base, after, set(), set())
+    assert out.closed == frozenset() and out.unpredicted == {"CVE-1": resolve.NO_LOCK}
+
+
+def test_a_pin_moved_to_a_safe_pin_closes_and_a_lock_entry_removed_still_closes(versions):
+    base, after = versions({"requirements.txt": "flask==1.0\n"}, {"requirements.txt": "-r requirements-prod.txt\n", "requirements-prod.txt": "flask==2.0\n"})
+    assert resolve.closure([rec(pkg="flask", fixed="1.5")], base, after, set(), set()).closed == {"CVE-1"}
+
+
+def build_repo(git_repo):
+    git_repo.commit("base", GRADLE | {"versions.properties": "a=1\n", "build-logic/settings.gradle.kts": "x\n", "build-logic/src/Plugin.kt": "1\n", "app/src/App.java": "1\n", "docs/readme.md": "1\n"})
+    return Git(git_repo.path)
+
+
+@pytest.mark.parametrize(("path", "again"), [("versions.properties", True), ("build-logic/src/Plugin.kt", True), ("libs.versions.toml", True), ("app/src/App.java", False), ("docs/readme.md", False)])
+def test_the_build_key_follows_the_build_logic_incl_properties_toml_and_included_builds(git_repo, path, again):
+    g = build_repo(git_repo)
+    base = git_repo.git("rev-parse", "HEAD")
+    git_repo.commit("change", {path: "changed\n"})
+    gen = Generator("1", "2")
+    gradle = resolve.Gradle(gen)
+    gradle.lockfiles(g, base)
+    gradle.lockfiles(g, "HEAD")
+    assert len(gen.trees) == (2 if again else 1)
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists() or shutil.which("bash") is None, reason="linux")
+def test_the_budget_kill_takes_the_whole_process_group_with_it(tmp_path, monkeypatch):
+    import time
+
+    pid = tmp_path / "child.pid"
+    script = tmp_path / "gen.sh"
+    script.write_text(f"sleep 60 &\necho $! > {pid}\nsleep 60\n")
+    monkeypatch.setattr(resolve, "GENERATOR", script)
+    with pytest.raises(Unresolved) as error:
+        resolve.script_generator()(tmp_path, 1)
+    assert error.value.reason == resolve.TIME_BUDGET
+    child = pid.read_text().strip()
+    for _ in range(50):  # killed: gone, or a zombie nobody reaped yet
+        stat = Path(f"/proc/{child}/stat")
+        if not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("the child of the script survived the budget kill")
