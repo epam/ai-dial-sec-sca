@@ -13,6 +13,7 @@ from sca.rules import VersionError, norm
 from sca.rules.target import safe_for
 
 from . import hygiene
+from .candidates import chain
 from .graph import ancestors
 from .change import Change
 from .files import ecosystem, is_dep, is_lock, matches, restore_non_dependency, unsupported_lines
@@ -292,10 +293,7 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
                 pick.not_applied = pick.direct
 
         cands, predicted = [], set()  # predicted: the ids a direct candidate closes
-        for sha in g.lines("rev-list", "--first-parent", "--reverse", f"{merge_base}..{dev_sha}"):
-            if not g("show", "-s", "--format=%P", sha):
-                continue
-            files = g.lines("diff", "--name-only", "--no-renames", f"{sha}^1", sha)
+        for sha, files in chain(g, merge_base, dev_sha):
             if not any(live(f) for f in files):
                 continue
             pick = Pick(sha, g("show", "-s", "--format=%s", sha), files)

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 API = "https://api.github.com"
-RETRIES = 3  # a rate-limited answer is retried this many times (the only retry rule)
+RETRIES = 3  # a rate-limited answer is retried this many times
 PAGES = 1000  # the pages of one listing read at most
 MAX_WAIT = 300  # seconds: a longer wait is not taken (the App token is held while the run sleeps), the call fails
 BACKOFF = 60  # seconds, times the number of the retry, when GitHub gives no Retry-After

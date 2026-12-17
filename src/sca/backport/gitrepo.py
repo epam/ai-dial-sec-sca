@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import base64
 import os
+import shutil
 import subprocess
+import tempfile
+import weakref
+from collections.abc import Callable
 from pathlib import Path
 
 from .candidates import named
@@ -20,8 +24,8 @@ class Git:
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
 
-    def raw(self, *args: str, input: bytes | None = None, check: bool = True) -> subprocess.CompletedProcess:
-        done = subprocess.run(["git", *CONFIG, *args], cwd=self.path, env=ENV, input=input, capture_output=True, check=False)
+    def raw(self, *args: str, input: bytes | None = None, check: bool = True, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        done = subprocess.run(["git", *CONFIG, *args], cwd=self.path, env={**ENV, **(env or {})}, input=input, capture_output=True, check=False)
         if check and done.returncode:
             raise RuntimeError(f"git {' '.join(args)}: {done.stderr.decode('utf-8', 'replace')[-500:]}")
         return done
@@ -67,6 +71,21 @@ def clone(url: str, path: Path | str, token: str | None = None) -> Git:
     g = Git(path)
     g("config", "core.autocrlf", "false")
     return g
+
+
+def partial(url: str, token: str | None = None) -> Callable[..., Git]:
+    """A bare repo of ``url`` in a scratch directory (removed with it) that fetches the commits and trees (no blobs) of the shas
+    it is given and returns the repo. The ``token`` goes into the environment of the fetch only, as in ``clone``."""
+    g = Git(tempfile.mkdtemp(prefix="sca-plan-"))
+    weakref.finalize(g, shutil.rmtree, g.path, ignore_errors=True)
+    g("init", "-q", "--bare")
+    g("remote", "add", "origin", url)
+
+    def fetch(*shas: str) -> Git:
+        g.raw("fetch", "-q", "--filter=blob:none", "--no-tags", "--no-write-fetch-head", "origin", *shas, env=auth(token))
+        return g
+
+    return fetch
 
 
 DIFF = ("diff-tree", "-p", "-r", "--no-renames", "--no-color", "--no-ext-diff")  # plumbing: no user diff config applies

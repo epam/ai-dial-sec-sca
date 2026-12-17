@@ -14,6 +14,7 @@ from . import candidates, ci, image, need, state, window
 from .files import NPM_LOCKS, matches
 from .findings import Findings, LineFindings
 from .ghapi import GitHub, GitHubError
+from .gitrepo import Git
 from .hygiene import LOCKS
 from .locks.parse import LockError, parse
 from .locks.solver import ToolError, npm_major, python_version
@@ -37,6 +38,7 @@ class Run:
     requested: tuple[str, ...] | None = None  # the ``lines`` input
     force: bool = False
     app_slug: str | None = None  # the App bot identity ``<app-slug>[bot]`` of the fixer's own commits
+    fetch: Callable[..., Git] | None = None  # (shas) -> the blobless repo of the plan step with their commits (``gitrepo.partial``)
     base_digests: Mapping[str, Mapping[str, str]] = field(default_factory=dict)  # per line: registry digests of the FROM tags (image lane)
     pinned: Mapping[str, Mapping[str, str]] = field(default_factory=dict)  # per line: the digest pins of the FROM lines at Base (``image.pinned``)
     base_images: Callable[[str, Mapping[str, str], bool], tuple[dict[str, str], dict[str, str]]] | None = None  # (base sha, released images, own scan) -> (pins, digests), from the Base tree
@@ -89,7 +91,7 @@ class Shared:
     @property
     def cands(self) -> candidates.Candidates:
         if self._cands is None:
-            self._cands = candidates.find(self.run.gh, self.run.repo, self.base_sha, self.run.dev_sha)
+            self._cands = candidates.find(self.run.fetch(self.base_sha, self.run.dev_sha), self.base_sha, self.run.dev_sha)
         return self._cands
 
 
@@ -120,7 +122,7 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
     for lane in LANES:
         try:
             out.append(evaluate_lane(shared, lane, prs[lane], results[lane], line_tags))
-        except (GitHubError, RegistryError, ValueError) as error:  # one lane failed: the other is evaluated (N.2)
+        except (GitHubError, RegistryError, ValueError, RuntimeError) as error:  # one lane failed: the other is evaluated (N.2)
             out.append(Result(line, lane, error=str(error)).end("failed"))
     return out
 
@@ -168,8 +170,8 @@ def evaluate_lane(sh: Shared, lane: str, pr: state.Pr | None, result: Result, li
         human = not all(state.is_own(c, run.app_slug) for c in branch)
         if human:
             result.codes.append("line: human-commit")
-    # a closing candidate needs package data (clone): by paths, any eligible one not on the branch; a cap leaves it open
-    new_candidate = bool(fixable) and (cands.capped or bool(set(cands.eligible) - on_branch)) if found and lane == "deps" else False
+    # a closing candidate needs package data (clone): by paths, any eligible one not on the branch
+    new_candidate = bool(fixable) and bool(set(cands.eligible) - on_branch) if found and lane == "deps" else False
     result.triggers = need.triggers(lane, fixable, marker, base_sha, today, new_candidate=new_candidate, force=run.force, baseline=baseline, digest_stale=image.stale(sh.pins, sh.digests), blocked=human)
     # 7 schedule
     immediate = set(result.triggers) & set(need.IMMEDIATE)
@@ -180,7 +182,7 @@ def evaluate_lane(sh: Shared, lane: str, pr: state.Pr | None, result: Result, li
     if not immediate and result.priority != "critical" and not need.is_scheduled(policy.schedule, today):
         return result.end("skip: not-scheduled")
     # 8 unchanged
-    if not (lane == "deps" and cands.capped) and marker and result.need["hash"] == marker.hash and not set(result.triggers) & set(need.SKIP_BLOCKING):
+    if marker and result.need["hash"] == marker.hash and not set(result.triggers) & set(need.SKIP_BLOCKING):
         return result.end("skip: unchanged")
     # 9 the lane decides (``pr: stale`` or ``noop`` when there is nothing to deliver)
     result.effect = RUN
@@ -203,7 +205,7 @@ def evaluate_one(run: Run, line: str) -> list[Result]:
     heads, tags, in_window = survey(run.gh, run.repo)
     try:
         return evaluate_line(run, line, line in in_window, heads.get(f"release-{line}"), window.line_tags(tags, line))
-    except (GitHubError, RegistryError, ValueError) as error:
+    except (GitHubError, RegistryError, ValueError, RuntimeError) as error:
         return failed(line, error)
 
 
@@ -216,7 +218,7 @@ def evaluate(run: Run) -> list[Result]:
     for line in in_window + outside:
         try:
             results += evaluate_line(run, line, line in in_window, heads.get(f"release-{line}"), window.line_tags(tags, line))
-        except (GitHubError, RegistryError, ValueError) as error:
+        except (GitHubError, RegistryError, ValueError, RuntimeError) as error:
             results += failed(line, error)
     return results
 

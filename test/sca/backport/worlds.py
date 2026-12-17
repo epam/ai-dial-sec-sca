@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from datetime import UTC, datetime, timedelta
 
 from fakes import FakeGitHub
 
 from sca.backport import evaluate, findings
 from sca.backport.ghapi import GitHub
+from sca.backport.gitrepo import Git
 from sca.backport.policy import WEEKDAYS, parse
 
 REPO = "example/repo"
@@ -32,6 +34,12 @@ class World:
     def __init__(self, lines=("1.2",), vulns=None, report_age=timedelta(hours=1)):
         vulns = vulns or (vuln("CVE-1"),)
         self.fake = FakeGitHub(REPO)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.git = self.fake.mirror = Git(self.tmp.name)  # the repo the evaluation reads; ``url`` is its clone url
+        self.url = self.tmp.name
+        self.git("init", "-q", "--bare")
+        self.git("config", "uploadpack.allowFilter", "true")
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true")
         self.root = self.fake.add_commit("root", [])
         self.base = {}
         for line in lines:
@@ -68,7 +76,7 @@ class World:
         gh = GitHub("t", self.fake)
         params = {"gh": gh, "repo": REPO, "policy": parse("enabled = true\n" + policy),
                   "findings": findings.fetch(gh, REPO, "sca-scan.yml", "sca-report", "development", timedelta(hours=48), NOW),
-                  "app_slug": "app", "dev_branch": "development", "dev_sha": self.dev, "now": NOW}
+                  "app_slug": "app", "fetch": lambda *shas: self.git, "dev_branch": "development", "dev_sha": self.dev, "now": NOW}
         return {(r.line, r.lane): r for r in evaluate.evaluate(evaluate.Run(**{**params, **kwargs}))}
 
     def run(self, policy="", lane="deps", **kwargs):

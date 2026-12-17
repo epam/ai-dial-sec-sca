@@ -23,7 +23,7 @@ from urllib.parse import quote, urlsplit
 
 from sca.rules import VersionError, compare, major
 
-from .ghapi import RETRIES, NoRedirect, Response, rate_limited, wait_of
+from .ghapi import MAX_WAIT, RETRIES, NoRedirect, Response, rate_limited, wait_of
 
 NPM, PYPI, MAVEN = "npm", "pypi", "maven"
 HOSTS = {NPM: "https://registry.npmjs.org", PYPI: "https://pypi.org/pypi", MAVEN: "https://repo1.maven.org/maven2"}
@@ -113,7 +113,9 @@ class Registry:
                 response = self.transport(method, response.headers["location"], headers if same else {k: v for k, v in headers.items() if k != "Authorization"}, None)
             if not rate_limited(response) or retry == RETRIES:
                 break
-            self.sleep(wait_of(response, retry, time.time()))
+            if (wait := wait_of(response, retry, time.time())) > MAX_WAIT:
+                break  # not taken: the call fails below
+            self.sleep(wait)
         if response.status == 404:
             raise LookupError(url)
         if response.status in (401, 403):

@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from sca.backport.ghapi import Response
+from sca.backport.gitrepo import Git
 from sca.backport.registry import Denied, Registry
 
 PER_PAGE = 30
@@ -89,6 +90,7 @@ class FakeGitHub:
         self.ref_updates: list[dict] = []  # the ``refUpdates`` of every ``updateRefs`` that went through
         self.users: dict[str, int] = {}  # login -> user id (``GET users/<login>``)
         self.payloads: list[object] = []  # the JSON body of each call in ``calls`` (None without one)
+        self.mirror: Git | None = None  # a bare repo that gets every commit too: its shas are the real ones (the evaluation reads git)
 
     def before(self, match: str, action: Callable[[], None]) -> None:
         self.hooks.append((match, action))
@@ -101,8 +103,20 @@ class FakeGitHub:
         """``author`` is the git author name; ``login`` the GitHub user it maps to (default: the name)."""
         commit = {"tree": tree, "parents": parents, "message": message, "login": login or author, "files": files or [], "date": date,
                   "author": {"name": author, "email": f"{author}@example.com", "date": date}}
-        self.commits[digest := sha(commit)] = commit
+        digest = self.mirrored(message, parents, files or [], author, date) if self.mirror else sha(commit)
+        self.commits[digest] = commit
         return digest
+
+    def mirrored(self, message: str, parents: list[str], files: list[str], author: str, date: str) -> str:
+        """The commit in ``mirror``: the tree of its first parent with each file of ``files`` changed (its text is unique to the commit)."""
+        g, env = self.mirror, {"GIT_INDEX_FILE": str(self.mirror.path / "index"), "GIT_AUTHOR_NAME": author, "GIT_AUTHOR_EMAIL": f"{author}@example.com",
+                               "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
+        g.raw("read-tree", *(parents[:1] or ["--empty"]), env=env)
+        for name in files:
+            blob = g.raw("hash-object", "-w", "--stdin", input=f"{message} {name} {len(self.commits)}".encode()).stdout.decode().strip()
+            g.raw("update-index", "--add", "--cacheinfo", f"100644,{blob},{name}", env=env)
+        tree = g.raw("write-tree", env=env).stdout.decode().strip()
+        return g.raw("commit-tree", tree, *(a for p in parents for a in ("-p", p)), "-m", message, env=env).stdout.decode().strip()
 
     def ancestors(self, head: str) -> list[str]:
         """``head`` and its ancestors, newest first (breadth first)."""
