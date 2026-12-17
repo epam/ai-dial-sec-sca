@@ -105,6 +105,7 @@ def body(doc: Mapping) -> str:
     apart = [c for c in doc["closure"] if c["crosscheck"] in ("trivy-open", "trivy-closed")][:20]  # the list is capped, the full one is in backport.json
     runs = doc["resolution"]
     failed, blind = sorted({r["failure"] for r in runs if r["failure"]}), sum(not r["used_for_scans"] for r in runs)
+    cause = next((short(r["detail"].splitlines()[-1], 120) for r in runs if r["failure"] and r.get("detail")), "")
     disputes = [c["id"] + " (" + c["crosscheck"] + ")" for c in apart]
     head = [
         "## Summary", "",
@@ -122,7 +123,7 @@ def body(doc: Mapping) -> str:
         f"- Prediction: {pred['scanner']}" if pred["scanner"].startswith("unavailable")
         else f"- Closure by resolved versions: {len(doc['lanes']['deps']['closed'])} of {len(doc['closure'])} fixable ids closed"
              + (f", {len(unknown)} unpredicted" if unknown else ""),
-        *([f"- Gradle resolution: {len(runs)} runs, failed: {', '.join(failed) or 'none'}; {blind} trees scanned without the generated lockfiles"] if failed or blind else []),
+        *([f"- Gradle resolution: {len(runs)} runs, failed: {', '.join(failed) or 'none'}{f' ({code(cause)})' if cause else ''}; {blind} trees scanned without the generated lockfiles"] if failed or blind else []),
         *([f"- Trivy cross-check ({pred['scanner']}) disagrees: {', '.join(disputes)}"] if apart else []),
         f"- PR CI: {ci['state'] or 'not read yet'}", "",
         "## How to rerun", "",

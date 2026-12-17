@@ -7,8 +7,8 @@ from __future__ import annotations
 import json
 import subprocess
 import tempfile
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,6 +43,7 @@ class Job:
     trivy_version: str = ownscan.PINNED
     dry_run: bool = False
     gradle: resolve.Generator | None = None  # the Gradle lockfile generator of RD16 (None: no Gradle resolution, as in the unit tests)
+    git_env: Mapping[str, str] = field(default_factory=dict)  # the token header for ``git lfs`` of a Gradle resolution (``gitrepo.auth``)
 
 
 def execute(j: Job) -> dict:
@@ -82,16 +83,18 @@ def skeleton(j: Job, ev: evaluate.Result | None, *, codes=(), note: str = "", **
 def plan(j: Job, tmp: Path) -> tuple[dict, str | None]:
     run, line = j.run, j.line
     ev = evaluate.evaluate_one(run, line)
-    gradle = resolve.Gradle(j.gradle) if j.gradle else None
+    gradle = resolve.Gradle(j.gradle, git_env=j.git_env) if j.gradle else None
     scanner, g = ownscan.Scanner(j.runner, gradle.scan_files if gradle else None), None
     if ev.effect == evaluate.OWN_SCAN:
         g = j.clone(tmp / "repo")
         run = replace(run, own={line: ownscan.line_findings(scanner.scan(g, ev.base_sha), f"release-{line}")})
         ev = evaluate.evaluate_one(run, line)
-        if gradle and gradle.failed:  # 3: the own scan of a Gradle line without its resolution sees no Gradle package
-            ev.codes.append("findings: gradle-unresolved")
     if ev.error:
         return skeleton(j, ev, note=ev.error), None
+    if gradle and gradle.failed and ev.findings_source == "own-scan":
+        # 3: the own scan of a Gradle line without its resolution knows no ids: a deps PR then is not security-driven (RD6), nothing is delivered and an open PR stays
+        pr = state.newest_pr(j.gh, j.repo, line)
+        return skeleton(j, ev, codes=["findings: gradle-unresolved", *(["pr: stale"] if pr and pr.state == "open" else [])], resolution=gradle.runs), None
     if ev.effect == evaluate.REFRESH_BODY:  # ``line: held``: nothing is pushed, the body and the marker carry the code
         pr = state.newest_pr(j.gh, j.repo, line)
         return frozen(j, ev, run.findings.line(line) or run.own.get(line), pr, pr, pr.marker, "held", priority=None, source=found_source(ev, run))

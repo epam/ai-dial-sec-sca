@@ -22,7 +22,7 @@ from sca.rules.target import safe_for
 
 from .files import NPM_LOCKS, matches
 from .findings import Record
-from .gitrepo import Git
+from .gitrepo import ENV, Git
 from .locks.parse import LockError, parse
 
 GRADLE_FAILED, LOCK_UNPARSABLE, NO_VERSION, RATE_LIMIT, NO_LOCK, VERSION_UNPARSABLE, TIME_BUDGET = (
@@ -33,8 +33,14 @@ PINS = ("requirements*.txt", "constraints*.txt")  # exact ``==`` pins are the re
 PIN = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*==\s*([A-Za-z0-9][A-Za-z0-9._+!-]*)(?:\s*(?:;|#|\\|--hash).*)?\s*")
 ECOSYSTEM = {"npm": "npm", "poetry": "pypi", "uv": "pypi", "gradle": "maven"}  # lock format -> ecosystem
 RESOLUTION_BUDGET = 30 * 60  # seconds of Gradle resolution per line (all its trees); past it the Maven ids are ``unpredicted: time-budget``
+DETAIL_LINES, DETAIL_CHARS = 20, 2000  # the output tail kept per failed resolution
 ATTEMPT_TIMEOUT = 15 * 60  # the script's default timeout of one Gradle attempt; the remaining budget caps it
 BUILD_LOGIC = ("*.gradle", "*.gradle.kts", "*.properties", "*.toml")  # file names, any directory (also refreshVersions ``versions.properties``); besides ``gradle/``, ``buildSrc/`` and the included builds
+
+
+def tail(text: str) -> str:
+    """The last ``DETAIL_LINES`` lines of a log, at most ``DETAIL_CHARS`` characters: the cause of a failed resolution for ``backport.json`` and the log."""
+    return "\n".join(text.strip().splitlines()[-DETAIL_LINES:])[-DETAIL_CHARS:]
 
 
 class Unresolved(RuntimeError):
@@ -66,7 +72,7 @@ def script_generator(env: Mapping[str, str] | None = None) -> Generator:
                 raise Unresolved(TIME_BUDGET, "gradle: the time budget of the line ran out") from error
         if proc.returncode:
             rate = stdout.strip().endswith("gradle-failure: rate-limit")
-            raise Unresolved(RATE_LIMIT if rate else GRADLE_FAILED, f"gradle: {(stdout + stderr).strip()[-300:]}")
+            raise Unresolved(RATE_LIMIT if rate else GRADLE_FAILED, f"gradle: {tail(stdout + stderr)}")
 
     return run
 
@@ -86,6 +92,33 @@ def build_key(g: Git, sha: str) -> str:
     return "\n".join(sorted(f"{oid} {path}" for oid, path in rows if matches(path, BUILD_LOGIC) or path.startswith(("gradle/", "buildSrc/", *included))))
 
 
+def uses_lfs(g: Git, sha: str) -> bool:
+    """The tree has a ``.gitattributes`` with ``filter=lfs``."""
+    return any("filter=lfs" in g.show(sha, p) for p in g.lines("ls-tree", "-r", "--name-only", sha) if posixpath.basename(p) == ".gitattributes")
+
+
+def lfs_tree(g: Git, sha: str, tree: Path, seconds: float, env: Mapping[str, str]) -> None:
+    """The one place the backport uses Git LFS. The clone disables attribute filters (``info/attributes`` is shared by its worktrees), so a tree
+    with LFS files (``gradle/wrapper/gradle-wrapper.jar`` of many repos) would have pointers and the wrapper would not run. A resolution of such a
+    tree gets its scratch tree as a repo of its own: it reads the objects of the clone (``alternates``), has the clone's ``origin`` for the LFS server,
+    runs ``git lfs install --local`` and checks ``sha`` out, so that the LFS smudge fetches every file of the tree, as ``actions/checkout`` with
+    ``lfs: true`` does for the daily scan. No ``git lfs``: ``Unresolved`` (``gradle-resolution``) that says so. The stack, pick and verify paths
+    never get LFS files."""
+    run = lambda *args: subprocess.run(["git", *args], cwd=tree, env={**ENV, **env}, capture_output=True, text=True, check=False, timeout=max(1, seconds))
+    try:
+        if run("lfs", "version").returncode:
+            raise Unresolved(GRADLE_FAILED, "git lfs is not installed, and the build has Git LFS files (the Gradle wrapper jar?)")
+        origin = g.raw("remote", "get-url", "origin", check=False).stdout.decode().strip()
+        steps = [("init", "-q"), *([("remote", "add", "origin", origin)] if origin else []), ("lfs", "install", "--local"), ("checkout", "-q", "--detach", sha)]
+        for n, args in enumerate(steps):
+            if (done := run(*args)).returncode:
+                raise Unresolved(GRADLE_FAILED, f"git {' '.join(args[:2])} failed: {tail(done.stdout + done.stderr)}")
+            if n == 0:
+                (tree / ".git" / "objects" / "info" / "alternates").write_text(g("rev-parse", "--path-format=absolute", "--git-common-dir") + "/objects\n", "utf-8")
+    except subprocess.TimeoutExpired as error:
+        raise Unresolved(TIME_BUDGET, "git lfs: the time budget of the line ran out") from error
+
+
 @dataclass
 class Gradle:
     """The generated Gradle lockfiles of the trees of one line, once per ``build_key`` (a failure too), with timing and failure class of each run.
@@ -96,6 +129,7 @@ class Gradle:
     runs: list[dict] = field(default_factory=list)  # ``backport.json`` ``resolution``
     failed: bool = False  # a resolution failed: the scans stop reading generated lockfiles (see ``scan_files``)
     noted: set[str] = field(default_factory=set)
+    git_env: Mapping[str, str] = field(default_factory=dict)  # the environment of ``git lfs`` (the token header for a private repo)
 
     def lockfiles(self, g: Git, rev: str) -> dict[str, str]:
         """path -> text of the generated lockfiles of ``rev`` (empty without a Gradle build); raises ``Unresolved``."""
@@ -108,7 +142,7 @@ class Gradle:
         found = self.cache[key]
         if reused and not any(r["sha"] == sha for r in self.runs):
             self.runs.append({"sha": sha, "seconds": 0.0, "lockfiles": 0 if isinstance(found, Unresolved) else len(found),
-                              "failure": found.reason if isinstance(found, Unresolved) else None, "reused": True, "used_for_scans": not isinstance(found, Unresolved)})
+                              "failure": found.reason if isinstance(found, Unresolved) else None, "detail": str(found) if isinstance(found, Unresolved) else None, "reused": True, "used_for_scans": not isinstance(found, Unresolved)})
         if isinstance(found, Unresolved):
             raise found
         return found
@@ -120,17 +154,24 @@ class Gradle:
             failure = Unresolved(TIME_BUDGET, "the resolution budget of the line is spent")
         else:
             with tempfile.TemporaryDirectory(prefix="sca-gradle-") as tmp:
-                tree = Path(tmp) / "tree"
-                g("worktree", "add", "-q", "--detach", str(tree), sha)
+                tree, lfs = Path(tmp) / "tree", uses_lfs(g, sha)
+                tree.mkdir()
+                if not lfs:
+                    g("worktree", "add", "-q", "--detach", str(tree), sha)
                 try:
+                    if lfs:
+                        lfs_tree(g, sha, tree, left, self.git_env)
                     self.generate(tree, left)
                     found = {p.relative_to(tree).as_posix(): p.read_text("utf-8", "replace") for p in sorted(tree.rglob("*.lockfile")) if p.is_file() and not p.is_symlink()}
                 except Unresolved as error:
                     failure = error
                 finally:
-                    g("worktree", "remove", "--force", str(tree))
+                    if not lfs:
+                        g("worktree", "remove", "--force", str(tree))
+        if failure:
+            print(f"gradle resolution of {sha[:12]} failed ({failure.reason}):\n{failure}", file=sys.stderr)
         self.runs.append({"sha": sha, "seconds": round(time.monotonic() - start, 1), "lockfiles": len(found), "failure": failure.reason if failure else None,
-                          "reused": False, "used_for_scans": failure is None})
+                          "detail": str(failure) if failure else None, "reused": False, "used_for_scans": failure is None})
         return failure or found
 
     def scan_files(self, g: Git, rev: str) -> dict[str, str]:
@@ -142,7 +183,7 @@ class Gradle:
                 sha = g("rev-parse", f"{rev}^{{commit}}")
                 if sha not in self.noted:
                     self.noted.add(sha)
-                    self.runs.append({"sha": sha, "seconds": 0.0, "lockfiles": 0, "failure": None, "reused": False, "used_for_scans": False})
+                    self.runs.append({"sha": sha, "seconds": 0.0, "lockfiles": 0, "failure": None, "detail": None, "reused": False, "used_for_scans": False})
                 return {}
             return self.lockfiles(g, rev)
         except Unresolved:

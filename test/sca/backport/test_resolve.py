@@ -4,6 +4,7 @@ with its timing and failures, and what the scans and the document show of it."""
 import json
 import shutil
 import stat
+import subprocess
 from datetime import timedelta
 from pathlib import Path
 
@@ -241,11 +242,14 @@ def test_a_line_without_a_lockfile_has_unpredicted_ids_not_a_guessed_leftover(si
     assert doc["leftovers"][0]["reason"] == resolve.NO_LOCK and resolve.NO_LOCK in doc["codes"]
 
 
-def gradle_line(sim, generator):
+def gradle_line(sim, generator, dev=True):
     sim.origin.git("checkout", "-q", "release-1.2")
     sim.origin.commit("gradle", GRADLE)
     sim.origin.git("checkout", "-q", "development")
-    sim.dev("4.17.21")
+    if dev:
+        sim.dev("4.17.21")
+    else:
+        sim.sync()
     sim.gradle = generator
     sim.set_findings([vuln(ID, fixed="4.17.21")], age=timedelta(days=3))  # a stale artifact: the own scan
 
@@ -255,7 +259,8 @@ def test_the_own_scan_of_a_gradle_line_whose_resolution_failed_says_so_instead_o
     doc = sim.run()
     assert doc["findings_source"] == "own-scan" and "findings: gradle-unresolved" in doc["codes"]
     assert [(r["lockfiles"], r["failure"], r["used_for_scans"]) for r in doc["resolution"]][0] == (0, resolve.RATE_LIMIT, False)
-    assert all(not r["used_for_scans"] for r in doc["resolution"])
+    assert doc["resolution"][0]["detail"] == "boom" and doc["codes"] == ["findings: gradle-unresolved"]
+    assert doc["lanes"]["deps"]["picks"] == [] and doc["stack"] == [] and doc["pr"]["action"] == "none" and doc["planned_writes"] == []  # no known ids: no deps PR (RD6)
 
 
 def test_the_own_scan_of_a_gradle_line_whose_resolution_worked_has_no_code_and_records_the_timing(sim):
@@ -294,7 +299,7 @@ needs = pytest.mark.skipif(shutil.which("bash") is None or shutil.which("jq") is
 
 @needs
 @pytest.mark.parametrize(("text", "attempts", "reason"), [("status code 429 from Maven Central", 3, resolve.RATE_LIMIT), ("Could not resolve io.netty:netty-codec", 1, resolve.GRADLE_FAILED)])
-def test_the_real_script_retries_a_rate_limit_and_names_the_class_and_a_partial_run_credits_no_closure(git_repo, tmp_path, text, attempts, reason):
+def test_the_real_script_retries_a_rate_limit_and_names_the_class_and_a_partial_run_credits_no_closure(git_repo, tmp_path, capfd, text, attempts, reason):
     g = script_repo(git_repo, f"#!/bin/sh\necho x >> \"$COUNT\"\nprintf 'io.netty:netty-codec:4.1.108.Final=x\\n' > gradle.lockfile\necho '{text}' >&2\nexit 1\n")
     gradle = resolve.Gradle(resolve.script_generator(script_env(tmp_path)))
     head = resolve.read(g, "HEAD", gradle)  # the failed run left a partial lockfile with the fixed version: it is not read
@@ -303,6 +308,8 @@ def test_the_real_script_retries_a_rate_limit_and_names_the_class_and_a_partial_
     out = resolve.closure([rec(pkg="io.netty:netty-codec", fixed="4.1.105.Final")], base, head, set(), set())
     assert out.closed == frozenset() and out.unpredicted == {"CVE-1": reason}
     assert gradle.runs[0]["failure"] == reason and gradle.runs[0]["lockfiles"] == 0
+    assert text in gradle.runs[0]["detail"] and f"gradle-failure: {reason.split(': ')[1].replace('gradle-resolution', 'resolution')}" in gradle.runs[0]["detail"]
+    assert text in capfd.readouterr().err  # the same tail in the job log
 
 
 @needs
@@ -422,3 +429,69 @@ def test_the_budget_kill_takes_the_whole_process_group_with_it(tmp_path, monkeyp
         time.sleep(0.1)
     else:
         raise AssertionError("the child of the script survived the budget kill")
+
+
+def test_with_no_known_ids_an_open_pr_stays_and_is_stale(sim):
+    from test_scenarios import published
+
+    sim.dev("4.17.21")
+    published(sim, sim.run())
+    gradle_line(sim, Generator(fail=resolve.GRADLE_FAILED), dev=False)
+    doc = sim.run()
+    assert doc["findings_source"] == "own-scan" and doc["codes"][-2:] == ["findings: gradle-unresolved", "pr: stale"] and doc["planned_writes"] == []
+
+
+def test_an_artifact_sourced_gradle_line_is_not_stopped_by_a_failed_resolution(sim):
+    sim.origin.git("checkout", "-q", "release-1.2")
+    sim.origin.commit("gradle", GRADLE)
+    sim.origin.git("checkout", "-q", "development")
+    sim.dev("4.17.21")
+    sim.gradle = Generator(fail=resolve.GRADLE_FAILED)
+    doc = sim.run()
+    assert doc["findings_source"].startswith("artifact") and doc["lanes"]["deps"]["picks"] and "findings: gradle-unresolved" not in doc["codes"]
+
+
+# -- Git LFS in the scratch worktree --------------------------------------------------------------------------------------------------------
+def lfs_repo(git_repo):
+    import hashlib
+
+    from sca.backport.gitrepo import neutral_attributes
+
+    neutral_attributes(git_repo.path)  # as the clone of the engine: no filter, LFS files stay pointers
+    data = b"JARDATA"
+    oid = hashlib.sha256(data).hexdigest()
+    pointer = f"version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {len(data)}\n"
+    store = git_repo.path / ".git" / "lfs" / "objects" / oid[:2] / oid[2:4]
+    store.mkdir(parents=True)
+    (store / oid).write_bytes(data)
+    git_repo.commit("lfs", GRADLE | {".gitattributes": "*.jar filter=lfs diff=lfs merge=lfs -text\n", "gradle/wrapper/gradle-wrapper.jar": pointer})
+    return Git(git_repo.path)
+
+
+@pytest.mark.skipif(subprocess.run(["git", "lfs", "version"], capture_output=True, check=False).returncode != 0, reason="git-lfs")
+def test_the_scratch_worktree_of_a_resolution_gets_the_lfs_files_and_the_clone_does_not(git_repo):
+    g = lfs_repo(git_repo)
+    seen = []
+    store = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "lfs.storage", "GIT_CONFIG_VALUE_0": str(git_repo.path / ".git" / "lfs")}  # no LFS server in the test: the objects are local
+    gradle = resolve.Gradle(lambda tree, seconds: seen.append((tree / "gradle/wrapper/gradle-wrapper.jar").read_bytes()), git_env=store)
+    gradle.lockfiles(g, "HEAD")
+    assert seen == [b"JARDATA"] and gradle.runs[0]["failure"] is None
+    assert (git_repo.path / "gradle/wrapper/gradle-wrapper.jar").read_text().startswith("version https://git-lfs")  # the pick and verify paths keep pointers
+
+
+def test_a_tree_with_lfs_files_and_no_git_lfs_fails_the_resolution_and_says_so(git_repo, monkeypatch):
+    g = lfs_repo(git_repo)
+    real = subprocess.run
+    monkeypatch.setattr(resolve.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "git: 'lfs' is not a git command") if cmd[1:3] == ["lfs", "version"] else real(cmd, **kw))
+    gradle = resolve.Gradle(Generator("1"))
+    with pytest.raises(Unresolved, match="git lfs is not installed"):
+        gradle.lockfiles(g, "HEAD")
+    assert gradle.runs[0]["failure"] == resolve.GRADLE_FAILED and "git lfs is not installed" in gradle.runs[0]["detail"]
+
+
+def test_a_tree_without_lfs_files_never_runs_git_lfs(git_repo, monkeypatch):
+    g, _ = gradle_repo(git_repo)
+    real, calls = subprocess.run, []
+    monkeypatch.setattr(resolve.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or real(cmd, **kw))
+    assert resolve.Gradle(Generator("1")).lockfiles(g, "HEAD")
+    assert not [c for c in calls if "lfs" in c]

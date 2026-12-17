@@ -594,6 +594,7 @@
           "seconds",
           "lockfiles",
           "failure",
+          "detail",
           "reused",
           "used_for_scans"
         ],
@@ -621,6 +622,13 @@
           },
           "used_for_scans": {
             "type": "boolean"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 2500
           }
         }
       }

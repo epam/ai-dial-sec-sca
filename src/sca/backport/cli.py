@@ -178,7 +178,7 @@ def run_job(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | 
     gradle = gradle or resolve.script_generator(gpr)
     doc = job.execute(job.Job(gh, args.repo, args.line, run, clone or (lambda dest: gitrepo.clone(url, dest, token)), registry,
                               runner or ownscan.trivy_runner(args.cache_dir, version=args.trivy_version), scan_image or functools.partial(image.trivy_scan, cache_dir=args.cache_dir), args.output_dir, locks,
-                              args.min_release_age_days, args.trivy_version, args.dry_run, gradle))
+                              args.min_release_age_days, args.trivy_version, args.dry_run, gradle, gitrepo.auth(token)))
     print(f"{args.line}\t{', '.join(doc['triggers']) or next((c for c in doc['codes'] if c.startswith(('skip', 'line', 'pr', 'noop', 'failed'))), 'none')}"
           f"\tpr={doc['pr']['action']} branch={doc['branch']['action']} closed={len(doc['lanes']['deps']['closed'])} leftovers={len(doc['leftovers'])}")
     failed = "failed" in doc["codes"]
