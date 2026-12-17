@@ -19,7 +19,7 @@ def rec(id_, pkg="lodash", cls="lang", fixed="2.0.0", accepted=False, severity="
 
 
 def pick(sha, code="picked: full", closes=(), **kw):
-    p = Pick(sha, "s", ["package.json"], code, new_sha=sha if code.startswith("picked") else None, closes=list(closes), **kw)
+    p = Pick(sha, "s", ["package.json"], code, new_sha=sha if code.startswith("picked") else None, closes=list(closes), how="full" if code.startswith("picked") else "", **kw)
     return p
 
 

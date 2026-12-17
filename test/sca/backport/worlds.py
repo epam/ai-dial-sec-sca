@@ -68,17 +68,17 @@ class World:
         gh = GitHub("t", self.fake)
         params = {"gh": gh, "repo": REPO, "policy": parse("enabled = true\n" + policy),
                   "findings": findings.fetch(gh, REPO, "sca-scan.yml", "sca-report", "development", timedelta(hours=48), NOW),
-                  "app_slug": "app", "dev_branch": "development", "dev_sha": self.dev, "now": NOW, "ci_stale": timedelta(hours=24)}
+                  "app_slug": "app", "dev_branch": "development", "dev_sha": self.dev, "now": NOW}
         return {(r.line, r.lane): r for r in evaluate.evaluate(evaluate.Run(**{**params, **kwargs}))}
 
     def run(self, policy="", lane="deps", **kwargs):
         """The results of one lane (the deps lane by default): ``{line: Result}``."""
         return {line: r for (line, ln), r in self.runs(policy, **kwargs).items() if ln == lane}
 
-    def marker(self, line, ids=("CVE-1",), level="full", held=(), lane="deps", **over):
+    def marker(self, line, ids=("CVE-1",), held=(), lane="deps", **over):
         """A marker body that matches the current need of ``line`` and ``lane`` (as written by the previous run)."""
         first = self.run(f'schedule = "{TODAY}"', lane=lane)[line]
-        m = {"v": 3, "lane": lane, "hash": first.need["hash"], "level_key": first.level_key, "key_parts": first.key_parts, "base_sha": self.base[line],
-             "findings_source": "artifact", "level": level, "level_since": NOW.date().isoformat(), "codes": [], "leftovers": [], "leftovers_more": 0,
+        m = {"v": 4, "lane": lane, "hash": first.need["hash"], "base_sha": self.base[line],
+             "findings_source": "artifact", "codes": [], "leftovers": [], "leftovers_more": 0,
              "fixable_ids": list(ids), **({"held": list(held)} if lane == "deps" else {}), **over}
         return f"body\n\n<!-- sca-backport: {json.dumps(m)} -->"

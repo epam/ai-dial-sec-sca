@@ -235,4 +235,5 @@ def diff(before_files: dict[str, str], after_files: dict[str, str], poms: Poms) 
         if old != new and old and new:
             changes.append(changed(key, old, new))
     added = sorted(k for k in after.versions.keys() - before.versions.keys() if not k.startswith("tool:"))
-    return Diff(changes + bom_changes(before, after, poms), added)
+    removed = sorted(k for k in before.versions.keys() - after.versions.keys() if not k.startswith("tool:"))
+    return Diff(changes + bom_changes(before, after, poms), added, removed)

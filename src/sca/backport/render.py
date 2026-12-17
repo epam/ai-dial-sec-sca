@@ -15,22 +15,20 @@ SECTION = re.compile(r"^## .*$", re.MULTILINE)
 SIBLING = re.compile(r"^- Other PR: .*$", re.MULTILINE)
 WHICH = {"deps": "dependencies", "image": "base images"}
 
-KEEP = ("hash", "level_key", "key_parts", "base_sha", "level", "level_since", "fixable_ids", "held")
+KEEP = ("hash", "base_sha", "fixable_ids", "held")
 
 
 def marker(doc: Mapping, keep: Marker | None = None, fields: Sequence[str] = KEEP) -> str:
-    """The marker line of ``doc``. ``keep``: the branch is not rewritten (a human commit, a held lane, level ``stopped``): the old ``fields`` stay (by
-    default the ``hash``, ``level_key`` with its ``key_parts``, ``level`` with its ``level_since``, ``fixable_ids``, ``base_sha`` and ``held``), only
-    ``codes`` and ``leftovers`` are refreshed.
+    """The marker line of ``doc``. ``keep``: the branch is not rewritten (a human commit, a held lane): the old ``fields`` stay (by
+    default the ``hash``, ``fixable_ids``, ``base_sha`` and ``held``), only ``codes`` and ``leftovers`` are refreshed.
     ``<``, ``>`` and ``&`` are escaped in the JSON so that nothing in it can close the comment or make markup. ValueError when it is too big."""
     items = [{"id": x["id"], "reason": x["reason"]} for x in doc["leftovers"]]
-    m = {"v": 3, "lane": doc["lane"], "hash": doc["need"]["hash"], "level_key": doc["need"]["level_key"], "key_parts": doc["need"]["key_parts"],
-         "base_sha": doc["base"]["sha"], "findings_source": doc["findings_source"], "level": doc["level"], "level_since": doc["level_since"],
+    m = {"v": 4, "lane": doc["lane"], "hash": doc["need"]["hash"], "base_sha": doc["base"]["sha"], "findings_source": doc["findings_source"],
          "codes": doc["codes"], "leftovers": items[:KEPT], "leftovers_more": max(0, len(items) - KEPT), "fixable_ids": doc["need"]["fixable_ids"]}
     if doc["lane"] == "deps":
         m["held"] = doc["held"]
     if keep:
-        m |= {k: getattr(keep, k) for k in fields if k != "held" or doc["lane"] == "deps"}  # ``key_parts`` go with the ``level_key`` they describe
+        m |= {k: getattr(keep, k) for k in fields if k != "held" or doc["lane"] == "deps"}
     text = json.dumps(m, sort_keys=True, separators=(",", ":")).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
     if len(text) > MARKER_LIMIT:
         raise ValueError(f"the PR marker is {len(text)} characters, over the limit of {MARKER_LIMIT}: too many fixable ids to keep it")
@@ -128,15 +126,20 @@ def relink(text: str, repo: str, number: int | None) -> str:
     return SIBLING.sub(lambda _: link(repo, number), text, count=1)
 
 
+def ci_line(ci: Mapping) -> str:
+    """The Verification line of the CI record (RD18): the state of the PR head and of Base, the failed checks with the first failed step of a job."""
+    failed = ", ".join(code(f["name"] + (f" (step: {f['step']})" if f.get("step") else "")) for f in ci.get("failed", ()))
+    return f"- PR CI at this run: {ci['state'] or 'not read yet'}" + (f", Base: {ci['base_state']}" if ci.get("base_state") else "") + (f", failed: {failed}" if failed else "")
+
+
 def body(doc: Mapping) -> str:
     """``pr-body.md`` (RK4): Summary, Security fixes, Leftovers, Verification, How to rerun, then the marker."""
     lane, rows_, pure = doc["lane"], *fixes(doc)
     ci = doc["ci"]
-    codes = [c for c in doc["codes"] if c.startswith(("line:", "ci:", "pr:", "dry-run", "level:", "findings:"))]
+    codes = [c for c in doc["codes"] if c.startswith(("line:", "ci:", "pr:", "dry-run", "findings:"))]
     head = [
         "## Summary", "",
         f"- Lane: {lane}",
-        f"- Level: {doc['level']}{' (ci: red-final)' if doc['level'] == 'stopped' else ''}",
         f"- Triggers: {', '.join(doc['triggers']) or 'none'}",
         f"- Priority: {doc['priority']}",
         f"- Findings: {doc['findings_source']}",
@@ -165,7 +168,7 @@ def body(doc: Mapping) -> str:
         checks = ["- Expected ids: the daily report verifies them after the rebuild"]
         fixed = [table(["image", "digest", "ids expected", "lane"], rows_, 10000) if rows_ else "No image ids expected."]
     tail = [
-        "## Verification", "", *checks, f"- PR CI: {ci['state'] or 'not read yet'}", "",
+        "## Verification", "", *checks, ci_line(ci), "",
         "## How to rerun", "",
         f"Dispatch the `SCA backport` workflow with `lines` = `{doc['line']}` and `force`. The label `sca-backport:hold` snoozes this PR's lane.", "",
         line,
@@ -186,7 +189,7 @@ def capped(text: str) -> str:
 def patch(old: str, doc: Mapping, keep: Marker | None, fields: Sequence[str] = KEEP) -> str:
     """The body of a PR whose branch is not rewritten: the old one with the Leftovers section and the marker replaced."""
     line = marker(doc, keep, fields)
-    text = re.sub(r"^- Level: .*$", f"- Level: {doc['level']}{' (ci: red-final)' if doc['level'] == 'stopped' else ''}", MARKER.sub("", old.rstrip()).rstrip() + "\n", flags=re.MULTILINE)
+    text = MARKER.sub("", old.rstrip()).rstrip() + "\n"
     found = [m for m in SECTION.finditer(text) if m[0] == "## Leftovers"]
     start = found[0].start() if found else len(text)
     end = next((m.start() for m in SECTION.finditer(text) if m.start() > start), len(text)) if found else len(text)
@@ -197,16 +200,15 @@ def patch(old: str, doc: Mapping, keep: Marker | None, fields: Sequence[str] = K
 
 
 def row(doc: Mapping) -> list[str]:
-    """One row of the job summary from a ``backport.json``: line, lane, trigger or code, level, PR and branch action, ids closed and expected, leftovers."""
+    """One row of the job summary from a ``backport.json``: line, lane, trigger or code, PR and branch action, ids closed and expected, leftovers."""
     lane = doc["lanes"].get("deps") or doc["lanes"].get("image") or {}
-    ended = not doc["stack"] and not doc["triggers"]
     what = ", ".join(doc["triggers"]) if doc["triggers"] else next((c for c in doc["codes"] if c.startswith(("skip", "line", "pr", "noop", "failed"))), "none")
-    return [doc["line"], doc.get("lane", "-"), what, doc["level"] if not ended else "-", f"{doc['pr']['action']} / {doc['branch']['action']}",
+    return [doc["line"], doc.get("lane", "-"), what, f"{doc['pr']['action']} / {doc['branch']['action']}",
             str(len(lane.get("closed", ()))), str(len(lane.get("expected", ()))), str(len(doc["leftovers"])),
-            ", ".join(c for c in doc["codes"] if c.startswith(("line:", "ci:", "pr:", "level:", "dry-run", "failed")))]
+            ", ".join(c for c in doc["codes"] if c.startswith(("line:", "pr:", "dry-run", "failed")))]
 
 
 def summary(docs: Sequence[Mapping]) -> str:
     """The job summary: one row per line and lane."""
     rows = [row(d) for d in sorted(docs, key=lambda d: (d["repo"], tuple(map(int, d["line"].split("."))), d.get("lane", "")))]
-    return "## Security backport\n\n" + table(["line", "lane", "trigger or code", "level", "PR / branch", "closed", "expected", "leftovers", "line codes"], rows, 10 ** 6) + "\n"
+    return "## Security backport\n\n" + table(["line", "lane", "trigger or code", "PR / branch", "closed", "expected", "leftovers", "line codes"], rows, 10 ** 6) + "\n"

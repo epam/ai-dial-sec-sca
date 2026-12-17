@@ -43,7 +43,6 @@ def add_inputs(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--scan-workflow", default="sca-scan.yml")
     parser.add_argument("--scan-artifact", default="sca-report")
     parser.add_argument("--scan-max-age-hours", type=float, default=48)
-    parser.add_argument("--ci-stale-hours", type=float, default=24)
     parser.add_argument("--app-slug", help="slug of the App: its commits are the fixer's own (login <slug>[bot])")
     parser.add_argument("--policy", type=Path, help=f"a local policy file instead of {policy.PATH} at Dev")
 
@@ -122,7 +121,7 @@ def prepare(args: argparse.Namespace, gh: GitHub | None, now: datetime | None, r
         return pol, None, gh, registry
     found = findings.fetch(gh, args.repo, args.scan_workflow, args.scan_artifact, args.dev_branch, timedelta(hours=args.scan_max_age_hours), now)
     lines = tuple(args.lines.split(",")) if args.lines else None
-    return pol, evaluate.Run(gh, args.repo, pol, found, args.dev_branch, dev, now, timedelta(hours=args.ci_stale_hours), lines, args.force, args.app_slug,
+    return pol, evaluate.Run(gh, args.repo, pol, found, args.dev_branch, dev, now, lines, args.force, args.app_slug,
                              base_images=lambda base, images, own: baseimage.fill(gh, args.repo, base, images, registry, own)), gh, registry
 
 
@@ -245,7 +244,7 @@ def summary_rows(paths: Sequence[Path]) -> list[dict]:
             data = json.loads(file.read_text("utf-8"))
             if not isinstance(data, dict):  # annotations.json
                 continue
-            if data.get("schema") == 3:
+            if data.get("schema") == 4:
                 docs.append(data)
             elif data.get("schema") == 2 and "writes" in data:
                 published[(data["repo"], data["line"], data["lane"])] = data["codes"]
@@ -265,7 +264,7 @@ def summary_rows(paths: Sequence[Path]) -> list[dict]:
 
 def skeleton_of(data: dict, entry: dict) -> dict:
     """A ``backport.json``-shaped row for an ``evaluate.json`` entry (a lane)."""
-    return {"repo": data["repo"], "line": entry["line"], "lane": entry["lane"], "triggers": entry["triggers"], "level": "full", "stack": [],
+    return {"repo": data["repo"], "line": entry["line"], "lane": entry["lane"], "triggers": entry["triggers"], "stack": [],
             "codes": entry["codes"] or [entry["code"] or entry["effect"]], "lanes": {entry["lane"]: {}}, "leftovers": [], "pr": {"action": "none"}, "branch": {"action": "noop"}}
 
 

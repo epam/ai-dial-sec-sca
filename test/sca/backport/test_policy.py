@@ -66,17 +66,16 @@ def test_invalid(text, message):
 
 def test_hashed_policy_has_the_repo_fields_and_only_the_entry_of_the_line():
     policy = parse(FULL)
-    hashed = policy.hashed("0.3", "deps")
+    hashed = policy.hashed("0.3")
     assert hashed == {
         "enabled": True, "dry_run": True, "assist": True, "schedule": "fri",
         "allowed_registries": ["download.pytorch.org", "files.pythonhosted.org", "pypi.org", "registry.npmjs.org"], "base_registry": None,
         "line": {"eol": "2026-06-30", "exclude": False, "toolchain": {"java": "21", "node": "22", "python": "3.12"}},
-        "demotion": {"on_red": "stop", "grace_hours": 0, "checks": "required", "restart_after_days": None},
     }
-    assert policy.hashed("0.2", "deps")["line"] == {"eol": None, "exclude": True, "toolchain": {}}
-    assert policy.hashed("0.9", "deps")["line"] == {"eol": None, "exclude": False, "toolchain": {}}
+    assert policy.hashed("0.2")["line"] == {"eol": None, "exclude": True, "toolchain": {}}
+    assert policy.hashed("0.9")["line"] == {"eol": None, "exclude": False, "toolchain": {}}
     other = parse(FULL.replace("exclude = true", "exclude = false"))
-    assert other.hashed("0.3", "deps") == hashed  # the entry of 0.2 is not hashed for 0.3
+    assert other.hashed("0.3") == hashed  # the entry of 0.2 is not hashed for 0.3
 
 
 def test_window_narrowing():
@@ -105,26 +104,13 @@ def test_the_lines_input_excludes_what_it_leaves_out():
 
 def test_base_registry_is_a_validated_host_with_no_default():
     assert parse("").base_registry is None and parse('base_registry = "reg.corp.example.com"').base_registry == "reg.corp.example.com"
-    assert parse('base_registry = "reg.corp.example.com"').hashed("1.0", "deps")["base_registry"] == "reg.corp.example.com"
+    assert parse('base_registry = "reg.corp.example.com"').hashed("1.0")["base_registry"] == "reg.corp.example.com"
     for bad in ("https://reg.corp.example.com", "reg.corp.example.com:5000", "reg.corp.example.com/x", "Reg.Corp.example", "localhost", "a b.example", 5):
         with pytest.raises(PolicyError):
             parse(f"base_registry = {bad!r}" if isinstance(bad, int) else f'base_registry = "{bad}"')
 
 
-def test_demotion_is_per_lane_validated_and_hashed_for_its_own_lane_only():
-    policy = parse('[demotion.deps]\ngrace_hours = 12\nchecks = ["build", "lint"]\nrestart_after_days = 14\n[demotion.image]\nrestart_after_days = 3\n')
-    deps, image = policy.demotion["deps"], policy.demotion["image"]
-    assert (deps.on_red, deps.grace_hours, deps.checks, deps.restart_after_days) == ("stop", 12, ("build", "lint"), 14)
-    assert (image.grace_hours, image.checks, image.restart_after_days) == (0, "required", 3)
-    assert policy.hashed("1.0", "deps")["demotion"] != policy.hashed("1.0", "image")["demotion"]
-    assert parse("").demotion["deps"] == parse("[demotion.image]\ngrace_hours = 0\n").demotion["deps"]
-
-
-@pytest.mark.parametrize("text", [
-    '[demotion.deps]\non_red = "closing-only"\n',  # not available until RO3
-    '[demotion.deps]\non_red = "close"\n', '[demotion.deps]\ngrace_hours = -1\n', '[demotion.deps]\nrestart_after_days = 0\n',
-    '[demotion.deps]\nchecks = []\n', '[demotion.deps]\nchecks = "all"\n', '[demotion.deps]\nbogus = 1\n', '[demotion.both]\ngrace_hours = 1\n', "demotion = 1\n",
-])
-def test_an_invalid_demotion_is_a_policy_error(text):
-    with pytest.raises(PolicyError):
+@pytest.mark.parametrize("text", ["[demotion.deps]\ngrace_hours = 12\n", "[demotion.image]\nrestart_after_days = 3\n", 'demotion = 1\n'])
+def test_the_demotion_table_is_gone_and_an_unknown_key_is_a_policy_error(text):
+    with pytest.raises(PolicyError, match="demotion"):
         parse(text)

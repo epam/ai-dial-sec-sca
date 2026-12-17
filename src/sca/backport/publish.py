@@ -428,10 +428,8 @@ def target(p: Publish, doc: Mapping, ops: list[str]) -> dict | None:
 
 def kept(doc: Mapping) -> Sequence[str] | None:
     """The marker fields a body keeps from the PR's own marker, as ``run`` renders it: a branch that is not rewritten (``blocked``, ``line:
-    held``: ``render.KEEP``; level ``stopped``: ``held``); None for a full body."""
-    if doc["branch"]["action"] == "blocked" or "line: held" in doc["codes"]:
-        return render.KEEP
-    return ("held",) if doc["level"] == "stopped" else None
+    held``: ``render.KEEP``); None for a full body."""
+    return render.KEEP if doc["branch"]["action"] == "blocked" or "line: held" in doc["codes"] else None
 
 
 def rendered(p: Publish, doc: Mapping, raw: Mapping | None) -> str:
@@ -450,7 +448,7 @@ def rendered(p: Publish, doc: Mapping, raw: Mapping | None) -> str:
     if path.stat().st_size > 4 * render.LIMIT or neutral(path.read_text("utf-8")) != neutral(text):
         bad(f"{job.BODY} is not the body the document renders to")
     text = render.relink(text, p.repo, sibling(p))
-    implied = {"hash": doc["need"]["hash"], "level_key": doc["need"]["level_key"], "base_sha": doc["base"]["sha"], "level": doc["level"], "level_since": doc["level_since"]}
+    implied = {"hash": doc["need"]["hash"], "base_sha": doc["base"]["sha"]}
     implied |= {k: getattr(keep, k) for k in (fields or ()) if keep and k in implied}
     marker = state.parse_marker(text)
     if len(text) >= render.LIMIT or marker is None or {k: getattr(marker, k) for k in implied} != implied:

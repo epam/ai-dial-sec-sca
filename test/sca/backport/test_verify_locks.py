@@ -77,7 +77,7 @@ class Made(World):
             g = Git(repo.path)
             runner = Runner({"npm": "10.9.2"}, {"npm install lodash@": targeted("lodash", "1.2.0"), "npm install ms@": targeted("ms", "2.1.3")})
             locks, poms = Locks(runner, env={}), Poms(FakeRegistry(NOW))
-            records = [rec("CVE-1", fixed="1.2.0", installed=("1.1.0",)), rec("CVE-2", "ms", "2.1.3", ("2.0.0",)), rec("CVE-3", JACKSON, "2.15.4", ("2.15.0",))]
+            records = [rec("CVE-0", fixed="1.1.0", installed=("1.0.0",)), rec("CVE-1", fixed="1.2.0", installed=("1.1.0",)), rec("CVE-2", "ms", "2.1.3", ("2.0.0",)), rec("CVE-3", JACKSON, "2.15.4", ("2.15.0",))]
             stack = picks.run(g, "release", "main", poms, records, locks=locks, allowed=DEFAULT_REGISTRIES)
             made = bumps.run(g, stack, records, poms, locks, None, DEFAULT_REGISTRIES)
         self.path = tmp / "stack.bundle"
@@ -254,7 +254,7 @@ def test_a_part_pick_keeps_the_dependency_files_of_the_live_ecosystems_only(git_
     line = Line(git_repo, {"package.json": manifest(), "yarn.lock": "x\n", "requirements.txt": "six==1.0\n"})
     dev = line.dev("bump", {"package.json": manifest("1.1.0"), "requirements.txt": "six==1.2\n"})
     g = Git(git_repo.path)
-    stack = picks.run(g, "release", "main", Poms(FakeRegistry(NOW)), [])
+    stack = picks.run(g, "release", "main", Poms(FakeRegistry(NOW)), [rec("CVE-9", "six", "1.2", ("1.0",))])
     assert [(p.code, p.sha) for p in stack.picks] == [("picked: part", dev)]
     base = git_repo.git("rev-parse", "release")
     git_repo.git("bundle", "create", str(tmp_path / "s.bundle"), picks.BRANCH, f"^{base}")

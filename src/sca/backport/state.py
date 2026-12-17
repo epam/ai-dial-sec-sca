@@ -16,12 +16,10 @@ BRANCH = "sca-backport/{lane}/release-{line}"
 PREFIX = "sca-backport/"
 HEAD = re.compile(r"sca-backport/(deps|image)/release-([0-9]+\.[0-9]+)")
 HOLD = "sca-backport:hold"
-LEVELS = ("full", "stopped")  # ``closing-only`` (RO3) is not produced; a marker that carries it is invalid
 MARKER = re.compile(r"<!-- sca-backport: (\{.*\}) -->")
 STACK_TRAILER = re.compile(r"^(?:\((?:cherry picked from commit|dependency part of commit) [0-9a-f]{40}\)|Backport-(?:Bump|Image): \S.*)$", re.MULTILINE)
 HEX64 = re.compile(r"[0-9a-f]{64}")
 HEX40 = re.compile(r"[0-9a-f]{40}")
-KEY_PARTS = {"deps": ("base_sha", "fixable_ids"), "image": ("base_sha", "base_digests", "fixable_ids")}  # the parts of ``level_key`` per lane
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 HELD = re.compile(r"[0-9a-f]{40}|[\w@./+-]{1,150}@[\w.+-]{1,60}>[\w.+-]{1,60}")  # a held pick (sha) or bump (its stack id)
 SOURCE = re.compile(r"artifact(:[0-9]+)?|own-scan")
@@ -29,12 +27,11 @@ MARKER_LIMIT = 30000  # characters of the marker JSON
 # the reason codes of an id and the codes of a line (section 11, as they are shown)
 REASONS = (
     "hold: major", "hold: wrapper", "hold: min-age", "hold: new-id", "hold: new-direct-dep", "hold: build-logic", "hold: new-source", "hold: unsupported-lock",
-    "hold: pm-config", "skip: lock", "skip: conflict", "revert: solver", "not-applied", "image-unfixed", "pending-release", "blocked", "no-fix", "major-only",
+    "hold: pm-config", "hold: removes-dependency", "skip: lock", "skip: conflict", "revert: solver", "not-applied", "image-unfixed", "pending-release", "blocked", "no-fix", "major-only",
     "version-unparsable", "accepted", "no-direct-path", "bump: unsupported-ecosystem", "image: unsupported-build", "image: no-dockerfile",
     "image: private-registry", "image: not-predicted", "partial: still-resolved", "unpredicted: gradle-resolution", "unpredicted: lock-unparsable",
     "unpredicted: no-version", "unpredicted: rate-limit", "unpredicted: no-lock", "unpredicted: version-unparsable", "unpredicted: time-budget")
-CODES = (*REASONS, "picked: full", "picked: part", "skip: already-present", "skip: empty", "ci: stale", "ci: red-grace", "ci: red-final",
-         "line: base-red", "line: base-moved", "line: no-branch", "line: outside-window", "line: eol", "line: excluded", "line: human-commit", "line: held",
+CODES = (*REASONS, "picked: full", "picked: part", "picked: prerequisite", "skip: no-closure", "skip: already-present", "skip: empty", "line: base-moved", "line: no-branch", "line: outside-window", "line: eol", "line: excluded", "line: human-commit", "line: held",
          "line: write-conflict", "line: unsupported-lock", "line: verify-failed", "pr: closed", "pr: marker-lost", "pr: stale", "pr: sibling-refresh-failed", "skip: no-trigger",
          "skip: not-scheduled", "skip: unchanged", "noop", "dry-run", "failed", "findings: gradle-unresolved")
 LOCK_CODE = re.compile(r"line: unsupported-lock \((npm|python|java)\)")
@@ -48,12 +45,8 @@ def known_code(code: Any) -> bool:
 class Marker:
     lane: str
     hash: str
-    level_key: str
-    key_parts: dict[str, str]  # the sha256 of each part of ``level_key``, so that a changed key says which part changed
     base_sha: str
     findings_source: str
-    level: str
-    level_since: str  # the UTC day the level was set
     codes: list[str]
     leftovers: list[dict]
     leftovers_more: int
@@ -77,7 +70,7 @@ def iso_date(value: Any) -> bool:
 
 
 def parse_marker(body: str | None) -> Marker | None:
-    """The marker of the last line of a PR body; None when missing or invalid, a ``v`` below 3 included (``pr: marker-lost``)."""
+    """The marker of the last line of a PR body; None when missing or invalid, a ``v`` below 4 included (``pr: marker-lost``)."""
     lines = (body or "").rstrip().splitlines()
     if not lines or not (found := MARKER.fullmatch(lines[-1])):
         return None
@@ -89,12 +82,10 @@ def parse_marker(body: str | None) -> Marker | None:
         return None
     lane = m.get("lane") if isinstance(m, dict) else None
     ok = (
-        lane in LANES and set(m) == {"v", *Marker.__dataclass_fields__} - ({"held"} if lane == "image" else set()) and m.get("v") == 3 and integer(m["v"])
-        and isinstance(m["key_parts"], dict) and set(m["key_parts"]) == set(KEY_PARTS[lane]) and all(isinstance(v, str) and HEX64.fullmatch(v) for v in m["key_parts"].values())
-        and all(isinstance(m.get(k), str) and HEX64.fullmatch(m[k]) for k in ("hash", "level_key"))
+        lane in LANES and set(m) == {"v", *Marker.__dataclass_fields__} - ({"held"} if lane == "image" else set()) and m.get("v") == 4 and integer(m["v"])
+        and isinstance(m.get("hash"), str) and HEX64.fullmatch(m["hash"])
         and isinstance(m.get("base_sha"), str) and HEX40.fullmatch(m["base_sha"])
         and isinstance(m.get("findings_source"), str) and SOURCE.fullmatch(m["findings_source"])
-        and m.get("level") in LEVELS and iso_date(m.get("level_since"))
         and isinstance(m.get("codes"), list) and len(m["codes"]) <= 200 and all(known_code(c) for c in m["codes"])
         and isinstance(m.get("fixable_ids"), list) and all(isinstance(i, str) and ID.fullmatch(i) for i in m["fixable_ids"])
         and isinstance(m.get("leftovers"), list) and len(m["leftovers"]) <= 20

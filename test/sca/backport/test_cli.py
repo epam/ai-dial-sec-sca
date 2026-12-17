@@ -58,30 +58,29 @@ def test_schemas_are_valid_drafts():
 
 
 def test_marker_schema_accepts_the_marker_shape_of_each_lane():
-    parts = {"base_sha": "1" * 64, "fixable_ids": "2" * 64}
-    marker = {"v": 3, "lane": "deps", "hash": "a" * 64, "level_key": "b" * 64, "key_parts": parts, "base_sha": "c" * 40, "findings_source": "artifact",
-              "level": "full", "level_since": "2026-12-14", "codes": [], "leftovers": [{"id": "CVE-1", "reason": "hold: major"}], "leftovers_more": 0,
+    marker = {"v": 4, "lane": "deps", "hash": "a" * 64, "base_sha": "c" * 40, "findings_source": "artifact",
+              "codes": ["picked: prerequisite", "skip: no-closure", "hold: removes-dependency"], "leftovers": [{"id": "CVE-1", "reason": "hold: major"}], "leftovers_more": 0,
               "fixable_ids": ["CVE-1"], "held": [{"sha": "d" * 40, "until": "2026-12-20"}]}
-    image = {**{k: v for k, v in marker.items() if k != "held"}, "lane": "image", "key_parts": {**parts, "base_digests": "3" * 64}}
+    image = {**{k: v for k, v in marker.items() if k != "held"}, "lane": "image"}
     validator = jsonschema.Draft202012Validator(schema("backport-marker.schema.json"))
     assert not list(validator.iter_errors(marker)) and not list(validator.iter_errors(image))
-    assert list(validator.iter_errors({**marker, "level": "closing-only"})) and list(validator.iter_errors({**marker, "v": 2}))
+    assert list(validator.iter_errors({**marker, "level": "full"})) and list(validator.iter_errors({**marker, "v": 3}))
     assert list(validator.iter_errors({k: v for k, v in marker.items() if k != "held"})) and list(validator.iter_errors({**image, "held": []}))
-    assert list(validator.iter_errors({**marker, "lane": "both"})) and list(validator.iter_errors({**marker, "key_parts": {"base_sha": "1" * 12}}))
+    assert list(validator.iter_errors({**marker, "lane": "both"})) and list(validator.iter_errors({**marker, "codes": ["ci: red-final"]}))
 
 
 def test_backport_schema_requires_the_top_level_fields_and_nothing_else():
-    sample = {"schema": 3, "lane": "deps", "repo": "o/r", "line": "1.0", "base": {"ref": "release-1.0", "sha": "a"}, "dev": {"ref": "development", "sha": "b"}, "triggers": ["fixable"],
-              "priority": "routine", "need": {"fixable_ids": [], "hash": "a" * 64, "level_key": "b" * 64, "key_parts": {"base_sha": "1" * 64, "fixable_ids": "2" * 64}},
-              "stack": [], "level": "full", "level_since": "2026-12-14", "findings_source": "artifact:7",
+    sample = {"schema": 4, "lane": "deps", "repo": "o/r", "line": "1.0", "base": {"ref": "release-1.0", "sha": "a"}, "dev": {"ref": "development", "sha": "b"}, "triggers": ["fixable"],
+              "priority": "routine", "need": {"fixable_ids": [], "hash": "a" * 64},
+              "stack": [], "findings_source": "artifact:7",
               "lanes": {"deps": {"picks": [], "bumps": [], "closed": []}}, "leftovers": [], "held": [], "lockfiles": [],
-              "prediction": {"scanner": "trivy v0", "before_ids": [], "after_ids": []}, "closure": [], "resolution": [], "level_transitions": [], "ci": {"state": None, "head_sha": None, "base_state": None}, "codes": [],
+              "prediction": {"scanner": "trivy v0", "before_ids": [], "after_ids": []}, "closure": [], "resolution": [], "ci": {"state": "red", "head_sha": "a" * 40, "base_state": "green", "failed": [{"name": "build", "step": "Test"}]}, "codes": [],
               "branch": {"name": "b", "action": "noop", "prev_sha": None, "head_sha": None}, "pr": {"number": None, "url": None, "action": "none", "label": None, "sibling": None},
               "skipped_inputs": [], "dry_run": False, "planned_writes": []}
     validator = jsonschema.Draft202012Validator(schema("backport.schema.json"))
     assert not list(validator.iter_errors(sample))
     assert list(validator.iter_errors({k: v for k, v in sample.items() if k != "need"}))
-    assert list(validator.iter_errors({**sample, "extra": 1})) and list(validator.iter_errors({**sample, "level": 1}))
+    assert list(validator.iter_errors({**sample, "extra": 1})) and list(validator.iter_errors({**sample, "level": "full"}))
     assert list(validator.iter_errors({**sample, "lane": "image"})) and list(validator.iter_errors({**sample, "lanes": {"deps": {"picks": [], "bumps": [], "closed": []}, "image": {"commits": [], "expected": []}}}))  # one lane per document
     assert list(validator.iter_errors({k: v for k, v in sample.items() if k != "held"}))  # the deps lane has its deps fields
 
@@ -98,7 +97,7 @@ def test_evaluate_writes_one_entry_per_line_and_lane_and_nothing_to_github(tmp_p
     w = World(lines=("1.3", "1.2"))
     w.fake.contents[".github/sca-backport.toml"] = f'enabled = true\nschedule = "{TODAY}"\n'
     args = argparse.Namespace(repo=REPO, lines=None, force=False, dev_branch="development", scan_workflow="sca-scan.yml",
-                              scan_artifact="sca-report", scan_max_age_hours=48, ci_stale_hours=24, policy=None, app_slug=None, output=tmp_path / "e.json", output_dir=tmp_path)
+                              scan_artifact="sca-report", scan_max_age_hours=48, policy=None, app_slug=None, output=tmp_path / "e.json", output_dir=tmp_path)
     assert run_evaluate(args, GitHub("t", w.fake), NOW) == 0
     document = json.loads((tmp_path / "e.json").read_text())
     assert [(e["line"], e["lane"], e["effect"], e["triggers"]) for e in document["lines"]] == [
@@ -113,7 +112,7 @@ def test_evaluate_writes_one_entry_per_line_and_lane_and_nothing_to_github(tmp_p
 
 def args_for(tmp_path, **over):
     base = {"repo": REPO, "lines": None, "force": False, "dev_branch": "development", "scan_workflow": "sca-scan.yml",
-            "scan_artifact": "sca-report", "scan_max_age_hours": 48, "ci_stale_hours": 24, "policy": None, "app_slug": None,
+            "scan_artifact": "sca-report", "scan_max_age_hours": 48, "policy": None, "app_slug": None,
             "output": tmp_path / "e.json", "output_dir": tmp_path}
     return argparse.Namespace(**{**base, **over})
 
@@ -154,7 +153,7 @@ def test_run_gives_the_solvers_only_the_gpr_variables_and_the_registry_the_base_
 def test_a_backport_json_wins_over_an_evaluate_entry_whatever_the_order_of_the_files(tmp_path):
     from sca.backport import cli
 
-    doc = {"schema": 3, "repo": "o/r", "line": "1.2", "lane": "deps"}
+    doc = {"schema": 4, "repo": "o/r", "line": "1.2", "lane": "deps"}
     (tmp_path / "a-evaluate.json").write_text(json.dumps({"repo": "o/r", "lines": [{"line": "1.2", "lane": "deps", "code": "skip: no-trigger", "effect": "none", "triggers": [], "codes": []}]}))
     (tmp_path / "z-backport.json").write_text(json.dumps(doc))
     assert cli.summary_rows([tmp_path]) == [doc]

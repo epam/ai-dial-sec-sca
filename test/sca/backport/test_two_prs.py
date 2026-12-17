@@ -1,5 +1,5 @@
-"""RD17 on the simulated world: one PR per lane of a line (deps, image), each with its own branch, marker, level and triggers, and the sibling link
-between them; scenarios of implementation-plan section 4 that touch the PR count (window exit, blocked, hold, grace, restart-after)."""
+"""RD17 on the simulated world: one PR per lane of a line (deps, image), each with its own branch, marker and triggers, and the sibling link
+between them; scenarios of implementation-plan section 4 that touch the PR count (window exit, blocked, hold, a red check that is recorded only)."""
 
 from datetime import timedelta
 
@@ -32,7 +32,7 @@ def test_each_lane_gets_its_own_branch_pr_and_marker_and_the_prs_name_each_other
     assert [p["head"]["ref"] for p in imaged.fake.prs] == ["sca-backport/deps/release-1.2", "sca-backport/image/release-1.2"]
     assert {NAMES["deps"], NAMES["image"]} <= set(imaged.fake.refs) and "heads/sca-backport/release-1.2" not in imaged.fake.refs
     deps, image = imaged.marker("deps"), imaged.marker("image")
-    assert (deps.lane, image.lane) == ("deps", "image") and deps.fixable_ids == ["CVE-1"] and image.fixable_ids == ["CVE-OS"] and deps.level == image.level == "full"
+    assert (deps.lane, image.lane) == ("deps", "image") and deps.fixable_ids == ["CVE-1"] and image.fixable_ids == ["CVE-OS"]
     assert "pull/2" in imaged.pr("deps")["body"].split("- Other PR:")[1].splitlines()[0] and "pull/1" in imaged.pr("image")["body"].split("- Other PR:")[1].splitlines()[0]
     assert imaged.published["image"]["pr"]["number"] == 2 and imaged.pr("deps")["draft"] and imaged.pr("image")["draft"]
 
@@ -66,7 +66,7 @@ def test_an_owner_commit_blocks_its_lane_only(imaged):
     imaged.set_findings([imaged.os_vuln(), imaged.os_vuln("CVE-OS2"), vuln("CVE-1", fixed="4.17.21")])
     imaged.run()
     image, deps = imaged.docs["image"], imaged.docs["deps"]
-    assert "line: human-commit" in image["codes"] and actions(image) == ("blocked", "updated") and image["level"] == before.level
+    assert "line: human-commit" in image["codes"] and actions(image) == ("blocked", "updated")
     assert [(x["id"], x["reason"]) for x in image["leftovers"]] == [("CVE-OS2", "blocked")]
     assert deps["codes"] == ["skip: no-trigger"]
     imaged.publish_real()
@@ -85,23 +85,18 @@ def test_the_hold_label_of_one_lane_snoozes_that_lane_only(imaged):
     assert imaged.fake.refs[NAMES["deps"]] == tip and imaged.marker("image").fixable_ids == ["CVE-OS", "CVE-OS2"]
 
 
-def test_a_red_check_inside_the_grace_is_no_trigger_and_after_restart_after_days_a_stopped_lane_restarts(imaged):
-    imaged.fake.contents[".github/sca-backport.toml"] += '[demotion.image]\ngrace_hours = 48\nrestart_after_days = 7\n'
+def test_a_red_check_stays_a_record_for_days_and_is_never_a_trigger(imaged):
     both(imaged)
     imaged.ci("failure", lane="image")
-    imaged.run()
-    image = imaged.docs["image"]
-    assert "ci-red" not in image["triggers"] and image["level"] == "full"  # a red without a known time inside the grace: the backport waits
-    imaged.fake.contents[".github/sca-backport.toml"] = imaged.fake.contents[".github/sca-backport.toml"].replace("grace_hours = 48", "grace_hours = 0")
-    imaged.run()
-    assert imaged.docs["image"]["triggers"] == ["ci-red"] and imaged.docs["image"]["level"] == "stopped"
-    imaged.publish_real()
-    assert imaged.marker("image").level == "stopped"
-    imaged.now += timedelta(days=7)
-    imaged.set_findings([imaged.os_vuln(), vuln("CVE-1", fixed="4.17.21")])
-    imaged.run()
-    image = imaged.docs["image"]
-    assert "restart-after" in image["triggers"] and image["level"] == "full" and image["level_transitions"][0]["cause"] == "restart-after"
+    tip = imaged.fake.refs[NAMES["image"]]
+    for days in (0, 7, 30):  # the red stands: no stop, no restart, no rebuild, whatever its age
+        imaged.now += timedelta(days=days)
+        imaged.set_findings([imaged.os_vuln(), vuln("CVE-1", fixed="4.17.21")])
+        calls = len(imaged.fake.calls)
+        imaged.run()
+        image = imaged.docs["image"]
+        assert image["triggers"] == [] and image["codes"] == ["skip: no-trigger"] and image["ci"]["state"] == "red" and image["ci"]["failed"] == [{"name": "ci"}]
+        assert [m for (m, _), t in list(zip(imaged.fake.calls, imaged.fake.tokens))[calls:] if m != "GET"] == [] and imaged.fake.refs[NAMES["image"]] == tip
 
 
 def test_7_two_runs_from_one_state_plan_the_same_writes_per_lane_and_a_rerun_of_the_artifact_writes_nothing(imaged):
@@ -120,7 +115,7 @@ def test_7_two_runs_from_one_state_plan_the_same_writes_per_lane_and_a_rerun_of_
 
 def test_8_base_moving_after_the_run_refuses_the_branch_write_and_the_next_run_rebuilds_both_lanes(imaged):
     both(imaged)
-    imaged.dev("4.17.21", "bump other", other="1.1.0")  # a new pick for the deps branch
+    imaged.dev("4.17.22", "bump lodash again")  # a new pick for the deps branch
     imaged.set_findings([imaged.os_vuln(), vuln("CVE-1", fixed="4.17.21")], age=timedelta(hours=1))
     imaged.run()
     start, tips = len(imaged.fake.calls), {l: imaged.fake.refs[NAMES[l]] for l in NAMES}
@@ -175,20 +170,18 @@ def test_a_held_pr_whose_marker_is_lost_is_marker_lost_and_its_body_is_left_alon
     assert "pr: marker-lost" in deps["codes"] and deps["planned_writes"] == [] and deps["pr"]["action"] == "none" and "failed" not in deps["codes"]
 
 
-def test_a_source_switch_to_the_own_scan_is_no_key_change_in_any_later_run_and_a_stopped_lane_still_reacts_to_red(imaged):
+def test_a_source_switch_to_the_own_scan_alone_fires_no_trigger_and_a_red_is_only_recorded(imaged):
     both(imaged)
-    keys = {l: imaged.marker(l).level_key for l in NAMES}
     stale = timedelta(days=3)
     for _ in range(2):  # the artifact is stale: the own scan, twice (the second run reads the marker the first one left)
         imaged.set_findings([imaged.os_vuln(), vuln("CVE-1", fixed="4.17.21")], age=stale)
         imaged.run()
-        assert all(d["level_transitions"] == [] and d["need"]["level_key"] == keys[l] for l, d in imaged.docs.items()), {l: d["codes"] for l, d in imaged.docs.items()}
+        assert all(d["triggers"] == [] and d["codes"] == ["skip: no-trigger"] for d in imaged.docs.values()), {l: d["codes"] for l, d in imaged.docs.items()}
         imaged.publish_real()
-        assert {l: imaged.marker(l).level_key for l in NAMES} == keys
     imaged.ci("failure", lane="image")
     imaged.set_findings([imaged.os_vuln(), vuln("CVE-1", fixed="4.17.21")], age=stale)
     imaged.run()
-    assert imaged.docs["image"]["level"] in ("stopped", "full") and "ci-red" in imaged.docs["image"]["triggers"]
+    assert imaged.docs["image"]["triggers"] == [] and imaged.docs["image"]["ci"]["state"] == "red"
 
 
 def test_a_failing_refresh_of_the_other_pr_is_a_code_and_not_a_failure_of_the_lane_that_wrote(imaged):

@@ -63,6 +63,7 @@ class FakeGitHub:
         self.prs: list[dict] = []
         self.labels: dict[int, list[str]] = {}
         self.check_runs: dict[str, list[dict]] = {}
+        self.jobs: dict[int, dict] = {}  # job (= check run) id -> its jobs API record, ``{"steps": [...]}``
         self.statuses: dict[str, list[dict]] = {}
         self.rulesets: list[dict] = []
         self.artifacts: list[dict] = []
@@ -248,6 +249,8 @@ class FakeGitHub:
             return reply([{"name": label} for label in self.labels[int(m[1])]])
         if method == "GET" and (m := re.fullmatch(r"commits/([0-9a-f]+)/check-runs", path)):
             return paged(self.check_runs.get(m[1], []), query, url, "check_runs")
+        if method == "GET" and (m := re.fullmatch(r"actions/jobs/(\d+)", path)):
+            return reply(self.jobs[int(m[1])]) if int(m[1]) in self.jobs else missing()
         if method == "GET" and (m := re.fullmatch(r"commits/([0-9a-f]+)/statuses", path)):
             return paged(self.statuses.get(m[1], []), query, url)
         if method == "GET" and path == "rulesets":

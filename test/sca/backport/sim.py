@@ -127,8 +127,8 @@ class Sim:
         self.origin.git("branch", "release-1.2")
         self.fake, self.registry, self.image_lane = FakeGitHub(REPO), FakeRegistry(NOW), image_lane
         self.fake.logins[APP] = BOT
-        self.registry.available["npm", "lodash"] = ["4.17.15", "4.17.21"]
-        self.registry.released["npm", "lodash", "4.17.21"] = NOW - timedelta(days=30)
+        self.registry.available["npm", "lodash"] = ["4.17.15", "4.17.21", "4.17.22"]
+        self.registry.released["npm", "lodash", "4.17.21"] = self.registry.released["npm", "lodash", "4.17.22"] = NOW - timedelta(days=30)
         self.registry.available["npm", "other"] = ["1.0.0", "1.1.0"]
         self.registry.released["npm", "other", "1.1.0"] = NOW - timedelta(days=30)
         self.registry.digests[ALPINE, "3.21"] = D1
@@ -228,7 +228,7 @@ class Sim:
     def args(self, **over) -> argparse.Namespace:
         out = self.tmp / f"out{self.runs}"
         base = {"repo": REPO, "lines": None, "force": False, "dev_branch": "development", "scan_workflow": "sca-scan.yml", "scan_artifact": "sca-report",
-                "scan_max_age_hours": 48, "ci_stale_hours": 24, "app_slug": "app", "policy": None, "line": "1.2", "output_dir": out, "dry_run": False,
+                "scan_max_age_hours": 48, "app_slug": "app", "policy": None, "line": "1.2", "output_dir": out, "dry_run": False,
                 "min_release_age_days": 3, "trivy_version": "v0.0.0", "clone_url": None, "cache_dir": None}
         return argparse.Namespace(**{**base, **over})
 

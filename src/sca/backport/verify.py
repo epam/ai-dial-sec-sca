@@ -524,7 +524,7 @@ def check_holds(g: Git, commits: Sequence[Commit], dev_sha: str, policy: Policy,
         paths = list(between(g, parse(sha, objects(g, [sha])[sha]).parents[0], sha)) if k == "pick" else [e.path for e in c.entries]
         deps = [p for p in paths if (live(p) if k == "pick" else files.is_dep(p))]
         judged = [p for p in paths if live(p) or not files.is_dep(p)] if k == "pick" else paths
-        if hold := hygiene.judge(g, sha, judged, majors.diff(g, sha, deps, poms), sources, age):
+        if hold := hygiene.judge(g, sha, judged, majors.diff(g, sha, deps, poms, base), sources, age):
             raise Refusal(k, f"{c.sha}: the producer holds {sha} (hold: {hold.code} {list(hold.detail)})")
 
 

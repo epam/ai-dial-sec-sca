@@ -206,7 +206,7 @@ def run_world(w: World) -> None:
     sim.fake.run_artifacts[7][0]["files"]["report.json"] = json.dumps(shuffled(report, w.rng))
     sim.run()  # the same inputs with the keys of the report in another order: the same hashes and the same bytes
     for lane, again in sim.docs.items():
-        assert (again["need"]["hash"], again["need"]["level_key"]) == (docs[lane]["need"]["hash"], docs[lane]["need"]["level_key"])
+        assert again["need"]["hash"] == docs[lane]["need"]["hash"]
         assert (sim.root / lane / "backport.json").read_bytes() == first[lane]
     sim.fake.run_artifacts[7][0]["files"]["report.json"] = json.dumps(report)
     if any(d["pr"]["action"] in ("created", "updated") for d in docs.values()):  # a second round on top of the published branches

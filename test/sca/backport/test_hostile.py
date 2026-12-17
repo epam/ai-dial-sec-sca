@@ -17,6 +17,7 @@ from fakes import FakeGitHub, FakeRegistry
 from sim import Sim
 from worlds import NOW
 
+from sca.backport.findings import Record
 from sca.backport import cli, findings, gitrepo, image, job, picks, reconcile, state
 from sca.backport import registry as registry_module
 from sca.backport.ghapi import GitHub, GitHubError, Response
@@ -142,7 +143,7 @@ class Line:
     def dev(self, message, files, author=None):
         return self.repo.commit(message, files, author=author)
 
-    def run(self, registry=None, records=()):
+    def run(self, registry=None, records=(Record("CVE-1", "lodash", "lang", "HIGH", False, True, "0"),)):  # every change of lodash closes an id
         return picks.run(Git(self.repo.path), "release", "main", Poms(registry or FakeRegistry(NOW)), list(records), age=None)
 
 
@@ -362,8 +363,7 @@ def test_binary_files_in_a_candidate_and_a_binary_manifest_are_defined(git_repo)
 
 # GitHub data -------------------------------------------------------------------------------------------------------------------------------
 
-MARKER = {"v": 3, "lane": "deps", "hash": "a" * 64, "level_key": "b" * 64, "key_parts": {"base_sha": "1" * 64, "fixable_ids": "2" * 64}, "base_sha": "c" * 40,
-          "findings_source": "artifact", "level": "full", "level_since": "2026-12-14", "codes": [], "leftovers": [], "leftovers_more": 0, "fixable_ids": ["CVE-1"], "held": []}
+MARKER = {"v": 4, "lane": "deps", "hash": "a" * 64, "base_sha": "c" * 40, "findings_source": "artifact", "codes": [], "leftovers": [], "leftovers_more": 0, "fixable_ids": ["CVE-1"], "held": []}
 
 
 def body(marker) -> str:
@@ -378,16 +378,15 @@ def marker_cases():
     yield "in-a-code-fence", f"```\n<!-- sca-backport: {good} -->\n```", False
     yield "truncated-json", f"x\n<!-- sca-backport: {good[:-20]} -->", False
     yield "truncated-comment", f"x\n<!-- sca-backport: {good}", False
-    yield "two-markers-last-wins-or-none", f"<!-- sca-backport: {json.dumps({**MARKER, 'level': 'stopped'})} -->\n<!-- sca-backport: {good} -->", True
+    yield "two-markers-last-wins-or-none", f"<!-- sca-backport: {json.dumps({**MARKER, 'hash': 'd' * 64})} -->\n<!-- sca-backport: {good} -->", True
     yield "wrong-version", body({**MARKER, "v": 1}), False
     yield "old-version-2", body({**MARKER, "v": 2}), False
+    yield "old-version-3", body({**MARKER, "v": 3}), False
     yield "version-is-true", body({**MARKER, "v": True}), False
-    yield "level-out-of-range", body({**MARKER, "level": "closing-only"}), False
-    yield "level-is-bool", body({**MARKER, "level": False}), False
+    yield "level-field-is-gone", body({**MARKER, "level": "full"}), False
     yield "lane-unknown", body({**MARKER, "lane": "both"}), False
-    yield "level-since-bad", body({**MARKER, "level_since": "2026-13-45"}), False
-    yield "key-parts-short", body({**MARKER, "key_parts": {"base_sha": "1" * 12, "fixable_ids": "2" * 12}}), False
-    yield "image-with-held", body({**MARKER, "lane": "image", "key_parts": {**MARKER["key_parts"], "base_digests": "3" * 64}}), False
+    yield "key-parts-are-gone", body({**MARKER, "key_parts": {"base_sha": "1" * 64, "fixable_ids": "2" * 64}}), False
+    yield "image-with-held", body({**MARKER, "lane": "image"}), False
     yield "extra-key", body({**MARKER, "extra": 1}), False
     yield "missing-key", body({k: v for k, v in MARKER.items() if k != "held"}), False
     yield "hash-not-hex", body({**MARKER, "hash": "z" * 64}), False
@@ -402,7 +401,7 @@ def marker_cases():
     yield "oversize-codes", body({**MARKER, "codes": ["noop"] * 100000}), False
     yield "deep-json", f"x\n<!-- sca-backport: {'[' * 100000} -->", False
     yield "json-null-and-list", "x\n<!-- sca-backport: null -->", False
-    yield "nan", f"x\n<!-- sca-backport: {good[:-1]}, \"level\": NaN}} -->", False
+    yield "nan", f"x\n<!-- sca-backport: {good[:-1]}, \"hash\": NaN}} -->", False
     yield "empty-and-none-body", "", False
     yield "whitespace-around", f"x\n\n<!-- sca-backport: {good} -->\n\n   \n", True
 

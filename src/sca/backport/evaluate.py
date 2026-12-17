@@ -6,11 +6,11 @@ from __future__ import annotations
 import base64
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
-from . import candidates, ci, image, levels, need, state, window
+from . import candidates, ci, image, need, state, window
 from .files import NPM_LOCKS, matches
 from .findings import Findings, LineFindings
 from .ghapi import GitHub, GitHubError
@@ -34,7 +34,6 @@ class Run:
     dev_branch: str
     dev_sha: str
     now: datetime
-    ci_stale: timedelta
     requested: tuple[str, ...] | None = None  # the ``lines`` input
     force: bool = False
     app_slug: str | None = None  # the App bot identity ``<app-slug>[bot]`` of the fixer's own commits
@@ -51,13 +50,11 @@ class Result:
     lane: str
     code: str | None = None  # the code of the step that ended the evaluation; None: the lane is due
     effect: str = NONE
-    codes: list[str] = field(default_factory=list)  # the code and the line codes set on the way (``ci: stale``, ``ci: red-grace``)
+    codes: list[str] = field(default_factory=list)  # the code and the line codes set on the way (``line: human-commit``)
     triggers: list[str] = field(default_factory=list)
     priority: str | None = None
     findings_source: str | None = None
     need: dict[str, Any] | None = None
-    level_key: str | None = None
-    key_parts: dict[str, str] | None = None  # the sha256 of each part of ``level_key`` (the marker keeps them)
     ci: dict[str, Any] | None = None
     pr: int | None = None
     base_sha: str | None = None  # the tip of ``release-X.Y`` the evaluation used
@@ -131,7 +128,7 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
 def evaluate_lane(sh: Shared, lane: str, pr: state.Pr | None, result: Result, line_tags: list[str]) -> Result:
     """Steps 3 to 9 of one lane, which read its PR (``pr``: the newest of its branch) and its marker."""
     run, line, base_sha, found = sh.run, sh.line, sh.base_sha, sh.found
-    policy, today, demotion = run.policy, run.now.date(), run.policy.demotion[lane]
+    policy, today = run.policy, run.now.date()
     open_pr = pr if pr and pr.state == "open" else None
     result.base_sha, result.findings_source = base_sha, sh.source
     # 3 hold, 4 marker
@@ -158,36 +155,22 @@ def evaluate_lane(sh: Shared, lane: str, pr: state.Pr | None, result: Result, li
     if found:
         result.priority = need.priority(found.records, lane)
         cands = sh.cands if lane == "deps" else None
-        result.need = need.need(lane, base_sha, sh.digests, fixable, cands.eligible if cands else (), policy.hashed(line, lane))
-        result.key_parts = need.key_parts(need.key_values(lane, base_sha, sh.digests, fixable))
-        if sh.source == "own-scan" and marker:  # an own-scan id set is no evidence of a change: the ids part stays the marker's
-            result.key_parts["fixable_ids"] = marker.key_parts["fixable_ids"]
-        result.level_key = need.level_key(result.key_parts)
+        result.need = need.need(lane, base_sha, sh.digests, fixable, cands.eligible if cands else (), policy.hashed(line))
     on_branch: set[str] = set()
-    ci_red, human = False, False
+    human = False
     if open_pr:
         name = state.BRANCH.format(lane=lane, line=line)
         branch = state.branch_commits(run.gh, run.repo, base_sha, name)
         on_branch = candidates.named([c["commit"]["message"] for c in branch])
-        names = ci.counted(run.gh, run.repo, f"release-{line}", demotion.checks)
-        head = ci.read(run.gh, run.repo, names, open_pr.head_sha, run.now, run.ci_stale)
-        base = ci.read(run.gh, run.repo, names, base_sha, run.now, run.ci_stale)
-        result.ci = {"state": head.state, "head_sha": head.sha, "base_state": base.state}
-        if head.state == ci.STALE:
-            result.codes.append("ci: stale")
-        if base.state == ci.RED:
-            result.codes.append("line: base-red")
+        names = ci.required(run.gh, run.repo, f"release-{line}")  # the CI of the PR head and of Base is recorded only (RD18)
+        head, base = ci.read(run.gh, run.repo, names, open_pr.head_sha), ci.read(run.gh, run.repo, names, base_sha)
+        result.ci = {"state": head.state, "head_sha": head.sha, "base_state": base.state, "failed": list(head.failed)}
         human = not all(state.is_own(c, run.app_slug) for c in branch)
         if human:
             result.codes.append("line: human-commit")
-        if head.state == ci.RED and base.state != ci.RED and marker.level != levels.STOPPED and not human and result.level_key == marker.level_key:
-            ci_red = head.red_for(run.now, timedelta(hours=demotion.grace_hours))
-            if not ci_red:
-                result.codes.append("ci: red-grace")
     # a closing candidate needs package data (clone): by paths, any eligible one not on the branch; a cap leaves it open
     new_candidate = bool(fixable) and (cands.capped or bool(set(cands.eligible) - on_branch)) if found and lane == "deps" else False
-    result.triggers = need.triggers(lane, fixable, marker, base_sha, today, new_candidate=new_candidate, force=run.force, ci_red=ci_red,
-                                    restart_after_days=demotion.restart_after_days, baseline=baseline, digest_stale=image.stale(sh.pins, sh.digests), blocked=human)
+    result.triggers = need.triggers(lane, fixable, marker, base_sha, today, new_candidate=new_candidate, force=run.force, baseline=baseline, digest_stale=image.stale(sh.pins, sh.digests), blocked=human)
     # 7 schedule
     immediate = set(result.triggers) & set(need.IMMEDIATE)
     if found is None:

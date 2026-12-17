@@ -8,12 +8,8 @@
     "v",
     "lane",
     "hash",
-    "level_key",
-    "key_parts",
     "base_sha",
     "findings_source",
-    "level",
-    "level_since",
     "codes",
     "leftovers",
     "leftovers_more",
@@ -21,7 +17,7 @@
   ],
   "properties": {
     "v": {
-      "const": 3
+      "const": 4
     },
     "lane": {
       "enum": [
@@ -33,24 +29,6 @@
       "type": "string",
       "pattern": "^[0-9a-f]{64}$(?!\\n)"
     },
-    "level_key": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{64}$(?!\\n)"
-    },
-    "key_parts": {
-      "type": "object",
-      "propertyNames": {
-        "enum": [
-          "base_sha",
-          "base_digests",
-          "fixable_ids"
-        ]
-      },
-      "additionalProperties": {
-        "type": "string",
-        "pattern": "^[0-9a-f]{64}$(?!\\n)"
-      }
-    },
     "base_sha": {
       "type": "string",
       "pattern": "^[0-9a-f]{40}$(?!\\n)"
@@ -58,16 +36,6 @@
     "findings_source": {
       "type": "string",
       "pattern": "^(artifact(:[0-9]+)?|own-scan)$(?!\\n)"
-    },
-    "level": {
-      "enum": [
-        "full",
-        "stopped"
-      ]
-    },
-    "level_since": {
-      "type": "string",
-      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$(?!\\n)"
     },
     "codes": {
       "type": "array",
@@ -85,6 +53,7 @@
               "hold: new-source",
               "hold: unsupported-lock",
               "hold: pm-config",
+              "hold: removes-dependency",
               "skip: lock",
               "skip: conflict",
               "revert: solver",
@@ -112,12 +81,10 @@
               "unpredicted: time-budget",
               "picked: full",
               "picked: part",
+              "picked: prerequisite",
               "skip: already-present",
               "skip: empty",
-              "ci: stale",
-              "ci: red-grace",
-              "ci: red-final",
-              "line: base-red",
+              "skip: no-closure",
               "line: base-moved",
               "line: no-branch",
               "line: outside-window",
@@ -172,6 +139,7 @@
               "hold: new-source",
               "hold: unsupported-lock",
               "hold: pm-config",
+              "hold: removes-dependency",
               "skip: lock",
               "skip: conflict",
               "revert: solver",

@@ -29,9 +29,6 @@ inputs:
   scan-max-age-hours:
     description: Age of the scan artifact after which the own scan is used
     default: "48"
-  ci-stale-hours:
-    description: Age after which a CI result counts as stale
-    default: "24"
   min-release-age-days:
     description: Minimum age of a released version for a bump (run)
     default: "3"
@@ -258,14 +255,13 @@ runs:
         SCAN_WORKFLOW: ${{ inputs.scan-workflow }}
         SCAN_ARTIFACT: ${{ inputs.scan-artifact }}
         SCAN_MAX_AGE_HOURS: ${{ inputs.scan-max-age-hours }}
-        CI_STALE_HOURS: ${{ inputs.ci-stale-hours }}
         APP_SLUG: ${{ inputs.app-slug }}
         OUT: ${{ inputs.output-dir }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         # -P keeps the checked-out workspace off sys.path: it must not shadow the engine
         args=(--output-dir "$OUT" --dev-branch "$DEV_BRANCH" --scan-workflow "$SCAN_WORKFLOW" --scan-artifact "$SCAN_ARTIFACT"
-              --scan-max-age-hours "$SCAN_MAX_AGE_HOURS" --ci-stale-hours "$CI_STALE_HOURS")
+              --scan-max-age-hours "$SCAN_MAX_AGE_HOURS")
         if [ "$FORCE" = true ]; then
           args+=(--force)
         fi
@@ -300,7 +296,6 @@ runs:
         SCAN_WORKFLOW: ${{ inputs.scan-workflow }}
         SCAN_ARTIFACT: ${{ inputs.scan-artifact }}
         SCAN_MAX_AGE_HOURS: ${{ inputs.scan-max-age-hours }}
-        CI_STALE_HOURS: ${{ inputs.ci-stale-hours }}
         MIN_RELEASE_AGE_DAYS: ${{ inputs.min-release-age-days }}
         TRIVY_VERSION: ${{ inputs.trivy-version }}
         APP_SLUG: ${{ inputs.app-slug }}
@@ -308,7 +303,7 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: |
         args=(--line "$LINE" --cache-dir "$CACHE_DIR" --output-dir "$OUT" --dev-branch "$DEV_BRANCH" --scan-workflow "$SCAN_WORKFLOW" --scan-artifact "$SCAN_ARTIFACT"
-              --scan-max-age-hours "$SCAN_MAX_AGE_HOURS" --ci-stale-hours "$CI_STALE_HOURS" --min-release-age-days "$MIN_RELEASE_AGE_DAYS")
+              --scan-max-age-hours "$SCAN_MAX_AGE_HOURS" --min-release-age-days "$MIN_RELEASE_AGE_DAYS")
         if [ "$DRY_RUN" = true ]; then
           args+=(--dry-run)
         fi

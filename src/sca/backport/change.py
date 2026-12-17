@@ -34,6 +34,7 @@ def changed(pkg: str, old: set[str], new: set[str], note: str = "") -> Change:
 class Diff:
     changes: list[Change] = field(default_factory=list)
     added: list[str] = field(default_factory=list)  # new direct packages
+    removed: list[str] = field(default_factory=list)  # direct packages declared at Base that the commit leaves undeclared in that manifest (5.5 rule 7)
 
     def held(self) -> list[Change]:
         return [c for c in self.changes if c.major]

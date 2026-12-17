@@ -355,7 +355,7 @@ def test_a_stale_lease_is_a_write_conflict_and_another_graphql_error_is_failed(s
     w = stand.w
     stand.publish()
     w.publish_real()  # the Sim's origin learns the published branch
-    w.dev("4.17.21", "bump other", other="1.1.0")
+    w.dev("4.17.22", "bump lodash again")
     stand.doc = w.run()
     assert stand.doc["branch"]["action"] in ("updated", "rebuilt")
     graphql = w.fake.graphql
@@ -577,7 +577,7 @@ def test_an_open_pr_labelled_hold_gets_no_branch_write_whatever_the_plan_says(tm
     w = Sim(tmp_path)
     w.dev("4.17.21")
     w.publish_real(w.run())
-    w.dev("4.17.21", "bump other", other="1.1.0")
+    w.dev("4.17.22", "bump lodash again")
     doc = w.run()
     assert {x["op"] for x in doc["planned_writes"]} == {"update-branch", "update-pr"}
     w.fake.set_labels(1, [*w.fake.issue_labels(1), state.HOLD])

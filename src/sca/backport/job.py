@@ -1,5 +1,5 @@
-"""``sca backport run`` (4): evaluate the two lanes of the line, clone once, then per lane (deps, then image, each on its own tree from Base) the level
-of its PR, the lane, the verification and the prediction, the accounting, the reconcile with its branch and PR, and the output in a directory of
+"""``sca backport run`` (4): evaluate the two lanes of the line, clone once, then per lane (deps, then image, each on its own tree from Base) the lane,
+the verification and the prediction, the accounting, the reconcile with its branch and PR, and the output in a directory of
 the lane: ``backport.json``, ``pr-body.md`` and ``stack.bundle`` (RK6). Nothing is written to GitHub: ``publish`` does that, and not at all when
 the result is a dry run. A failure of one lane leaves the other written (N.2)."""
 
@@ -17,7 +17,7 @@ from typing import Any
 
 from sca.rules import norm
 
-from . import account, bumps, evaluate, hygiene, image, levels, ownscan, picks, predict, reconcile, render, resolve, result, state
+from . import account, bumps, evaluate, hygiene, image, ownscan, picks, predict, reconcile, render, resolve, result, state
 from .ghapi import GitHub, GitHubError
 from .gitrepo import Git
 from .gradle import Poms
@@ -93,13 +93,10 @@ def skeleton(j: Job, lane: str, ev: evaluate.Result | None, *, codes=(), note: s
     zero = "0" * 64
     base = {"lane": lane, "repo": j.repo, "line": j.line, "dev_branch": j.run.dev_branch, "base": (ev and ev.base_sha) or "", "dev": j.run.dev_sha,
             "triggers": ev.triggers if ev else [], "priority": (ev and ev.priority) or "routine",
-            "need": {"hash": zero, "level_key": (ev and ev.level_key) or zero, "key_parts": (ev and ev.key_parts) or dict.fromkeys(state.KEY_PARTS[lane], zero), "fixable_ids": []}
-                    | ((ev and ev.need) or {}),
-            "level": levels.FULL, "level_since": j.run.now.date().isoformat(), "source": (ev and ev.findings_source) or "artifact", "stack": [], "lane_doc": empty_lane(lane),
+            "need": {"hash": zero, "fixable_ids": []} | ((ev and ev.need) or {}), "source": (ev and ev.findings_source) or "artifact", "stack": [], "lane_doc": empty_lane(lane),
             "acct_leftovers": [], "ci": ev.ci if ev else None, "codes": list(ev.codes if ev else []) + list(codes),
             "branch": {"name": state.BRANCH.format(lane=lane, line=j.line), "action": "noop", "prev_sha": None, "head_sha": None},
-            "pr": {"number": None, "url": None, "action": "none", "label": None, "sibling": None}, "skipped": [], "dry_run": j.dry_run or j.run.policy.dry_run,
-            "writes": [], "transitions": []}
+            "pr": {"number": None, "url": None, "action": "none", "label": None, "sibling": None}, "skipped": [], "dry_run": j.dry_run or j.run.policy.dry_run, "writes": []}
     if lane == "deps":
         base["deps"] = {"held": [], "lockfiles": [], "prediction": {"scanner": "unavailable: lane not run", "before_ids": [], "after_ids": []}, "closure": [],
                         "resolution": over.pop("resolution", [])}
@@ -144,8 +141,7 @@ def lane_plan(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
         pr = state.newest_pr(j.gh, j.repo, j.line, lane)
         if pr.marker is None:  # a held PR whose marker is missing or invalid: its body is left as it is
             return skeleton(j, lane, ev, codes=["pr: marker-lost"]), None
-        return frozen(t, ev, run.findings.line(j.line) or run.own.get(j.line), pr, pr, pr.marker, "held", priority=None, source=found_source(ev, run),
-                      level=pr.marker.level, since=pr.marker.level_since)
+        return frozen(t, ev, run.findings.line(j.line) or run.own.get(j.line), pr, pr, pr.marker, "held", priority=None, source=found_source(ev, run))
     if ev.effect != evaluate.RUN:
         pr = state.newest_pr(j.gh, j.repo, j.line, lane) if ev.effect == evaluate.CLOSE_PR else None
         if pr and pr.state == "open":  # the only close the backport does (10.3)
@@ -166,11 +162,6 @@ def sibling(t: Tools, lane: str) -> int | None:
     return pr.number if pr and pr.state == "open" else None
 
 
-def final(level: str, cause: str | None, ev: evaluate.Result) -> list[str]:
-    """``ci: red-final`` while a ``stopped`` PR is not green (a solver stop counts as red); a stopped PR whose CI turned green keeps its level and shows no such code (8)."""
-    return ["ci: red-final"] if level == levels.STOPPED and (cause == "solver" or not (ev.ci and ev.ci["state"] == "green")) else []
-
-
 def build(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
     j, run, lane = t.j, t.run, ev.lane
     gh, repo, line, policy = j.gh, j.repo, j.line, run.policy
@@ -187,25 +178,16 @@ def build(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
         tip = None
     commits = state.branch_commits(gh, repo, base_sha, name) if tip else []
     human = "line: human-commit" in ev.codes or (pr is None and any(not state.is_own(c, run.app_slug) for c in commits))
-    level, cause = levels.start(marker, ev.triggers, key_changed=bool(marker) and marker.level_key != ev.level_key, blocked=human)
-    moves = levels.transition(lane, marker, level, cause, ev.ci and ev.ci["state"], levels.changed_parts(marker, ev.key_parts) if marker and cause == "key-changed" else [])
-    today = run.now.date().isoformat()
-    since = marker.level_since if marker and level == marker.level else today
     priority, source = ev.priority or "routine", found_source(ev, run)
-    if human or level == levels.STOPPED:
-        return frozen(t, ev, found, pr, open_pr, marker, "blocked" if human else "stopped", priority=priority, source=source, commits=commits, moves=moves,
-                      level=level, since=since, cause=cause)
+    if human:
+        return frozen(t, ev, found, pr, open_pr, marker, "blocked", priority=priority, source=source, commits=commits)
     g, records = t.tree(), list(found.records)
     g("checkout", "-q", "-B", picks.BRANCH, base_sha)
     g("reset", "-q", "--hard")
     if lane == "deps":
         built = build_deps(t, ev, g, records)
-        if built.stack and built.stack.unsolved:  # the solver check failed with no lock-only pick left to revert (5.4): a red deps PR in this run, no grace
-            if marker:
-                moves += levels.transition(lane, marker, levels.STOPPED, "solver", ev.ci and ev.ci["state"], [])
-                return frozen(t, ev, found, pr, open_pr, marker, "stopped", priority=priority, source=source, commits=commits, moves=moves, level=levels.STOPPED,
-                              since=today, cause="solver")
-            built = unapplied(built)  # no PR: none is created, the lane is ``skip: lock`` and its ids ``not-applied``
+        if built.stack and built.stack.unsolved:  # the solver check failed with no lock-only pick left to revert (5.4): nothing is delivered, an open PR is left as is
+            built = unapplied(built)  # the lane is ``skip: lock`` and its ids ``not-applied``
     else:
         built = build_image(t, ev, g, records, found, base_sha)
     head = g("rev-parse", "HEAD")
@@ -223,7 +205,7 @@ def build(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
     verdict = reconcile.decide(stack_ids, pr, tip, commits, base_sha, run.app_slug)
     if stack_ids:
         g.raw("bundle", "create", str(j.output / lane / BUNDLE), f"{base_sha}..{picks.BRANCH}")
-    codes = [*ev.codes, *(built.stack.line_codes if built.stack else ()), *final(level, cause, ev), *(["skip: lock"] if built.failed else ()), *(verdict.code and [verdict.code] or ()),
+    codes = [*ev.codes, *(built.stack.line_codes if built.stack else ()), *(["skip: lock"] if built.failed else ()), *(verdict.code and [verdict.code] or ()),
              *(p.code for p in (built.stack.picks if built.stack else ())), *(b.code for b in built.bumps.bumps if b.code), *acct.leftovers.values()]
     labelled = label(priority)
     updated = pr and verdict.pr == "updated"
@@ -240,10 +222,10 @@ def build(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
              "resolution": t.gradle.runs if t.gradle else []} if lane == "deps" else None
     doc = result.document(
         lane=lane, repo=repo, line=line, dev_branch=run.dev_branch, base=base_sha, dev=dev_sha, triggers=ev.triggers, priority=priority,
-        need={**ev.need, "level_key": ev.level_key, "key_parts": ev.key_parts}, level=level, level_since=since, source=source, stack=stack_ids,
+        need=ev.need, source=source, stack=stack_ids,
         lane_doc=result.deps_lane(g, built.stack, built.bumps, acct) if lane == "deps" else result.image_lane(built.lane, acct), acct_leftovers=result.leftovers(acct, records),
         ci=ev.ci, codes=[*codes, *(["dry-run"] if j.dry_run or policy.dry_run else [])], branch=branch, pr=info,
-        skipped=result.skipped_inputs(g, built.stack, built.bumps, base_sha, dev_sha), dry_run=j.dry_run or policy.dry_run, writes=writes, transitions=moves, deps=extra)
+        skipped=result.skipped_inputs(g, built.stack, built.bumps, base_sha, dev_sha), dry_run=j.dry_run or policy.dry_run, writes=writes, deps=extra)
     return doc, render.body(doc) if verdict.pr in ("created", "updated") else None
 
 
@@ -304,11 +286,9 @@ def found_source(ev: evaluate.Result, run: evaluate.Run) -> str:
     return "own-scan" if ev.findings_source == "own-scan" else f"artifact:{run.findings.run_id}" if run.findings.run_id else "artifact"
 
 
-def frozen(t: Tools, ev: evaluate.Result, found, pr, open_pr, marker, mode: str, *, priority: str | None, source: str, level: str, since: str,
-           commits=(), moves=(), cause: str | None = None) -> tuple[dict, str | None]:
-    """The branch is not rewritten: ``blocked`` (a commit of another author, 10.2), ``stopped`` (level ``stopped``, 8) or ``held`` (the label). The PR
-    keeps its Security fixes; the Leftovers and the marker are refreshed. ``blocked`` and ``held`` keep the marker's hash, level and its day,
-    level_key, fixable_ids, base_sha, held; ``stopped`` keeps ``held``. The ids are accounted again: those the marker's fixable ids delivered are closed
+def frozen(t: Tools, ev: evaluate.Result, found, pr, open_pr, marker, mode: str, *, priority: str | None, source: str, commits=()) -> tuple[dict, str | None]:
+    """The branch is not rewritten: ``blocked`` (a commit of another author, 10.2) or ``held`` (the label). The PR keeps its Security fixes; the
+    Leftovers and the marker are refreshed, the marker keeps its hash, fixable_ids, base_sha and held. The ids are accounted again: those the marker's fixable ids delivered are closed
     (not new, not leftovers), the others get their reasons, ``blocked`` only the ids that neither the marker's fixable ids nor its leftovers know."""
     j, lane = t.j, ev.lane
     records = list(found.records) if found else []
@@ -323,7 +303,7 @@ def frozen(t: Tools, ev: evaluate.Result, found, pr, open_pr, marker, mode: str,
             if acct.leftovers.get(i) in ("no-direct-path", "image-unfixed"):
                 acct.leftovers[i] = reason
     on_pr = open_pr is not None
-    codes = [*ev.codes, *final(level, cause, ev), *acct.leftovers.values(), *(["line: human-commit"] if mode == "blocked" and "line: human-commit" not in ev.codes else []),
+    codes = [*ev.codes, *acct.leftovers.values(), *(["line: human-commit"] if mode == "blocked" and "line: human-commit" not in ev.codes else []),
              *(["line: held"] if mode == "held" and "line: held" not in ev.codes else [])]
     label_ = label(priority) if priority else None
     info = ({"number": pr.number, "url": pr.url or None, "action": "updated", "label": label_, "sibling": sibling(t, lane)} if on_pr
@@ -333,12 +313,10 @@ def frozen(t: Tools, ev: evaluate.Result, found, pr, open_pr, marker, mode: str,
     zero = "0" * 64
     deps = {"held": list(marker.held) if marker else [], "lockfiles": [], "prediction": {"scanner": "unavailable: lane not run", "before_ids": [], "after_ids": []},
             "closure": [], "resolution": []}
-    doc = skeleton(j, lane, ev, codes=codes, level=level, level_since=since, source=source, priority=priority or "routine",
+    doc = skeleton(j, lane, ev, codes=codes, source=source, priority=priority or "routine",
                    stack=reconcile.on_branch(commits) if mode != "held" else [], acct_leftovers=result.leftovers(acct, records), branch=branch, pr=info,
-                   transitions=list(moves),
-                   need={**({"hash": marker.hash, "fixable_ids": list(marker.fixable_ids)} if marker else {"hash": zero, "fixable_ids": []}), **(ev.need or {}),
-                         "level_key": ev.level_key or zero, "key_parts": ev.key_parts or dict.fromkeys(state.KEY_PARTS[lane], zero)},
+                   need={**({"hash": marker.hash, "fixable_ids": list(marker.fixable_ids)} if marker else {"hash": zero, "fixable_ids": []}), **(ev.need or {})},
                    writes=[{"op": "update-pr", "number": pr.number, "labels": [label_] if label_ else []}] if on_pr else [], **({"deps": deps} if lane == "deps" else {}))
     if not on_pr:
         return doc, None
-    return doc, render.patch(pr.body, doc, marker, render.KEEP if mode != "stopped" else ("held",))
+    return doc, render.patch(pr.body, doc, marker)

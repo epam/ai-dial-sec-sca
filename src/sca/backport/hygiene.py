@@ -1,5 +1,5 @@
 """The holds of a pick or a bump (5.1, 5.3, 5.5): ``pm-config``, ``wrapper``, ``unsupported-lock``, ``major``, ``new-source``
-(manifest lines and lockfile entries), ``new-direct-dep``, ``build-logic`` and ``min-age`` (registry age of what a commit
+(manifest lines and lockfile entries), ``new-direct-dep``, ``removes-dependency``, ``build-logic`` and ``min-age`` (registry age of what a commit
 introduces); and the ``new-id`` rounds (rule 2) around a stack of commits."""
 
 from __future__ import annotations
@@ -233,9 +233,10 @@ LOCKS = ("package-lock.json", "npm-shrinkwrap.json", "poetry.lock", "uv.lock")
 DEFAULT_HOSTS = ("default", "registry.npmjs.org", "pypi.org", "files.pythonhosted.org")  # the registries whose release time is known
 
 
-def introduced(g: Git, sha: str, paths: list[str], changes: Diff) -> set[tuple[str, str, str]]:
+def introduced(g: Git, sha: str, paths: list[str], changes: Diff, any_host: bool = False) -> set[tuple[str, str, str]]:
     """The ``(ecosystem, package, version)`` that commit ``sha`` newly introduces: lockfile entries from a registry that its first parent
-    lacks, and the new lowest version of a changed manifest or Gradle declaration the lock does not cover. Ecosystems: npm, pypi, maven."""
+    lacks (``any_host``: from any host, as closure is decided by the version alone), and the new lowest version of a changed manifest or Gradle
+    declaration the lock does not cover. Ecosystems: npm, pypi, maven."""
     parent, out, locked, kinds = f"{sha}^1", set(), set(), {}
     for path in (p for p in paths if matches(p, LOCKS)):
         try:
@@ -246,7 +247,7 @@ def introduced(g: Git, sha: str, paths: list[str], changes: Diff) -> set[tuple[s
         for e in head.entries:
             if e.key not in known and e.version:
                 locked.add(norm(e.name))  # the lock decides this package, whatever its host
-                if e.host in DEFAULT_HOSTS:
+                if any_host or e.host in DEFAULT_HOSTS:
                     out.add(("npm" if head.fmt == NPM else "pypi", e.name, e.version))
     for path in (p for p in paths if matches(p, MANIFESTS)):
         kinds.update({name: "npm" if posixpath.basename(path) == "package.json" else "pypi" for name in specs(path, g.show(sha, path))})
@@ -276,15 +277,15 @@ def too_young(introduces: set[tuple[str, str, str]], age: Age) -> Hold | None:
     return Hold("min-age", tuple(found), until.isoformat() if until else "") if found else None
 
 
-def commit_packages(g: Git, sha: str, poms) -> set[tuple[str, str]]:
+def commit_packages(g: Git, sha: str, poms, any_host: bool = False) -> set[tuple[str, str]]:
     """The ``(normalized package, version)`` that a commit of the stack introduces (the lock diff and the changed declarations)."""
     files = [p for p in g.lines("diff", "--name-only", "--no-renames", f"{sha}^1", sha) if is_dep(p)]
-    return {(norm(name), version) for _, name, version in introduced(g, sha, files, declared_diff(g, sha, files, poms))}
+    return {(norm(name), version) for _, name, version in introduced(g, sha, files, declared_diff(g, sha, files, poms), any_host)}
 
 
 def judge(g: Git, sha: str, files: list[str], diff: Diff, sources: tuple[str, str, tuple[str, ...]] | None = None, age: Age | None = None) -> Hold | None:
     """The hold of commit ``sha`` (all its changed paths in ``files``), or None. First match wins: pm-config,
-    wrapper, unsupported-lock, major, new-source, new-direct-dep, build-logic, min-age. ``sources`` = (Base, Dev, ``allowed_registries``)
+    wrapper, unsupported-lock, major, new-source, new-direct-dep, removes-dependency, build-logic, min-age. ``sources`` = (Base, Dev, ``allowed_registries``)
     turns on the lockfile entries of ``new-source``, ``age`` the ``min-age`` check (registry calls come last)."""
     parent = f"{sha}^1"
     if found := pm_config_changed(g, sha, files):
@@ -302,6 +303,8 @@ def judge(g: Git, sha: str, files: list[str], diff: Diff, sources: tuple[str, st
         return hold
     if diff.added:
         return Hold("new-direct-dep", tuple(diff.added))
+    if diff.removed:
+        return Hold("removes-dependency", tuple(diff.removed))
     tree = {p: g.show(parent, p) for p in g.lines("ls-tree", "-r", "--name-only", parent) if matches(p, GRADLE_FILES)} if "gradle.properties" in map(posixpath.basename, paths) else {}
     if bad := [p for p in paths if not package_ok(p, g.show(parent, p), g.show(sha, p), tree)]:
         return Hold("build-logic", tuple(bad))
