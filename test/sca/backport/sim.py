@@ -86,8 +86,8 @@ def package(version: str, other: str = "1.0.0") -> dict:
 
 def locked(version: str, other: str = "1.0.0") -> dict:
     """The npm lockfile of ``package``: closure is by resolved versions (RD16), so the lines of the sim have one; ``.tool-versions`` names npm."""
-    entry = lambda name, v: {f"node_modules/{name}": {"version": v, "resolved": f"https://registry.npmjs.org/{name}/-/{name}-{v}.tgz", "integrity": f"sha512-{name}{v}"}}
-    packages = {"": {"name": "app"}, **entry("lodash", version), **entry("other", other)}
+    entry = lambda name, v, **extra: {f"node_modules/{name}": {"version": v, "resolved": f"https://registry.npmjs.org/{name}/-/{name}-{v}.tgz", "integrity": f"sha512-{name}{v}", **extra}}
+    packages = {"": {"name": "app"}, **entry("lodash", version, dependencies={"other": "^1.0.0"}), **entry("other", other)}  # lodash depends on other: a path for the closing candidates
     return {"package-lock.json": json.dumps({"name": "app", "lockfileVersion": 3, "packages": packages}, indent=2) + "\n", ".tool-versions": "npm 10.9.2\n"}
 
 

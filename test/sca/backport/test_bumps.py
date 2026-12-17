@@ -2,6 +2,7 @@
 
 import json
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 from fakes import FakeRegistry
@@ -10,7 +11,7 @@ from test_picks import Line
 from test_picks_locks import LOCK, manifest, npm_lock
 from worlds import NOW
 
-from sca.backport import bumps, hygiene, picks
+from sca.backport import bumps, hygiene, picks, result
 from sca.backport.findings import Record
 from sca.backport.gitrepo import Git
 from sca.backport.gradle import Poms
@@ -218,6 +219,10 @@ def test_the_lock_step_is_the_targeted_update_the_manifest_keeps_its_range_and_t
 def test_a_failed_update_a_failed_solver_check_and_an_unknown_source_take_the_bump_out_again(locked, effects, code, leftover):
     stack, g, out = bump(locked, [rec("CVE-1")], locks=Locks(runner(**effects), env={}), allowed=DEFAULT_REGISTRIES)
     assert (out.bumps[0].code, out.leftovers) == (code, {"CVE-1": leftover})
+    if code != "hold: new-source":  # a failed lock step says why, in the record too
+        assert out.bumps[0].detail[0] == LOCK and "boom" in out.bumps[0].detail[1]
+        shown_bump = result.deps_lane(None, None, out, SimpleNamespace(closed={}))["bumps"][0]
+        assert shown_bump["detail"] == list(out.bumps[0].detail) and shown_bump["code"] == code
     assert g("rev-parse", "HEAD") == stack.head and g("status", "--porcelain") == ""
 
 

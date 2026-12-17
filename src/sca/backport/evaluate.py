@@ -238,16 +238,18 @@ def toolchain(gh: GitHub, repo: str, base: str | None, entry: LinePolicy | None)
 
     try:
         tree = gh.get(f"repos/{repo}/git/trees/{base}?recursive=1") if base else {"tree": []}
+        blob = lambda sha: base64.b64decode(gh.get(f"repos/{repo}/git/blobs/{sha}")["content"]).decode("utf-8", "replace")  # noqa: E731
         locks = {} if tree.get("truncated") else {e["path"]: e.get("sha") for e in tree["tree"] if e["type"] == "blob" and matches(e["path"], LOCKS)}
         roots = {e["path"] for e in tree["tree"] if e["type"] == "blob" and "/" not in e["path"]}
         if not tree.get("truncated") and "gradlew" in roots and roots & {"build.gradle", "build.gradle.kts"}:  # the daily scan's test; RD16 resolves it
             found["gradle"] = "true"
         for path in sorted(locks):
             if matches(path, NPM_LOCKS):
-                major = npm_major(read, path)
+                major = npm_major(lambda p: blob(locks[p]) if p in locks else read(p), path)[0]
+                major = major if isinstance(major, int) else None  # lockfileVersion 3: the npm of the runner decides at the run
             elif matches(path, ("poetry.lock",)):
                 try:
-                    major = parse(path, base64.b64decode(gh.get(f"repos/{repo}/git/blobs/{locks[path]}")["content"]).decode("utf-8", "replace")).tool_major
+                    major = parse(path, blob(locks[path])).tool_major
                 except LockError:
                     continue  # the run leaves it as a leftover
             else:

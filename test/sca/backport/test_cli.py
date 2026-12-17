@@ -128,9 +128,11 @@ def test_a_missing_token_or_dev_branch_is_a_clean_error(tmp_path, monkeypatch, c
     assert "dev branch development" in capsys.readouterr().err
     w = World()
     w.fake.contents[".github/sca-backport.toml"] = "enabled = true"
-    w.fake.inject("actions/workflows", 500)
+    w.fake.inject("actions/workflows", *[500] * 6)
     assert run_evaluate(args_for(tmp_path), GitHub("t", w.fake), NOW) == 1
     assert capsys.readouterr().err.startswith("failed:")
+    document = json.loads((tmp_path / "outputs.json").read_text())
+    assert document["status"] == "error" and "HTTP 500" in document["message"]  # the cause is in the outputs, not null
 
 
 def test_run_gives_the_solvers_only_the_gpr_variables_and_the_registry_the_base_registry_credentials(tmp_path, monkeypatch):

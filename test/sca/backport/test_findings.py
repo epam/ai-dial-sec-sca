@@ -2,10 +2,11 @@ import json
 from datetime import timedelta
 from pathlib import Path
 
+import pytest
 from worlds import NOW, REPO, World, report, vuln
 
 from sca.backport import findings
-from sca.backport.ghapi import GitHub
+from sca.backport.ghapi import GitHub, GitHubError
 
 GOLDEN = Path(__file__).resolve().parents[1] / "golden"
 
@@ -83,3 +84,18 @@ def test_golden_report_records_parse():
     for version in data["versions"]:
         line = findings.line_findings(data, version)
         assert all(r.severity in findings.SEVERITIES for r in line.records)
+
+
+def test_a_repo_without_the_scan_workflow_is_missing_so_the_own_scan_runs_and_other_errors_stay_errors():
+    w = World()
+    w.fake.inject("actions/workflows", 404)  # no such workflow in the repo
+    found = fetch(w)
+    assert (found.state, found.run_id, found.line("1.2")) == ("missing", None, None)
+    w = World()
+    w.fake.inject("actions/workflows", *[500] * 6)
+    with pytest.raises(GitHubError, match="HTTP 500"):
+        fetch(w)
+    w = World()
+    w.fake.inject("/artifacts", 404)  # a 404 of any other call is no missing workflow
+    with pytest.raises(GitHubError, match="HTTP 404"):
+        fetch(w)

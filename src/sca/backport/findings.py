@@ -15,7 +15,7 @@ from functools import cmp_to_key
 
 from sca.rules import compare, line_of, norm
 
-from .ghapi import GitHub
+from .ghapi import GitHub, GitHubError
 
 SCHEMA = 4
 SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM")  # the severities with SLA days (the default SLA has none for LOW)
@@ -98,8 +98,14 @@ def line_findings(report: Mapping, version: Mapping) -> LineFindings:
 
 
 def fetch(gh: GitHub, repo: str, workflow: str, artifact: str, branch: str, max_age: timedelta, now: datetime) -> Findings:
-    """The latest successful run on ``branch`` that is not a pull request run."""
-    answer = gh.get(f"repos/{repo}/actions/workflows/{workflow}/runs?status=success&branch={branch}&per_page=20")
+    """The latest successful run on ``branch`` that is not a pull request run. A repo without the workflow (404 there) is ``missing``
+    (own scan); any other error raises."""
+    try:
+        answer = gh.get(f"repos/{repo}/actions/workflows/{workflow}/runs?status=success&branch={branch}&per_page=20")
+    except GitHubError as error:
+        if error.status != 404:
+            raise
+        return Findings(MISSING)
     runs = [r for r in answer["workflow_runs"] if not r.get("event", "").startswith("pull_request")]
     if not runs:
         return Findings(MISSING)

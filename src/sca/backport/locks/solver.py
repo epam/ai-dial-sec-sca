@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
@@ -22,6 +23,7 @@ from .parse import NPM, POETRY, UV, LockError, parse
 Runner = Callable[[list[str], Path, dict[str, str]], tuple[int, str]]
 Reader = Callable[[str], str]  # path in the Base tree -> its text ("" when absent)
 TAIL = 1500
+NEWEST = "newest"  # npm major of lockfileVersion 3: the installed one, when it is 9 or later
 NPM_FLAGS = ["--ignore-scripts", "--no-audit", "--no-fund"]
 SKIP_COPY = (".git", "node_modules", ".venv")
 MANIFESTS = ("package.json", "pyproject.toml")
@@ -56,27 +58,35 @@ def major(text: str) -> int | None:
     return int(found.group()) if found else None
 
 
-def engines_npm(text: str) -> int | None:
+def package_field(text: str, *keys: str) -> str | None:
+    """``engines.npm`` (``keys`` = engines, npm) or ``packageManager`` of a ``package.json`` text, as text."""
     try:
-        wanted = (json.loads(text).get("engines") or {}).get("npm")
+        value = json.loads(text)
+        for key in keys:
+            value = value.get(key)
     except (*PARSE_ERRORS, AttributeError):
         return None
-    return major(str(wanted)) if wanted else None
+    return value if isinstance(value, str) else None
 
 
-def npm_major(read: Reader, lock: str) -> int | None:
-    """The npm major of the Base tree: ``engines.npm`` of the ``package.json`` of the lock's directory, then of the root, then
-    ``npm`` of ``.tool-versions`` in the same two places."""
+def npm_major(read: Reader, lock: str) -> tuple[int | str | None, str | None]:
+    """The npm major of the Base tree and where it came from, in this order: ``engines.npm`` and ``packageManager`` (``npm@X.Y.Z``) of the
+    ``package.json`` of the lock's directory, then of the root, ``npm`` of ``.tool-versions`` in the same two places, then the major the
+    ``lockfileVersion`` implies (Dependabot practice: 1 is npm 6, 2 is npm 8, 3 is ``NEWEST``, the newest the toolchain provides, 9 or later).
+    ``(None, None)`` when no source says."""
     here = str(PurePosixPath(lock).parent)
     places = [""] if here in ("", ".") else [here + "/", ""]
-    for place in places:
-        if found := engines_npm(read(place + "package.json")):
-            return found
-    for place in places:
-        listed = re.search(r"^npm\s+(\S+)", read(place + ".tool-versions"), re.M)
-        if listed and (found := major(listed.group(1))):
-            return found
-    return None
+    for source, find in (("engines.npm", lambda p: package_field(read(p + "package.json"), "engines", "npm")),
+                         ("packageManager", lambda p: (m.group(1) if (m := re.fullmatch(r"npm@(\S+)", package_field(read(p + "package.json"), "packageManager") or "")) else None)),
+                         (".tool-versions", lambda p: (m.group(1) if (m := re.search(r"^npm\s+(\S+)", read(p + ".tool-versions"), re.M)) else None))):
+        for place in places:
+            if (found := major(find(place) or "")) is not None:
+                return found, source
+    try:
+        implied = {1: 6, 2: 8, 3: NEWEST}.get(json.loads(read(lock)).get("lockfileVersion"))
+    except (*PARSE_ERRORS, AttributeError):
+        return None, None
+    return implied, "lockfileVersion" if implied else None
 
 
 def linked(path: str | Path) -> bool:
@@ -91,9 +101,26 @@ def symlink(root: Path, lock: str) -> str | None:
     return f"{bad} is a symlink" if bad else None
 
 
+def readmes(text: str) -> list[str]:
+    """The readme files a ``pyproject.toml`` declares (``[project] readme`` and ``[tool.poetry] readme``, a string, a list or ``{file = ...}``);
+    ``poetry check`` fails without them. Nothing else a build might read."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return []
+    out = []
+    for declared in ((data.get("project") or {}).get("readme"), ((data.get("tool") or {}).get("poetry") or {}).get("readme")):
+        for item in declared if isinstance(declared, list) else [declared]:
+            item = item.get("file") if isinstance(item, dict) else item
+            if isinstance(item, str) and item not in out:
+                out.append(item)
+    return out
+
+
 def snapshot(root: Path, lock: str, dest: Path) -> str | None:
     """Copy into ``dest`` the files the package manager needs for ``lock`` (manifests, locks, config of its directory tree, so npm
-    workspace members and uv members are there, and the root config); a symlink in that set is a reason, nothing is followed."""
+    workspace members and uv members are there, and the root config, and the readme files a ``pyproject.toml`` declares); a symlink in that set
+    is a reason, nothing is followed. A declared readme that is absent, not a regular file or outside the tree is not copied."""
     top = root / PurePosixPath(lock).parent
     for name in PM_CONFIG:
         if linked(root / name):
@@ -109,6 +136,17 @@ def snapshot(root: Path, lock: str, dest: Path) -> str | None:
         for name in (f for f in files if f in COPY):
             target.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(Path(directory, name), target / name)
+        if "pyproject.toml" in files:
+            for name in readmes(Path(directory, "pyproject.toml").read_text("utf-8", errors="replace")):
+                rel = PurePosixPath(name)
+                if rel.is_absolute() or ".." in rel.parts or Path(name).is_absolute():
+                    continue
+                if bad := next((Path(directory, *rel.parts[:i]) for i in range(1, len(rel.parts) + 1) if linked(Path(directory, *rel.parts[:i]))), None):
+                    return f"{bad.relative_to(root).as_posix()} is a symlink"
+                source = Path(directory, name)
+                if source.is_file():
+                    (target / name).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, target / name)
     return None
 
 
@@ -149,13 +187,18 @@ class Locks:
             if wanted is None:
                 raise ToolError("poetry major unknown: the lock has no Poetry header")
         else:
-            wanted = npm_major(read, lock)
+            wanted, source = npm_major(read, lock)
             if wanted is None:
-                raise ToolError("npm major unknown: no engines.npm and no npm in .tool-versions at Base")
+                raise ToolError("npm major unknown: no engines.npm, packageManager, .tool-versions or lockfileVersion at Base")
         name = "npm" if fmt == NPM else "poetry"
         code, out = self.go([name, "--version"], root)
-        if code or major(out.split("version")[-1] if fmt == POETRY else out) != wanted:
-            raise ToolError(f"{name} {wanted} is required, found: {out.strip()[:80]}")
+        found = None if code else major(out.split("version")[-1] if fmt == POETRY else out)
+        if wanted == NEWEST:
+            if found is None or found < 9:
+                raise ToolError(f"npm 9 or later is required (lockfileVersion 3), found: {out.strip()[:80]}")
+            return found
+        if found != wanted:
+            raise ToolError(f"{name} {wanted} is required{f' ({source})' if fmt == NPM else ''}, found: {out.strip()[:80]}")
         return wanted
 
     def commands(self, fmt: str, wanted: int | None) -> tuple[list[str], list[list[str]]]:

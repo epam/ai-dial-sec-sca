@@ -27,9 +27,9 @@ def status(code: str) -> str:
 def deps_lane(g: Git | None, stack: Stack | None, bumps: Bumps, acct: Accounting) -> dict:
     picks = [{"sha": p.sha, "patch_id": patch_id(g, f"{p.sha}^1", p.sha) if g else None, "subject": p.subject, "status": status(p.code), "code": p.code,
               "files": p.files, "pick": p.how if p.new_sha else None, "closes": p.closes if p.new_sha else [], "commit": p.new_sha,
-              "detail": [str(d) for d in p.detail], "retry_trials": p.retry_trials} for p in (stack.picks if stack else ())]
+              "detail": [str(d) for d in p.detail], "retry_trials": p.retry_trials, "closes_by": p.closes_by} for p in (stack.picks if stack else ())]
     made = [{"package": b.pkg, "from": b.old, "to": b.new, "ecosystem": b.eco, "closes": [i for i in b.ids if i in acct.closed] if b.new_sha else [], "code": b.code or b.leftover or None,
-             "commit": b.new_sha} for b in bumps.bumps]
+             "commit": b.new_sha, "detail": [str(d) for d in b.detail]} for b in bumps.bumps]
     return {"picks": picks, "bumps": made, "closed": [{"id": i, "stack": list(s)} for i, s in sorted(acct.closed.items())]}
 
 
@@ -60,8 +60,9 @@ def lockfiles(stack: Stack | None, bumps: Bumps) -> list[dict]:
     if not stack:
         return []
     redone = {x for p in stack.picks if p.new_sha for x in p.locks} | {f for b in bumps.bumps if b.new_sha for f in b.files if is_lock(f)}
-    return [{"path": x["path"], "regenerated": x["path"] in redone, "solver": {"command": SOLVERS.get(x["format"], x["format"]), "ok": x["path"] not in stack.unsolved},
-             "entries_without_integrity": x["entries_without_integrity"]} for x in stack.lockfiles]
+    return [{"path": x["path"], "regenerated": x["path"] in redone, "solver": {"command": SOLVERS.get(x["format"], x["format"]), "ok": x["path"] not in stack.unsolved,
+                                                                                                         **({"detail": stack.unsolved[x["path"]]} if x["path"] in stack.unsolved else {})},
+             "entries_without_integrity": x["entries_without_integrity"], **({"npm-major-source": x["npm_major_source"]} if x.get("npm_major_source") else {})} for x in stack.lockfiles]
 
 
 def file_class(path: str) -> str:

@@ -17,7 +17,7 @@ from typing import Any
 
 from sca.rules import norm
 
-from . import account, bumps, evaluate, hygiene, image, ownscan, picks, predict, reconcile, render, resolve, result, state
+from . import account, bumps, evaluate, graph, hygiene, image, ownscan, picks, predict, reconcile, render, resolve, result, state
 from .ghapi import GitHub, GitHubError
 from .gitrepo import Git
 from .gradle import Poms
@@ -184,20 +184,32 @@ def build(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
     g, records = t.tree(), list(found.records)
     g("checkout", "-q", "-B", picks.BRANCH, base_sha)
     g("reset", "-q", "--hard")
-    if lane == "deps":
-        built = build_deps(t, ev, g, records)
+
+    def deps(drop):
+        built = build_deps(t, ev, g, records, drop)
         if built.stack and built.stack.unsolved:  # the solver check failed with no lock-only pick left to revert (5.4): nothing is delivered, an open PR is left as is
             built = unapplied(built)  # the lane is ``skip: lock`` and its ids ``not-applied``
+        head = g("rev-parse", "HEAD")
+        clo, pred = resolve.Closure(frozenset(), {}, {}), {"scanner": "unavailable: nothing delivered", "before_ids": [], "after_ids": []}
+        if built.stack and not built.failed:  # closure by resolved versions (RD16); the Trivy diff of Base and the result is its cross-check
+            after = {f.id for f in t.scanner.scan(g, head)}
+            before = resolve.read(g, base_sha, t.gradle)
+            clo = resolve.closure(records, before, resolve.read(g, head, None if before.failures.get("maven") else t.gradle), built.base_ids, after)  # a failed Base resolution needs no second one
+            fixable = found.fixable_for("deps")
+            pred = {"scanner": f"trivy {j.trivy_version}", "before_ids": [i for i in fixable if i in built.base_ids], "after_ids": sorted(after & set(fixable))}
+        return built, clo, pred
+
+    if lane == "deps":
+        built, clo, pred = deps(frozenset())
+        if drop := {p.sha for p in built.stack.picks if p.new_sha and p.closes_by == "path" and not set(p.via_path) & clo.closed} if built.stack and not built.failed else None:
+            g("checkout", "-q", "-B", picks.BRANCH, base_sha)  # 5.2 rule 5: a pick linked by a path only that the closure does not confirm is not delivered; the stack is built once more
+            g("reset", "-q", "--hard")
+            built, clo, pred = deps(frozenset(drop))
+        for p in built.stack.picks if built.stack else ():
+            p.closes = sorted({*p.closes, *(set(p.via_path) & clo.closed if p.new_sha else ())})  # the path ids the closure confirmed
     else:
-        built = build_image(t, ev, g, records, found, base_sha)
+        built, clo, pred = build_image(t, ev, g, records, found, base_sha), resolve.Closure(frozenset(), {}, {}), {"scanner": "unavailable: nothing delivered", "before_ids": [], "after_ids": []}
     head = g("rev-parse", "HEAD")
-    clo, pred = resolve.Closure(frozenset(), {}, {}), {"scanner": "unavailable: nothing delivered", "before_ids": [], "after_ids": []}
-    if lane == "deps" and built.stack and not built.failed:  # closure by resolved versions (RD16); the Trivy diff of Base and the result is its cross-check
-        after = {f.id for f in t.scanner.scan(g, head)}
-        before = resolve.read(g, base_sha, t.gradle)
-        clo = resolve.closure(records, before, resolve.read(g, head, None if before.failures.get("maven") else t.gradle), built.base_ids, after)  # a failed Base resolution needs no second one
-        fixable = found.fixable_for("deps")
-        pred = {"scanner": f"trivy {j.trivy_version}", "before_ids": [i for i in fixable if i in built.base_ids], "after_ids": sorted(after & set(fixable))}
     acct = account.account(lane, records, clo.closed, built.stack.picks if built.stack else (), built.bumps, built.expected, built.reasons,
                            details=built.details, unpredicted=clo.unpredicted, remaining=clo.remaining)
     messages = g.raw("log", "--reverse", "--format=%B%x00", f"{base_sha}..HEAD").stdout.decode("utf-8", "replace").split("\0")
@@ -229,7 +241,7 @@ def build(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
     return doc, render.body(doc) if verdict.pr in ("created", "updated") else None
 
 
-def build_deps(t: Tools, ev: evaluate.Result, g: Git, records: list) -> SimpleNamespace:
+def build_deps(t: Tools, ev: evaluate.Result, g: Git, records: list, drop: frozenset[str] = frozenset()) -> SimpleNamespace:
     """The deps lane on the checkout at Base: picks, locks, bumps, with the ``new-id`` rounds (5.5 rule 2). Nothing without a stack (``no_deps``)."""
     j, run, base_sha = t.j, t.run, ev.base_sha
     out = SimpleNamespace(stack=None, bumps=bumps.Bumps(), lane=image.Lane(), expected=None, reasons=None, details=None, base_ids=set(), failed=False)
@@ -241,9 +253,10 @@ def build_deps(t: Tools, ev: evaluate.Result, g: Git, records: list) -> SimpleNa
         why = "unavailable: trivy is not installed" if isinstance(error, FileNotFoundError) else f"unavailable: {error}"[:200]
         raise ownscan.ScanError(f"the after-scan cannot run, {why}") from error
     poms, age = Poms(j.registry), hygiene.Age(j.registry, j.min_age_days, run.now)
+    parents = graph.parents(g.lines("ls-tree", "-r", "--name-only", base_sha), lambda path: g.show(base_sha, path), t.gradle.edges(g, base_sha) if t.gradle else ())  # the dependency paths of Base (5.2 rule 5)
 
     def attempt(held):
-        s = picks.run(g, base_sha, run.dev_sha, poms, records, locks=j.locks, allowed=run.policy.allowed_registries, age=age, held=held)
+        s = picks.run(g, base_sha, run.dev_sha, poms, records, locks=j.locks, allowed=run.policy.allowed_registries, age=age, held=held, parents=parents, drop=drop)
         b = bumps.run(g, s, records, poms, j.locks, j.registry, run.policy.allowed_registries, age, held)
         names = {p.sha: hygiene.commit_packages(g, p.sha, poms) for p in s.picks if p.new_sha}
         names |= {norm(x.pkg): {(norm(x.pkg), x.new)} for x in b.bumps if x.new_sha}

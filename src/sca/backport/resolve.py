@@ -28,6 +28,7 @@ from .locks.parse import LockError, parse
 
 GRADLE_FAILED, LOCK_UNPARSABLE, NO_VERSION, RATE_LIMIT, NO_LOCK, VERSION_UNPARSABLE, TIME_BUDGET = (
     f"unpredicted: {x}" for x in ("gradle-resolution", "lock-unparsable", "no-version", "rate-limit", "no-lock", "version-unparsable", "time-budget"))
+GRAPH = ".sca-gradle-graph"  # in the scratch tree: the dependency graph files of the init script, written by the same run as the lockfiles
 GENERATOR = Path(__file__).resolve().parents[1] / "gradle" / "generate_lockfiles.sh"  # the script of the action generate_gradle_lockfiles
 LOCKS = ("package-lock.json", "npm-shrinkwrap.json", "poetry.lock", "uv.lock")
 PINS = ("requirements*.txt", "constraints*.txt")  # exact ``==`` pins are the resolved versions of Python packages without a lock (the files Trivy reads)
@@ -52,7 +53,7 @@ class Unresolved(RuntimeError):
         self.reason = reason
 
 
-Generator = Callable[[Path, float], None]  # a Gradle build directory, the seconds it may take -> writes its ``gradle.lockfile`` files; raises ``Unresolved``
+Generator = Callable[[Path, float], None]  # a Gradle build directory, the seconds it may take -> writes its ``gradle.lockfile`` files and the graph files in ``GRAPH``; raises ``Unresolved``
 
 
 def script_generator(env: Mapping[str, str] | None = None) -> Generator:
@@ -61,10 +62,10 @@ def script_generator(env: Mapping[str, str] | None = None) -> Generator:
     capped by it, the whole run is killed at it: ``time-budget``). It says ``gradle-failure: rate-limit`` when the logs of the last attempt show HTTP 429."""
     def run(tree: Path, seconds: float) -> None:
         limit = {"GRADLE_ATTEMPT_TIMEOUT": f"{max(1, min(ATTEMPT_TIMEOUT, int(seconds)))}s"}
-        with tempfile.TemporaryDirectory(prefix="sca-gradle-graph-") as graph, tempfile.TemporaryDirectory(prefix="sca-gradle-out-") as out:
+        with tempfile.TemporaryDirectory(prefix="sca-gradle-out-") as out:
             # its own session (POSIX): at the budget the whole process group dies, Gradle and its daemons with the script
             proc = subprocess.Popen(["bash", str(GENERATOR)], cwd=tree, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
-                                    env={**os.environ, **limit, **(env or {}), "PYTHON": sys.executable, "GRAPH_DIR": f"{graph}/graph", "GITHUB_OUTPUT": f"{out}/output"})
+                                    env={**os.environ, **limit, **(env or {}), "PYTHON": sys.executable, "GRAPH_DIR": str(tree / GRAPH), "GITHUB_OUTPUT": f"{out}/output"})
             try:
                 stdout, stderr = proc.communicate(timeout=max(1, seconds))
             except subprocess.TimeoutExpired as error:
@@ -132,6 +133,7 @@ class Gradle:
     generate: Generator
     budget: float = RESOLUTION_BUDGET
     cache: dict[str, dict[str, str] | Unresolved] = field(default_factory=dict)
+    graphs: dict[str, list[str]] = field(default_factory=dict)  # build key -> the texts of the graph files of its run (none: a generator without a graph)
     runs: list[dict] = field(default_factory=list)  # ``backport.json`` ``resolution``
     failed: bool = False  # a resolution failed: the scans stop reading generated lockfiles (see ``scan_files``)
     noted: set[str] = field(default_factory=set)
@@ -144,7 +146,7 @@ class Gradle:
             return {}
         key, reused = build_key(g, sha), True
         if key not in self.cache:
-            self.cache[key], reused = self.resolve(g, sha), False
+            self.cache[key], reused = self.resolve(g, sha, key), False
         found = self.cache[key]
         if reused and not any(r["sha"] == sha for r in self.runs):
             self.runs.append({"sha": sha, "seconds": 0.0, "lockfiles": 0 if isinstance(found, Unresolved) else len(found),
@@ -153,7 +155,15 @@ class Gradle:
             raise found
         return found
 
-    def resolve(self, g: Git, sha: str) -> dict[str, str] | Unresolved:
+    def edges(self, g: Git, rev: str) -> list[str]:
+        """The graph files (texts) of the resolution of ``rev``; none without a Gradle build, after a failed resolution or from a generator without a graph."""
+        try:
+            self.lockfiles(g, rev)
+        except Unresolved:
+            return []
+        return self.graphs.get(build_key(g, g("rev-parse", f"{rev}^{{commit}}")), [])
+
+    def resolve(self, g: Git, sha: str, key: str) -> dict[str, str] | Unresolved:
         start, found, failure = time.monotonic(), {}, None
         left = self.budget - sum(r["seconds"] for r in self.runs)
         if left <= 0:
@@ -169,6 +179,7 @@ class Gradle:
                         lfs_tree(g, sha, tree, start + left, self.git_env)
                     self.generate(tree, start + left - time.monotonic())
                     found = {p.relative_to(tree).as_posix(): p.read_text("utf-8", "replace") for p in sorted(tree.rglob("*.lockfile")) if p.is_file() and not p.is_symlink()}
+                    self.graphs[key] = [p.read_text("utf-8", "replace") for p in sorted((tree / GRAPH).glob("*.json")) if p.is_file() and not p.is_symlink()]
                 except Unresolved as error:
                     failure = error
                 finally:

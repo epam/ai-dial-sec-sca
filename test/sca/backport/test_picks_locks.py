@@ -123,6 +123,7 @@ def test_the_solver_check_reverts_the_newest_lock_only_pick_and_repeats(line):
     bad2 = line.dev("lock c", {LOCK: npm_lock("1.1.0", a="1", b="1", c="1", note="bad")})
     stack = run(line, runner(ci=lambda text: '"bad"' in text), RECORDS)
     assert [(p.sha, p.code) for p in stack.picks] == [(good, "picked: full"), (bad1, "revert: solver"), (bad2, "revert: solver")]
+    assert all("npm ci --dry-run" in p.detail[0] and "boom" in p.detail[0] for p in stack.picks[1:])  # a reverted pick says why
     assert stack.unsolved == {} and stack.lockfiles[0]["entries"] == 2
     assert json.loads(Git(line.repo.path).show("HEAD", LOCK))["packages"].keys() == {"", "node_modules/lodash", "node_modules/a"}
 
@@ -181,9 +182,9 @@ def test_the_revert_loop_is_capped_and_demotes_with_solver_budget(line):
     for n in range(3):
         line.dev(f"lock {n}", {LOCK: npm_lock("1.1.0", note=f"bad{n}", **{f"p{n}": "1"})})
     stack = run(line, runner(ci=lambda text: "bad" in text), rounds=1)
-    assert stack.unsolved == {LOCK: "solver-budget"}
+    assert list(stack.unsolved) == [LOCK] and stack.unsolved[LOCK].startswith("solver-budget: npm ci --dry-run") and "boom" in stack.unsolved[LOCK]
     stack = run(line, runner(ci=lambda text: "bad" in text), seconds=-1)
-    assert stack.unsolved == {LOCK: "solver-budget"}
+    assert stack.unsolved[LOCK].startswith("solver-budget: ")
 
 
 def test_entries_without_integrity_are_counted_for_changed_lockfiles(line):

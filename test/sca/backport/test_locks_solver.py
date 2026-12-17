@@ -50,12 +50,46 @@ def reader(files):
 
 def test_npm_major_from_engines_then_tool_versions_directory_first_then_root():
     engines = lambda v: json.dumps({"engines": {"npm": v}})
-    assert npm_major(reader({"package.json": engines("^10.2.0")}), "package-lock.json") == 10
-    assert npm_major(reader({"svc/package.json": engines("9.x"), "package.json": engines("10.x")}), "svc/package-lock.json") == 9
-    assert npm_major(reader({"svc/package.json": "{}", "package.json": engines("10.x")}), "svc/package-lock.json") == 10
-    assert npm_major(reader({"package.json": "{}", ".tool-versions": "nodejs 20.1.0\nnpm 9.8.1\n"}), "package-lock.json") == 9
-    assert npm_major(reader({"svc/.tool-versions": "npm 8.1.0", ".tool-versions": "npm 9.1.0"}), "svc/package-lock.json") == 8
-    assert npm_major(reader({"package.json": "{}", ".tool-versions": "nodejs 20.1.0\n"}), "package-lock.json") is None
+    assert npm_major(reader({"package.json": engines("^10.2.0")}), "package-lock.json") == (10, "engines.npm")
+    assert npm_major(reader({"svc/package.json": engines("9.x"), "package.json": engines("10.x")}), "svc/package-lock.json") == (9, "engines.npm")
+    assert npm_major(reader({"svc/package.json": "{}", "package.json": engines("10.x")}), "svc/package-lock.json") == (10, "engines.npm")
+    assert npm_major(reader({"package.json": "{}", ".tool-versions": "nodejs 20.1.0\nnpm 9.8.1\n"}), "package-lock.json") == (9, ".tool-versions")
+    assert npm_major(reader({"svc/.tool-versions": "npm 8.1.0", ".tool-versions": "npm 9.1.0"}), "svc/package-lock.json") == (8, ".tool-versions")
+    assert npm_major(reader({"package.json": "{}", ".tool-versions": "nodejs 20.1.0\n"}), "package-lock.json") == (None, None)
+
+
+def lock_version(version):
+    return json.dumps({"lockfileVersion": version})
+
+
+def test_npm_major_sources_in_order_each_named_the_lock_version_last():
+    pm = lambda v: json.dumps({"packageManager": v})
+    assert npm_major(reader({"package.json": pm("npm@9.8.1+sha512.abc")}), "package-lock.json") == (9, "packageManager")
+    assert npm_major(reader({"svc/package.json": pm("npm@8.19.4"), "package.json": pm("npm@10.2.0")}), "svc/package-lock.json") == (8, "packageManager")
+    assert npm_major(reader({"svc/package.json": "{}", "package.json": pm("npm@10.2.0")}), "svc/package-lock.json") == (10, "packageManager")
+    assert npm_major(reader({"package.json": pm("pnpm@9.1.0"), "package-lock.json": lock_version(2)}), "package-lock.json") == (8, "lockfileVersion")  # another tool is no npm source
+    everything = {"package.json": json.dumps({"engines": {"npm": "10.x"}, "packageManager": "npm@9.0.0"}), ".tool-versions": "npm 8.1.0", "package-lock.json": lock_version(1)}
+    assert npm_major(reader(everything), "package-lock.json") == (10, "engines.npm")
+    del everything["package.json"]
+    assert npm_major(reader({**everything, "package.json": pm("npm@9.0.0")}), "package-lock.json") == (9, "packageManager")
+    assert npm_major(reader(everything), "package-lock.json") == (8, ".tool-versions")
+    del everything[".tool-versions"]
+    assert npm_major(reader(everything), "package-lock.json") == (6, "lockfileVersion")
+    assert npm_major(reader({"package-lock.json": lock_version(2)}), "package-lock.json") == (8, "lockfileVersion")
+    assert npm_major(reader({"package-lock.json": lock_version(3)}), "package-lock.json") == (solver.NEWEST, "lockfileVersion")
+    assert [npm_major(reader(files), "package-lock.json") for files in ({"package-lock.json": lock_version(4)}, {"package-lock.json": "{"}, {})] == [(None, None)] * 3
+
+
+def test_lockfile_version_3_takes_the_newest_installed_npm_from_9_never_a_lower_one_and_the_missing_toolchain_is_a_visible_error(tmp_path):
+    root = tree(tmp_path, {"package.json": "{}", "package-lock.json": NPM_LOCK})
+    assert Locks(Runner({"npm": "11.6.2\n"})).tool("npm", root, "package-lock.json", reader({"package-lock.json": NPM_LOCK})) == 11
+    assert Locks(Runner({"npm": "9.9.3\n"})).regenerate(root, "package-lock.json") is None
+    other = Runner({"npm": "8.19.4\n"})
+    assert "npm 9 or later is required (lockfileVersion 3), found: 8.19.4" in Locks(other).regenerate(root, "package-lock.json") and other.commands() == []
+    for text, wanted in ((lock_version(1), 6), (lock_version(2), 8)):  # the mapped major is not installed: said so, no other major is used
+        with pytest.raises(solver.ToolError, match=f"npm {wanted} is required \\(lockfileVersion\\), found: 10.9.2"):
+            Locks(Runner({"npm": "10.9.2"})).tool("npm", root, "package-lock.json", reader({"package-lock.json": text}))
+    assert Locks(Runner({"npm": "8.19.4"})).tool("npm", root, "package-lock.json", reader({"package-lock.json": lock_version(2)})) == 8
 
 
 def test_npm_regeneration_is_lock_only_with_the_major_of_the_base_tree(tmp_path):
@@ -67,7 +101,9 @@ def test_npm_regeneration_is_lock_only_with_the_major_of_the_base_tree(tmp_path)
     other = Runner({"npm": "11.6.2\n"})  # never another major
     assert "npm 10 is required" in Locks(other).regenerate(root, "package-lock.json")
     assert other.commands() == []
-    assert "npm major unknown" in Locks(Runner({"npm": "10.0.0"})).regenerate(npm_tree(tmp_path / "u", ""), "package-lock.json")
+    assert Locks(Runner({"npm": "10.0.0"})).regenerate(npm_tree(tmp_path / "u", ""), "package-lock.json") is None  # no engines: the lock version 3 takes the installed npm
+    with pytest.raises(solver.ToolError, match="npm major unknown"):
+        Locks(Runner({"npm": "10.0.0"})).tool("npm", tmp_path, "package-lock.json", reader({"package-lock.json": lock_version(4)}))
 
 
 def test_failed_regeneration_returns_the_command(tmp_path):
@@ -216,3 +252,51 @@ def test_a_symlink_inside_the_copied_set_fails_the_check_and_the_copy_has_only_w
     assert seen == [["libs/m/package.json", "package-lock.json", "package.json"]]  # no sources, workspace members kept
     links(monkeypatch, "/libs/m")
     assert "libs/m is a symlink" in Locks(runner).check(root, "package-lock.json")
+
+
+# -- E1: the readme of a pyproject in the solver copy -------------------------------------------------------------------------------------------
+class Poetry:
+    """A fake Poetry whose ``check --lock`` fails like the real one when a declared readme is missing from the working directory."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, cmd, cwd, env):
+        self.calls.append(" ".join(cmd))
+        if cmd[1:] == ["--version"]:
+            return 0, "Poetry (version 2.1.0)"
+        if cmd[1:3] == ["check", "--lock"] and not (cwd / "README.md").is_file():
+            return 1, "Declared README file does not exist: README.md"
+        return 0, ""
+
+
+def poetry_tree(root, readme=True, pyproject='[tool.poetry]\nname = "x"\nreadme = "README.md"\n'):
+    return tree(root, {"pyproject.toml": pyproject, "poetry.lock": (DATA / "poetry-2.lock").read_text("utf-8"), **({"README.md": "# x\n"} if readme else {})})
+
+
+def test_the_solver_copy_holds_the_readme_the_pyproject_declares_so_the_poetry_check_passes(tmp_path):
+    assert Locks(Poetry()).check(poetry_tree(tmp_path / "a"), "poetry.lock") is None
+    why = Locks(Poetry()).check(poetry_tree(tmp_path / "b", readme=False), "poetry.lock")  # absent at Base: still fails, with the Poetry message
+    assert why.startswith("poetry check --lock: ") and "Declared README file does not exist" in why
+
+
+def test_readmes_are_what_the_pyproject_declares_in_every_form():
+    assert solver.readmes('[project]\nreadme = "A.md"\n[tool.poetry]\nreadme = ["B.md", "C.md"]\n') == ["A.md", "B.md", "C.md"]
+    assert solver.readmes('[project]\nreadme = {file = "docs/R.rst", content-type = "text/x-rst"}\n') == ["docs/R.rst"]
+    assert solver.readmes('[project]\nreadme = {text = "inline", content-type = "text/plain"}\n[tool.poetry]\nreadme = "A.md"\n') == ["A.md"]
+    assert solver.readmes("not toml [") == [] and solver.readmes("[project]\nname = 'x'\n") == []
+
+
+def test_only_regular_files_inside_the_tree_are_copied_as_readmes(tmp_path):
+    root = tree(tmp_path / "r", {"svc/pyproject.toml": '[project]\nreadme = "docs/R.md"\n', "svc/docs/R.md": "r\n", "svc/poetry.lock": "x", "svc/build.sh": "evil\n", "outside.md": "o\n"})
+    (root / "svc" / "pyproject.toml").write_text('[project]\nreadme = "docs/R.md"\n[tool.poetry]\nreadme = ["../../outside.md", "/etc/passwd", "missing.md"]\n', "utf-8")
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    assert solver.snapshot(root, "svc/poetry.lock", copy) is None
+    assert sorted(p.relative_to(copy).as_posix() for p in copy.rglob("*") if p.is_file()) == ["svc/docs/R.md", "svc/poetry.lock", "svc/pyproject.toml"]  # nothing else: no build script
+    try:
+        (root / "svc" / "docs" / "R.md").unlink()
+        (root / "svc" / "docs" / "R.md").symlink_to(root / "outside.md")
+    except OSError:
+        pytest.skip("no symlinks here")
+    assert solver.snapshot(root, "svc/poetry.lock", tmp_path / "copy2") == "svc/docs/R.md is a symlink"

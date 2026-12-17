@@ -6,20 +6,21 @@ from __future__ import annotations
 
 import posixpath
 import time
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 
 from sca.rules import VersionError, norm
 from sca.rules.target import safe_for
 
 from . import hygiene
+from .graph import ancestors
 from .change import Change
 from .files import ecosystem, is_dep, is_lock, matches, restore_non_dependency, unsupported_lines
 from .findings import Record
 from .gitrepo import Git, base_history, patch_id
 from .gradle import Poms
-from .locks.parse import LockError, parse
-from .locks.solver import Locks
+from .locks.parse import NPM, LockError, parse
+from .locks.solver import Locks, npm_major
 from .majors import diff
 
 BRANCH = "sca-backport-work"
@@ -45,8 +46,14 @@ class Pick:
     not_applied: list[str] = field(default_factory=list)  # the ids the pick would close, when it ended in a code of NOT_APPLIED
     held_ids: list[str] = field(default_factory=list)  # the ids the pick would close, when it was held (``hold: ...``)
     until: str = ""  # ``hold: min-age``: the day it is old enough
-    closing: list[str] = field(default_factory=list)  # the ids the commit closes by version math (5.2 rule 5); empty: a non-closing candidate
+    closing: list[str] = field(default_factory=list)  # the ids the commit closes by version math (5.2 rule 5) or may close by a dependency path; empty: a non-closing candidate
+    via_path: list[str] = field(default_factory=list)  # the ids of ``closing`` that only a dependency path of Base links to the commit: credited when the closure confirms them
     retry_trials: int = 0  # the stacks the prerequisite retry built for this closing pick (prune trials and the final one)
+
+    @property
+    def closes_by(self) -> str | None:
+        """``direct`` when a package of a fixable id changes to a safe version, else ``path`` (a parent of the package changes); ``None``: not a closing pick."""
+        return None if not self.closing else "direct" if set(self.closing) - set(self.via_path) else "path"
 
     @property
     def stack_id(self) -> str:
@@ -81,17 +88,21 @@ def closes(changes: list[Change], records: list[Record]) -> list[str]:
     return sorted(ids)
 
 
-def would_close(g: Git, sha: str, changes: list[Change], records: list[Record], poms: Poms) -> list[str]:
-    """The ids a commit would close: by its manifest changes, and by the lock entries it introduces (a lock-only pick of a transitive package)."""
-    ids = set(closes(changes, records))
+def would_close(g: Git, sha: str, changes: list[Change], records: list[Record], poms: Poms, above: Mapping[str, set[str]] | None = None) -> tuple[list[str], list[str]]:
+    """The ids a commit would close: by its manifest changes, and by the lock entries it introduces (a lock-only pick of a transitive package);
+    and, with ``above`` (package -> the packages above it on the dependency paths of Base), the ids whose package a package the commit changes
+    depends on, however far (``via_path``: the closure of section 8 decides whether they close). Returns the first, then the second set minus the first."""
+    ids, names = set(closes(changes, records)), {norm(c.pkg) for c in changes}
     for name, version in hygiene.commit_packages(g, sha, poms, any_host=True):
+        names.add(name)
         for record in records:
             try:
                 if record.cls == "lang" and record.fixable and record.fixed and record.pkg == name and safe_for(version, {"fixed": record.fixed}):
                     ids.add(record.id)
             except VersionError:
                 pass
-    return sorted(ids)
+    via = {r.id for r in records if above and r.cls == "lang" and r.fixable and r.fixed and names & above.get(r.pkg, set())} - ids
+    return sorted(ids), sorted(via)
 
 
 def apply(g: Git, pick: Pick, changes: list[Change], records: list[Record], live=is_dep, regen=None) -> None:
@@ -169,26 +180,31 @@ def lockfiles(g: Git, base: str) -> tuple[list[dict], list[str], dict[str, str]]
                 continue
             if path in names:
                 info.append({"path": path, "format": lock.fmt, "version": lock.version, "entries": len(lock.entries),
-                             "entries_without_integrity": lock.entries_without_integrity})
+                             "entries_without_integrity": lock.entries_without_integrity,
+                             **({"npm_major_source": npm_major(lambda p: g.show(base, p), path)[1]} if lock.fmt == NPM else {})})
     return info, paths, bad
 
 
 def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), branch: str = BRANCH, locks: Locks | None = None,
         allowed: tuple[str, ...] | None = None, rounds: int = ROUNDS, seconds: float = SECONDS, age: hygiene.Age | None = None,
-        held: Mapping[str, tuple] | None = None) -> Stack:
+        held: Mapping[str, tuple] | None = None, parents: Mapping[str, set[str]] | None = None, drop: Collection[str] = ()) -> Stack:
     """The stack of Dev's closing dependency commits and their prerequisites on Base, oldest first, in the checkout ``g`` (left on ``branch``). ``locks`` turns on
     lock regeneration and the solver check (at most ``rounds`` reverts and ``seconds`` in all, then the PR is stopped with
     ``solver-budget``: the lane is then not delivered), ``allowed`` (``allowed_registries``) the lockfile entries of ``hold: new-source``, ``age`` the ``hold: min-age``
-    check, ``held`` the commits ``hold: new-id`` keeps out (key = dev sha, ``*`` = all). A covered lockfile that
+    check, ``held`` the commits ``hold: new-id`` keeps out (key = dev sha, ``*`` = all), ``parents`` the dependency paths of Base (``graph.parents``: a commit
+    that changes a package on a path to a vulnerable one is a closing candidate), ``drop`` the dev shas whose path-only closure the closure of section 8 did not confirm
+    (they are candidates by their own packages only). A covered lockfile that
     does not parse is never dropped: it is reverted with its pick, or the lane is not delivered."""
     base_sha, dev_sha = g("rev-parse", f"{base}^{{commit}}"), g("rev-parse", f"{dev}^{{commit}}")
     merge_base = g("merge-base", base_sha, dev_sha)
     dead = unsupported_lines((p, g.show(base_sha, p)) for p in g.lines("ls-tree", "-r", "--name-only", base_sha) if is_lock(p))
     live = lambda f: is_dep(f) and ecosystem(f) not in dead  # noqa: E731
+    above = {r.pkg: ancestors(parents, r.pkg) for r in records} if parents else None
     sources = None if allowed is None else (base_sha, dev_sha, tuple(allowed))
     show = lambda path: g.show(base_sha, path)  # noqa: E731
     regen = (lambda path: locks.regenerate(g.path, path, show)) if locks else None
     reverted: dict[str, list[str]] = {}  # lock-only picks the solver check took out, with the ids they would close
+    reasons: dict[str, str] = {}  # the same picks -> the solver's message
 
     def build() -> Stack:
         g("checkout", "-q", "-B", branch, base_sha)
@@ -199,7 +215,7 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
         def clear(pick: Pick) -> bool:
             """The checks every pick passes before it is applied, a prerequisite included: not reverted by the solver check, not in Base, no hold of 5.3 to 5.5."""
             if pick.sha in reverted:
-                pick.code, pick.not_applied = "revert: solver", reverted[pick.sha]
+                pick.code, pick.not_applied, pick.detail = "revert: solver", reverted[pick.sha], (reasons[pick.sha],)
             elif pick.sha in named or patch_id(g, f"{pick.sha}^1", pick.sha) in present_ids:
                 pick.code = "skip: already-present"
             elif held and (pick.sha in held or "*" in held):
@@ -277,7 +293,8 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
                 continue
             pick = Pick(sha, g("show", "-s", "--format=%s", sha), files)
             diffs[sha] = diff(g, sha, [f for f in files if live(f)], poms, base_sha)
-            pick.closing = would_close(g, sha, diffs[sha].changes, list(records), poms)
+            direct, pick.via_path = would_close(g, sha, diffs[sha].changes, list(records), poms, None if sha in drop else above)
+            pick.closing = sorted({*direct, *pick.via_path})
             if pick.closing:
                 attempt(pick)
             elif sha in named or patch_id(g, f"{sha}^1", sha) in present_ids:
@@ -309,6 +326,6 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
             return stack
         if time.monotonic() - started > seconds:
             break
-        reverted[newest.sha] = newest.closes
-    stack.unsolved = dict.fromkeys(failing, "solver-budget")
+        reverted[newest.sha], reasons[newest.sha] = newest.closes, "; ".join(f"{f}: {failing[f]}" for f in newest.files if f in failing)
+    stack.unsolved = {path: f"solver-budget: {why}" for path, why in failing.items()}
     return stack
