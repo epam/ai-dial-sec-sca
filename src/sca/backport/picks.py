@@ -53,7 +53,12 @@ class Pick:
     @property
     def closes_by(self) -> str | None:
         """``direct`` when a package of a fixable id changes to a safe version, else ``path`` (a parent of the package changes); ``None``: not a closing pick."""
-        return None if not self.closing else "direct" if set(self.closing) - set(self.via_path) else "path"
+        return None if not self.closing else "direct" if self.direct else "path"
+
+    @property
+    def direct(self) -> list[str]:
+        """The ids of ``closing`` that the commit's own packages close by version math: what a held or failed pick leaves as leftovers."""
+        return [i for i in self.closing if i not in self.via_path]
 
     @property
     def stack_id(self) -> str:
@@ -220,10 +225,10 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
                 pick.code = "skip: already-present"
             elif held and (pick.sha in held or "*" in held):
                 pick.code, pick.detail = "hold: new-id", held.get(pick.sha) or held["*"]
-                pick.held_ids = pick.closing
+                pick.held_ids = pick.direct
             elif hold := hygiene.judge(g, pick.sha, [f for f in pick.files if live(f) or not is_dep(f)], diffs[pick.sha], sources, age):
                 pick.code, pick.detail, pick.until = f"hold: {hold.code}", hold.detail, hold.until
-                pick.held_ids = pick.closing
+                pick.held_ids = pick.direct
             else:
                 return True
             return False
@@ -246,7 +251,7 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
                 return
             mark = g("rev-parse", "HEAD")
             apply(g, pick, diffs[pick.sha].changes, list(records), live, regen)
-            if pick.code in RETRY and (before := prerequisites(pick)):
+            if pick.code in RETRY and pick.direct and (before := prerequisites(pick)):  # a path-only pick gets no retry
                 first = (pick.code, pick.detail)
 
                 def stack(pre: list[Pick], lock) -> bool:
@@ -283,8 +288,9 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
                         undo(q)
                     pick.code, pick.detail, pick.new_sha, pick.locks, pick.how = *first, None, [], ""
             if pick.code in NOT_APPLIED:
-                pick.not_applied = pick.closing
+                pick.not_applied = pick.direct
 
+        cands, predicted = [], set()
         for sha in g.lines("rev-list", "--first-parent", "--reverse", f"{merge_base}..{dev_sha}"):
             if not g("show", "-s", "--format=%P", sha):
                 continue
@@ -294,7 +300,15 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
             pick = Pick(sha, g("show", "-s", "--format=%s", sha), files)
             diffs[sha] = diff(g, sha, [f for f in files if live(f)], poms, base_sha)
             direct, pick.via_path = would_close(g, sha, diffs[sha].changes, list(records), poms, None if sha in drop else above)
-            pick.closing = sorted({*direct, *pick.via_path})
+            pick.closing = direct
+            predicted |= set(direct)
+            cands.append((pick, pick.via_path))
+        for pick, via in cands:  # a path claim: only an id no direct pick predicts, and the first path pick in order keeps it
+            pick.via_path = [i for i in via if i not in predicted]
+            predicted |= set(pick.via_path)
+            pick.closing = sorted({*pick.closing, *pick.via_path})
+        for pick, _ in cands:
+            sha = pick.sha
             if pick.closing:
                 attempt(pick)
             elif sha in named or patch_id(g, f"{sha}^1", sha) in present_ids:

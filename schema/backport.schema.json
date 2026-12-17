@@ -507,7 +507,7 @@
           "entries_without_integrity"
         ],
         "properties": {
-          "npm-major-source": {
+          "npm_major_source": {
             "type": "string"
           },
           "path": {

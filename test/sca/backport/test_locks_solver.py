@@ -1,4 +1,5 @@
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -287,16 +288,41 @@ def test_readmes_are_what_the_pyproject_declares_in_every_form():
     assert solver.readmes("not toml [") == [] and solver.readmes("[project]\nname = 'x'\n") == []
 
 
-def test_only_regular_files_inside_the_tree_are_copied_as_readmes(tmp_path):
-    root = tree(tmp_path / "r", {"svc/pyproject.toml": '[project]\nreadme = "docs/R.md"\n', "svc/docs/R.md": "r\n", "svc/poetry.lock": "x", "svc/build.sh": "evil\n", "outside.md": "o\n"})
-    (root / "svc" / "pyproject.toml").write_text('[project]\nreadme = "docs/R.md"\n[tool.poetry]\nreadme = ["../../outside.md", "/etc/passwd", "missing.md"]\n', "utf-8")
+def readme_tree(tmp_path, declared):
+    return tree(tmp_path / "r", {"svc/pyproject.toml": f"[project]\nreadme = {declared}\n", "svc/docs/R.md": "r\n", "svc/poetry.lock": "x", "svc/build.sh": "evil\n", "outside.md": "o\n"})
+
+
+def copied(tmp_path, root):
     copy = tmp_path / "copy"
     copy.mkdir()
-    assert solver.snapshot(root, "svc/poetry.lock", copy) is None
-    assert sorted(p.relative_to(copy).as_posix() for p in copy.rglob("*") if p.is_file()) == ["svc/docs/R.md", "svc/poetry.lock", "svc/pyproject.toml"]  # nothing else: no build script
+    return solver.snapshot(root, "svc/poetry.lock", copy), sorted(p.relative_to(copy).as_posix() for p in copy.rglob("*") if p.is_file())
+
+
+def test_a_declared_readme_is_copied_with_the_manifest_and_the_lock_and_nothing_else(tmp_path):
+    assert copied(tmp_path, readme_tree(tmp_path, '"docs/R.md"')) == (None, ["svc/docs/R.md", "svc/poetry.lock", "svc/pyproject.toml"])  # no build script
+
+
+@pytest.mark.parametrize("declared", ['"../outside.md"', '"../../etc/passwd"', '"/etc/passwd"', '"missing.md"', '"docs"', '["../outside.md", "docs/R.md"]'])
+def test_a_readme_that_is_outside_the_tree_absolute_absent_or_not_a_file_is_not_copied(tmp_path, declared):
+    why, files = copied(tmp_path, readme_tree(tmp_path, declared))
+    assert why is None and files == (["svc/docs/R.md", "svc/poetry.lock", "svc/pyproject.toml"] if "docs/R.md" in declared else ["svc/poetry.lock", "svc/pyproject.toml"])
+
+
+def test_a_readme_that_is_a_symlink_or_under_one_is_a_reason_and_the_check_fails_with_it(tmp_path):
+    root = readme_tree(tmp_path, '"docs/R.md"')
     try:
         (root / "svc" / "docs" / "R.md").unlink()
         (root / "svc" / "docs" / "R.md").symlink_to(root / "outside.md")
     except OSError:
         pytest.skip("no symlinks here")
-    assert solver.snapshot(root, "svc/poetry.lock", tmp_path / "copy2") == "svc/docs/R.md is a symlink"
+    assert copied(tmp_path, root)[0] == "svc/docs/R.md is a symlink"
+    (root / "svc" / "docs" / "R.md").unlink()
+    (root / "svc" / "docs").rmdir()
+    (root / "elsewhere").mkdir()
+    (root / "svc" / "docs").symlink_to(root / "elsewhere")
+    shutil.rmtree(tmp_path / "copy")
+    assert copied(tmp_path, root)[0] == "svc/docs is a symlink"
+    pyproject = root / "svc" / "pyproject.toml"
+    pyproject.write_text('[tool.poetry]\nname = "x"\nreadme = "docs/R.md"\n', "utf-8")  # the solver check itself fails with that reason
+    (root / "svc" / "poetry.lock").write_text((DATA / "poetry-2.lock").read_text("utf-8"), "utf-8")
+    assert Locks(Poetry()).check(root, "svc/poetry.lock") == "svc/docs is a symlink"

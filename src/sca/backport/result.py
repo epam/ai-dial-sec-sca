@@ -62,7 +62,7 @@ def lockfiles(stack: Stack | None, bumps: Bumps) -> list[dict]:
     redone = {x for p in stack.picks if p.new_sha for x in p.locks} | {f for b in bumps.bumps if b.new_sha for f in b.files if is_lock(f)}
     return [{"path": x["path"], "regenerated": x["path"] in redone, "solver": {"command": SOLVERS.get(x["format"], x["format"]), "ok": x["path"] not in stack.unsolved,
                                                                                                          **({"detail": stack.unsolved[x["path"]]} if x["path"] in stack.unsolved else {})},
-             "entries_without_integrity": x["entries_without_integrity"], **({"npm-major-source": x["npm_major_source"]} if x.get("npm_major_source") else {})} for x in stack.lockfiles]
+             "entries_without_integrity": x["entries_without_integrity"], **({"npm_major_source": x["npm_major_source"]} if x.get("npm_major_source") else {})} for x in stack.lockfiles]
 
 
 def file_class(path: str) -> str:

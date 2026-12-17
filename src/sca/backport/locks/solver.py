@@ -120,7 +120,8 @@ def readmes(text: str) -> list[str]:
 def snapshot(root: Path, lock: str, dest: Path) -> str | None:
     """Copy into ``dest`` the files the package manager needs for ``lock`` (manifests, locks, config of its directory tree, so npm
     workspace members and uv members are there, and the root config, and the readme files a ``pyproject.toml`` declares); a symlink in that set
-    is a reason, nothing is followed. A declared readme that is absent, not a regular file or outside the tree is not copied."""
+    is a reason (the check then fails with it, as for any other file of the set), nothing is followed. A declared readme that is a symlink or under
+    one is that reason too; one that is absent, not a regular file, absolute or outside the tree (``..``) is not copied."""
     top = root / PurePosixPath(lock).parent
     for name in PM_CONFIG:
         if linked(root / name):

@@ -28,7 +28,6 @@ from .locks.parse import LockError, parse
 
 GRADLE_FAILED, LOCK_UNPARSABLE, NO_VERSION, RATE_LIMIT, NO_LOCK, VERSION_UNPARSABLE, TIME_BUDGET = (
     f"unpredicted: {x}" for x in ("gradle-resolution", "lock-unparsable", "no-version", "rate-limit", "no-lock", "version-unparsable", "time-budget"))
-GRAPH = ".sca-gradle-graph"  # in the scratch tree: the dependency graph files of the init script, written by the same run as the lockfiles
 GENERATOR = Path(__file__).resolve().parents[1] / "gradle" / "generate_lockfiles.sh"  # the script of the action generate_gradle_lockfiles
 LOCKS = ("package-lock.json", "npm-shrinkwrap.json", "poetry.lock", "uv.lock")
 PINS = ("requirements*.txt", "constraints*.txt")  # exact ``==`` pins are the resolved versions of Python packages without a lock (the files Trivy reads)
@@ -53,28 +52,30 @@ class Unresolved(RuntimeError):
         self.reason = reason
 
 
-Generator = Callable[[Path, float], None]  # a Gradle build directory, the seconds it may take -> writes its ``gradle.lockfile`` files and the graph files in ``GRAPH``; raises ``Unresolved``
+Generator = Callable[[Path, float], list[str] | None]  # a Gradle build directory, the seconds it may take -> writes its ``gradle.lockfile`` files, returns the texts of the graph files of the same run (None: it has none); raises ``Unresolved``
 
 
 def script_generator(env: Mapping[str, str] | None = None) -> Generator:
     """The daily scan's generator (``generate_lockfiles.sh``: ``sca java`` picks the JDK of the wrapper, 3 attempts with pauses on a timeout or a
     repository outage or rate limit), run with ``env`` (``GPR_*``), the interpreter of the engine and the time it may take (the attempt timeout is
     capped by it, the whole run is killed at it: ``time-budget``). It says ``gradle-failure: rate-limit`` when the logs of the last attempt show HTTP 429."""
-    def run(tree: Path, seconds: float) -> None:
+    def run(tree: Path, seconds: float) -> list[str]:
         limit = {"GRADLE_ATTEMPT_TIMEOUT": f"{max(1, min(ATTEMPT_TIMEOUT, int(seconds)))}s"}
-        with tempfile.TemporaryDirectory(prefix="sca-gradle-out-") as out:
+        with tempfile.TemporaryDirectory(prefix="sca-gradle-graph-") as graph, tempfile.TemporaryDirectory(prefix="sca-gradle-out-") as out:
             # its own session (POSIX): at the budget the whole process group dies, Gradle and its daemons with the script
             proc = subprocess.Popen(["bash", str(GENERATOR)], cwd=tree, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
-                                    env={**os.environ, **limit, **(env or {}), "PYTHON": sys.executable, "GRAPH_DIR": str(tree / GRAPH), "GITHUB_OUTPUT": f"{out}/output"})
+                                    env={**os.environ, **limit, **(env or {}), "PYTHON": sys.executable, "GRAPH_DIR": f"{graph}/graph", "GITHUB_OUTPUT": f"{out}/output"})
             try:
                 stdout, stderr = proc.communicate(timeout=max(1, seconds))
             except subprocess.TimeoutExpired as error:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.communicate()
                 raise Unresolved(TIME_BUDGET, "gradle: the time budget of the line ran out") from error
+            texts = [p.read_text("utf-8", "replace") for p in sorted(Path(graph, "graph").glob("*.json")) if p.is_file() and not p.is_symlink()]
         if proc.returncode:
             rate = stdout.strip().endswith("gradle-failure: rate-limit")
             raise Unresolved(RATE_LIMIT if rate else GRADLE_FAILED, f"gradle: {tail(stderr + chr(10) + stdout)}")  # stdout last: the Gradle log and the class line are the end of the tail
+        return texts
 
     return run
 
@@ -177,9 +178,9 @@ class Gradle:
                 try:
                     if lfs:
                         lfs_tree(g, sha, tree, start + left, self.git_env)
-                    self.generate(tree, start + left - time.monotonic())
+                    graph = self.generate(tree, start + left - time.monotonic())
                     found = {p.relative_to(tree).as_posix(): p.read_text("utf-8", "replace") for p in sorted(tree.rglob("*.lockfile")) if p.is_file() and not p.is_symlink()}
-                    self.graphs[key] = [p.read_text("utf-8", "replace") for p in sorted((tree / GRAPH).glob("*.json")) if p.is_file() and not p.is_symlink()]
+                    self.graphs[key] = list(graph or ())
                 except Unresolved as error:
                     failure = error
                 finally:

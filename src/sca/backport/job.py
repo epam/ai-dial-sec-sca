@@ -185,28 +185,34 @@ def build(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
     g("checkout", "-q", "-B", picks.BRANCH, base_sha)
     g("reset", "-q", "--hard")
 
+    def judge(built):
+        """The closure of the built stack by resolved versions (RD16); the Trivy diff of Base and the result is its cross-check."""
+        head = g("rev-parse", "HEAD")
+        if not built.stack or built.failed:
+            return resolve.Closure(frozenset(), {}, {}), {"scanner": "unavailable: nothing delivered", "before_ids": [], "after_ids": []}
+        after = {f.id for f in t.scanner.scan(g, head)}
+        before = resolve.read(g, base_sha, t.gradle)
+        clo = resolve.closure(records, before, resolve.read(g, head, None if before.failures.get("maven") else t.gradle), built.base_ids, after)  # a failed Base resolution needs no second one
+        fixable = found.fixable_for("deps")
+        return clo, {"scanner": f"trivy {j.trivy_version}", "before_ids": [i for i in fixable if i in built.base_ids], "after_ids": sorted(after & set(fixable))}
+
     def deps(drop):
         built = build_deps(t, ev, g, records, drop)
         if built.stack and built.stack.unsolved:  # the solver check failed with no lock-only pick left to revert (5.4): nothing is delivered, an open PR is left as is
             built = unapplied(built)  # the lane is ``skip: lock`` and its ids ``not-applied``
-        head = g("rev-parse", "HEAD")
-        clo, pred = resolve.Closure(frozenset(), {}, {}), {"scanner": "unavailable: nothing delivered", "before_ids": [], "after_ids": []}
-        if built.stack and not built.failed:  # closure by resolved versions (RD16); the Trivy diff of Base and the result is its cross-check
-            after = {f.id for f in t.scanner.scan(g, head)}
-            before = resolve.read(g, base_sha, t.gradle)
-            clo = resolve.closure(records, before, resolve.read(g, head, None if before.failures.get("maven") else t.gradle), built.base_ids, after)  # a failed Base resolution needs no second one
-            fixable = found.fixable_for("deps")
-            pred = {"scanner": f"trivy {j.trivy_version}", "before_ids": [i for i in fixable if i in built.base_ids], "after_ids": sorted(after & set(fixable))}
-        return built, clo, pred
+        return (built, *judge(built))
 
     if lane == "deps":
         built, clo, pred = deps(frozenset())
-        if drop := {p.sha for p in built.stack.picks if p.new_sha and p.closes_by == "path" and not set(p.via_path) & clo.closed} if built.stack and not built.failed else None:
+        if gone := unconfirmed(built, clo):
             g("checkout", "-q", "-B", picks.BRANCH, base_sha)  # 5.2 rule 5: a pick linked by a path only that the closure does not confirm is not delivered; the stack is built once more
             g("reset", "-q", "--hard")
-            built, clo, pred = deps(frozenset(drop))
+            built, clo, pred = deps(frozenset(gone))
+        while gone := unconfirmed(built, clo):  # no second rebuild: the commits that remain are replayed without them
+            remove_picks(g, built, base_sha, gone)
+            clo, pred = judge(built)
         for p in built.stack.picks if built.stack else ():
-            p.closes = sorted({*p.closes, *(set(p.via_path) & clo.closed if p.new_sha else ())})  # the path ids the closure confirmed
+            p.closes = sorted({*p.closes, *(claim(built, p) & clo.closed if p.new_sha else ())})  # the path ids the closure confirmed
     else:
         built, clo, pred = build_image(t, ev, g, records, found, base_sha), resolve.Closure(frozenset(), {}, {}), {"scanner": "unavailable: nothing delivered", "before_ids": [], "after_ids": []}
     head = g("rev-parse", "HEAD")
@@ -239,6 +245,40 @@ def build(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
         ci=ev.ci, codes=[*codes, *(["dry-run"] if j.dry_run or policy.dry_run else [])], branch=branch, pr=info,
         skipped=result.skipped_inputs(g, built.stack, built.bumps, base_sha, dev_sha), dry_run=j.dry_run or policy.dry_run, writes=writes, deps=extra)
     return doc, render.body(doc) if verdict.pr in ("created", "updated") else None
+
+
+def claim(built: SimpleNamespace, pick: picks.Pick) -> set[str]:
+    """The ids a path pick may be credited with: its claim, but not an id a bump of the stack closes directly."""
+    return set(pick.via_path) - {i for b in built.bumps.bumps if b.new_sha for i in b.ids}
+
+
+def unconfirmed(built: SimpleNamespace, clo: resolve.Closure) -> set[str]:
+    """The dev shas of the landed path-only picks whose claim the closure did not confirm (an unpredicted id is not confirmed either)."""
+    if not built.stack or built.failed:
+        return set()
+    return {p.sha for p in built.stack.picks if p.new_sha and p.closes_by == "path" and not claim(built, p) & clo.closed}
+
+
+def remove_picks(g: Git, built: SimpleNamespace, base_sha: str, gone: set[str]) -> None:
+    """Take the landed picks of the dev shas ``gone`` out of the built stack without a rebuild (no solver, no scan of its own): the other commits are
+    replayed on Base in their order; a replay that conflicts fails the lane. The removed picks end ``skip: no-closure``."""
+    dropped = {p.new_sha for p in built.stack.picks if p.sha in gone and p.new_sha}
+    moved = {}
+    g("reset", "-q", "--hard", base_sha)
+    for sha in g.lines("rev-list", "--reverse", f"{base_sha}..{built.stack.head}"):
+        if sha in dropped:
+            continue
+        if g.raw("cherry-pick", "--allow-empty", "--keep-redundant-commits", sha, check=False).returncode:
+            g.raw("cherry-pick", "--abort", check=False)
+            raise RuntimeError(f"the stack without {', '.join(sorted(gone))} does not replay on Base")
+        moved[sha] = g("rev-parse", "HEAD")
+    built.stack.head = g("rev-parse", "HEAD")
+    for p in built.stack.picks:
+        if p.sha in gone and p.new_sha:
+            p.code, p.detail, p.new_sha, p.locks, p.how, p.closing, p.via_path, p.closes = "skip: no-closure", (), None, [], "", [], [], []
+        elif p.new_sha:
+            p.new_sha = moved[p.new_sha]
+    built.bumps.bumps = [replace(b, new_sha=moved[b.new_sha]) if b.new_sha else b for b in built.bumps.bumps]
 
 
 def build_deps(t: Tools, ev: evaluate.Result, g: Git, records: list, drop: frozenset[str] = frozenset()) -> SimpleNamespace:

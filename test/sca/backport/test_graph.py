@@ -8,13 +8,15 @@ import pytest
 from fakes import FakeRegistry
 from sim import Sim
 from test_picks import Line
+from test_picks_locks import manifest as manifest_of, npm_lock as lock_of, runner as lock_runner
 from worlds import NOW, vuln
 
-from sca.backport import graph, picks, resolve, result
+from sca.backport import bumps, graph, job, picks, resolve, result
 from sca.backport.bumps import Bumps
 from sca.backport.findings import Record
 from sca.backport.gitrepo import Git
 from sca.backport.gradle import Poms
+from sca.backport.locks.solver import Locks
 
 LOCK = "package-lock.json"
 GRAPH = {"schema_version": 1, "project": ":", "project_dir": ".", "configurations": {
@@ -72,8 +74,8 @@ def test_the_document_names_how_a_pick_closes_and_the_lockfile_the_npm_source_an
                         unsolved={"svc/poetry.lock": "poetry check --lock: Declared README file does not exist"})
     assert result.deps_lane(None, stack, Bumps(), SimpleNamespace(closed={}))["picks"][0]["closes_by"] == "path"
     npm, poetry = result.lockfiles(stack, Bumps())
-    assert npm["npm-major-source"] == "packageManager" and npm["solver"]["ok"] and "detail" not in npm["solver"]
-    assert "npm-major-source" not in poetry and poetry["solver"]["ok"] is False and "README" in poetry["solver"]["detail"]
+    assert npm["npm_major_source"] == "packageManager" and npm["solver"]["ok"] and "detail" not in npm["solver"]
+    assert "npm_major_source" not in poetry and poetry["solver"]["ok"] is False and "README" in poetry["solver"]["detail"]
 
 
 # -- the Gradle graph of the same resolution run ---------------------------------------------------------------------------------------------
@@ -88,9 +90,7 @@ class Generator:
 
     def __call__(self, tree, seconds=60):
         (tree / "gradle.lockfile").write_text("io.x:mid:1.0=runtimeClasspath\n", "utf-8")
-        if self.graph:
-            (tree / resolve.GRAPH).mkdir()
-            (tree / resolve.GRAPH / "graph-%3A.json").write_text(json.dumps(GRAPH), "utf-8")
+        return [json.dumps(GRAPH)] if self.graph else None
 
 
 def test_the_gradle_edges_come_from_the_run_that_wrote_the_lockfiles_once_per_build(git_repo):
@@ -124,9 +124,8 @@ def gradle_world(sim, child_of):
         def __call__(self, tree, seconds=60):
             version = (tree / "gradle.properties").read_text("utf-8").split("=")[1].strip()
             (tree / "gradle.lockfile").write_text(f"io.x:app-lib:{version}=runtimeClasspath\nio.x:leaf:{child_of(version)}=runtimeClasspath\n", "utf-8")
-            (tree / resolve.GRAPH).mkdir()
-            (tree / resolve.GRAPH / "graph-%3A.json").write_text(json.dumps({"configurations": {"runtimeClasspath": {"direct": [f"io.x:app-lib:{version}"], "modules": {
-                f"io.x:app-lib:{version}": [f"io.x:leaf:{child_of(version)}"], f"io.x:leaf:{child_of(version)}": []}}}}), "utf-8")
+            return [json.dumps({"configurations": {"runtimeClasspath": {"direct": [f"io.x:app-lib:{version}"], "modules": {
+                f"io.x:app-lib:{version}": [f"io.x:leaf:{child_of(version)}"], f"io.x:leaf:{child_of(version)}": []}}}})]
 
     files = {**GRADLE, "build.gradle": 'dependencies {\n    implementation "io.x:app-lib:$libVersion"\n}\n', "gradle.properties": "libVersion=1.1\n"}
     for branch in ("release-1.2", "development"):
@@ -159,3 +158,95 @@ def test_a_pick_linked_by_a_path_that_the_closure_does_not_confirm_is_dropped_wi
     assert (pick["code"], pick["closes_by"], pick["closes"], pick["commit"]) == ("skip: no-closure", None, [], None) and doc["lanes"]["deps"]["closed"] == []
     assert "libVersion=1.2" in scanned and doc["stack"] == [] and sim.origin.git("rev-parse", "release-1.2") == doc["base"]["sha"]  # the pick was built and judged first, then dropped
     assert [r["id"] for r in doc["leftovers"]] == ["CVE-L"]
+
+
+# -- the review rules: claims, the leftovers of a held or failed pick, the retry, the removal after the rebuild ------------------------------------
+def parent_line(git_repo, bumps):
+    """A line whose ``parent`` depends on ``child``; ``bumps`` are the dev commits ``(version of parent, version of child)``."""
+    line = Line(git_repo, {"package.json": manifest(), LOCK: npm_lock()})
+    for parent, child in bumps:
+        line.dev(f"bump parent {parent}", {"package.json": manifest(parent), LOCK: npm_lock(parent, child)})
+    return line
+
+
+CHILD = [Record("CVE-C", "child", "lang", "HIGH", False, True, "1.0.5")]
+PARENTS = {"child": {"parent"}}
+
+
+def test_only_the_first_path_pick_keeps_a_claim_and_a_pick_without_one_is_no_closure_before_the_build(git_repo):
+    line = parent_line(git_repo, [("1.1.0", "1.0.0"), ("1.1.1", "1.0.0")])
+    first, second = line.run(CHILD, parents=PARENTS).picks
+    assert (first.code, first.via_path, first.closes_by) == ("picked: full", ["CVE-C"], "path")
+    assert (second.code, second.closing, second.via_path, second.closes_by, second.new_sha) == ("skip: no-closure", [], [], None, None)
+
+
+def test_an_id_a_direct_pick_predicts_is_no_path_claim(git_repo):
+    line = parent_line(git_repo, [("1.1.0", "1.0.0"), ("1.1.0", "1.0.5")])  # the second commit moves child to the safe version itself
+    first, second = line.run(CHILD, parents=PARENTS).picks
+    assert (first.code, first.closing) == ("skip: no-closure", [])
+    assert (second.code, second.closing, second.via_path, second.closes_by) == ("picked: full", ["CVE-C"], [], "direct")
+
+
+def test_a_held_pick_leaves_only_its_direct_ids_as_leftovers_a_path_id_never(git_repo):
+    line = parent_line(git_repo, [("1.1.0", "1.0.0")])
+    pick = line.run(CHILD, parents=PARENTS, held={"*": ("CVE-X",)}).picks[0]
+    assert (pick.code, pick.held_ids, pick.closing) == ("hold: new-id", [], ["CVE-C"])
+    records = [Record("CVE-P", "parent", "lang", "HIGH", False, True, "1.1.0"), *CHILD]
+    both = line.run(records, parents=PARENTS, held={"*": ("CVE-X",)}).picks[0]
+    assert (both.closing, both.via_path, both.held_ids) == (["CVE-C", "CVE-P"], ["CVE-C"], ["CVE-P"])
+
+
+@pytest.mark.parametrize("record, parents, retries, not_applied", [
+    (Record("CVE-1", "lodash", "lang", "HIGH", False, True, "1.2.0"), None, 1, ["CVE-1"]),  # the control: a direct pick is retried with its prerequisite
+    (Record("CVE-D", "dep", "lang", "HIGH", False, True, "9"), {"dep": {"lodash"}}, 0, []),  # a path pick is not
+])
+def test_a_path_pick_that_fails_leaves_no_not_applied_id_and_starts_no_prerequisite_retry(git_repo, record, parents, retries, not_applied):
+    line = Line(git_repo, {"package.json": manifest_of(m="1.0.0", q="1.0.0"), LOCK: lock_of(q="1")})
+    line.base("base lock", {LOCK: lock_of("1.0.5", q="1")})
+    line.dev("bump q", {"package.json": manifest_of(m="1.0.0", q="1.0.1"), LOCK: lock_of(q="2")})  # a non-closing candidate on the same files
+    line.dev("bump lodash", {"package.json": manifest_of("1.2.0", m="1.0.0", q="1.0.1"), LOCK: lock_of("1.2.0", q="2")})
+    r = lock_runner(regen=lambda cwd: '"^1.2.0"' in (cwd / "package.json").read_text("utf-8"))
+    stack = picks.run(Git(line.repo.path), "release", "main", Poms(FakeRegistry(NOW)), [record], locks=Locks(r, env={}), parents=parents)
+    pick = stack.picks[1]
+    assert (pick.code, pick.retry_trials, pick.not_applied) == ("skip: lock", retries, not_applied)
+
+
+def stacked(git_repo, bumps):
+    """The picks of ``parent_line`` run to a built stack, as ``job.build`` has it: the checkout is on the stack branch."""
+    line = parent_line(git_repo, bumps)
+    g = Git(line.repo.path)
+    stack = line.run(CHILD, parents=PARENTS)
+    return g, stack, SimpleNamespace(stack=stack, bumps=Bumps(), failed=False)
+
+
+def test_unconfirmed_names_the_landed_path_picks_whose_claim_is_not_closed_and_a_bump_takes_an_id_from_the_claim(git_repo):
+    g, stack, built = stacked(git_repo, [("1.1.0", "1.0.0")])
+    pick = stack.picks[0]
+    assert job.unconfirmed(built, resolve.Closure(frozenset({"CVE-C"}), {}, {}, {})) == set()
+    assert job.unconfirmed(built, resolve.Closure(frozenset(), {"CVE-C": resolve.NO_LOCK}, {}, {})) == {pick.sha}  # unpredicted is not confirmed
+    built.bumps = Bumps([bumps.Bump("child", "npm", "1.0.0", "1.0.5", ["CVE-C"], new_sha="b" * 40)])
+    assert job.claim(built, pick) == set() and job.unconfirmed(built, resolve.Closure(frozenset({"CVE-C"}), {}, {}, {})) == {pick.sha}
+
+
+def two_files(parent, extra):
+    data = json.loads(npm_lock(parent))
+    data["packages"]["node_modules/extra"] = {"version": extra, "resolved": f"https://registry.npmjs.org/extra-{extra}.tgz", "integrity": f"sha512-extra{extra}"}
+    return {"package.json": json.dumps({"name": "app", "engines": {"npm": "10.x"}, "dependencies": {"parent": f"^{parent}", "pad1": "1.0.0", "pad2": "1.0.0", "pad3": "1.0.0", "extra": f"^{extra}"}}, indent=2) + "\n",
+            LOCK: json.dumps(data, indent=2) + "\n"}
+
+
+def test_a_path_pick_is_taken_out_of_the_built_stack_without_a_rebuild_and_the_other_commits_are_replayed_with_their_new_ids(git_repo):
+    line = Line(git_repo, two_files("1.0.0", "1.0.0"))
+    line.dev("bump parent", two_files("1.1.0", "1.0.0"))  # a path pick for child
+    line.dev("bump extra", two_files("1.1.0", "1.0.1"))  # a direct pick for extra, on top of the first
+    g = Git(line.repo.path)
+    records = [*CHILD, Record("CVE-E", "extra", "lang", "HIGH", False, True, "1.0.1")]
+    stack = line.run(records, parents=PARENTS)
+    built = SimpleNamespace(stack=stack, bumps=Bumps(), failed=False)
+    first, second = stack.picks
+    assert (first.closes_by, second.closes_by, first.code, second.code) == ("path", "direct", "picked: full", "picked: full")
+    before = second.new_sha
+    job.remove_picks(g, built, stack.base, {first.sha})
+    assert (first.code, first.new_sha, first.closing, first.closes_by) == ("skip: no-closure", None, [], None)
+    assert second.new_sha != before and g("rev-parse", "HEAD") == second.new_sha == stack.head and g("rev-list", "--count", f"{stack.base}..HEAD") == "1"
+    assert g("status", "--porcelain") == "" and "1.0.1" in g.show("HEAD", "package.json")
