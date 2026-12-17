@@ -168,18 +168,18 @@ MANIFESTS = ("package.json", "pyproject.toml")
 ROUNDS, SECONDS = 10, 3600.0  # the budget of the revert loop
 
 
-def lockfiles(g: Git, base: str) -> tuple[list[dict], list[str], dict[str, str]]:
+def lockfiles(g: Git, base: str, rev: str = "HEAD") -> tuple[list[dict], list[str], dict[str, str]]:
     """The lockfiles the solver check covers: those changed in ``base..HEAD`` and those whose directory's manifest changed. Returns
     the info of the parsed changed ones (path, format, version, entries, entries_without_integrity), the covered paths and, per
     covered lockfile that does not parse, the reason."""
-    names = set(g.lines("diff", "--name-only", "--no-renames", base, "HEAD"))
+    names = set(g.lines("diff", "--name-only", "--no-renames", base, rev))
     dirs = {posixpath.dirname(n) for n in names if posixpath.basename(n) in MANIFESTS}
     info, bad, paths = [], {}, []
-    for path in g.lines("ls-tree", "-r", "--name-only", "HEAD"):
+    for path in g.lines("ls-tree", "-r", "--name-only", rev):
         if matches(path, SUPPORTED) and (path in names or posixpath.dirname(path) in dirs):
             paths.append(path)
             try:
-                lock = parse(path, g.show("HEAD", path))
+                lock = parse(path, g.show(rev, path))
             except LockError as error:
                 bad[path] = str(error)
                 continue
@@ -290,7 +290,7 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
             if pick.code in NOT_APPLIED:
                 pick.not_applied = pick.direct
 
-        cands, predicted = [], set()
+        cands, predicted = [], set()  # predicted: the ids a direct candidate closes
         for sha in g.lines("rev-list", "--first-parent", "--reverse", f"{merge_base}..{dev_sha}"):
             if not g("show", "-s", "--format=%P", sha):
                 continue
@@ -302,15 +302,16 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
             direct, pick.via_path = would_close(g, sha, diffs[sha].changes, list(records), poms, None if sha in drop else above)
             pick.closing = direct
             predicted |= set(direct)
-            cands.append((pick, pick.via_path))
-        for pick, via in cands:  # a path claim: only an id no direct pick predicts, and the first path pick in order keeps it
-            pick.via_path = [i for i in via if i not in predicted]
-            predicted |= set(pick.via_path)
-            pick.closing = sorted({*pick.closing, *pick.via_path})
-        for pick, _ in cands:
+            cands.append((pick, direct, pick.via_path))
+        claimed: set[str] = set()  # the path ids a path pick that landed holds
+        for pick, direct, via in cands:  # a path claim: only an id no direct pick predicts and no earlier path pick that landed holds
+            pick.via_path = [i for i in via if i not in predicted and i not in claimed]
+            pick.closing = sorted({*direct, *pick.via_path})
             sha = pick.sha
             if pick.closing:
                 attempt(pick)
+                if pick.new_sha:
+                    claimed |= set(pick.via_path)
             elif sha in named or patch_id(g, f"{sha}^1", sha) in present_ids:
                 pick.code = "skip: already-present"
             else:

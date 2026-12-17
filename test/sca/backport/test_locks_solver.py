@@ -251,8 +251,10 @@ def test_a_symlink_inside_the_copied_set_fails_the_check_and_the_copy_has_only_w
     runner = Runner({"npm": "10.9.2"}, {"npm ci": lambda cwd: seen.append(sorted(p.relative_to(cwd).as_posix() for p in cwd.rglob("*") if p.is_file())) and 0})
     assert Locks(runner).check(root, "package-lock.json") is None
     assert seen == [["libs/m/package.json", "package-lock.json", "package.json"]]  # no sources, workspace members kept
-    links(monkeypatch, "/libs/m")
-    assert "libs/m is a symlink" in Locks(runner).check(root, "package-lock.json")
+    links(monkeypatch, "/libs/m")  # a symlinked workspace directory is skipped, not a reason (D4); a symlinked copied file is one
+    assert Locks(runner).check(root, "package-lock.json") is None and seen[-1] == ["package-lock.json", "package.json"]
+    links(monkeypatch, "/package.json")
+    assert "package.json is a symlink" in Locks(runner).check(root, "package-lock.json")
 
 
 # -- E1: the readme of a pyproject in the solver copy -------------------------------------------------------------------------------------------
@@ -326,3 +328,32 @@ def test_a_readme_that_is_a_symlink_or_under_one_is_a_reason_and_the_check_fails
     pyproject.write_text('[tool.poetry]\nname = "x"\nreadme = "docs/R.md"\n', "utf-8")  # the solver check itself fails with that reason
     (root / "svc" / "poetry.lock").write_text((DATA / "poetry-2.lock").read_text("utf-8"), "utf-8")
     assert Locks(Poetry()).check(root, "svc/poetry.lock") == "svc/docs is a symlink"
+
+
+# -- D4, D5 --------------------------------------------------------------------------------------------------------------------------------------
+def test_a_symlinked_directory_is_skipped_not_a_reason_and_a_symlinked_lock_directory_still_is(tmp_path):
+    root = tree(tmp_path / "r", {"package.json": "{}", "package-lock.json": NPM_LOCK, "other/keep.txt": "k\n"})
+    try:
+        (root / ".agents").mkdir()
+        (root / ".agents" / "skills").symlink_to(root / "other")
+        (root / "lib").symlink_to(root / "other")
+    except OSError:
+        pytest.skip("no symlinks here")
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    assert solver.snapshot(root, "package-lock.json", copy) is None
+    assert sorted(p.name for p in copy.rglob("*") if p.is_file()) == ["package-lock.json", "package.json"]
+    (root / "svc").symlink_to(root / "other")
+    assert solver.symlink(root, "svc/package-lock.json") == "svc is a symlink"
+
+
+def test_npm_runs_with_the_update_notifier_off_and_its_error_lines_come_first_within_the_tail():
+    runner = Runner({"npm": "10.9.2"})
+    Locks(runner).go(["npm", "install"], Path("."))
+    Locks(runner).go(["uv", "lock"], Path("."))
+    assert runner.calls[0][2]["NPM_CONFIG_UPDATE_NOTIFIER"] == "false" and "NPM_CONFIG_UPDATE_NOTIFIER" not in runner.calls[1][2]
+    noise = "npm notice New major version of npm available! 10.9.2 -> 11.6.2\n" * 80
+    text = "npm error code ERESOLVE\nnpm error Could not resolve dependency\n" + noise + "npm ERR! last line\n"
+    kept = solver.trimmed(text)
+    assert kept.startswith("npm error code ERESOLVE\nnpm error Could not resolve dependency\nnpm ERR! last line\n") and len(kept) <= solver.TAIL and "npm notice" in kept
+    assert solver.brief(kept).startswith("npm error code") and solver.trimmed("a\n" * 2000) == ("a\n" * 2000)[-solver.TAIL:] and solver.brief("x" * 500) == "x" * 300

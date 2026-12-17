@@ -419,7 +419,7 @@ def check_lock_entries(g: Git, doc: Mapping, commits: Sequence[Commit], dev_sha:
     """Check 6: every changed lockfile is one ``locks/parse.py`` reads and parses at the commit, its parent, Base and Dev, and the commit adds
     no entry from a host outside ``allowed`` that Base and Dev lack (``hygiene.lock_source``, the producer's own rule 6 check). Then a
     consistency check of the document: ``doc.lockfiles`` lists, as ``picks.lockfiles`` measures them at the last pick (where ``run`` measures
-    them, before the bumps), the supported lockfiles changed since Base with their ``entries_without_integrity``."""
+    them, before the bumps), the supported lockfiles changed since Base, and, measured at the tip, those only a bump changed, with their ``entries_without_integrity``."""
     base = commits[0].parents[0]
     for c in commits:
         paths = [e.path for e in c.entries if files.is_lock(e.path)]
@@ -430,8 +430,11 @@ def check_lock_entries(g: Git, doc: Mapping, commits: Sequence[Commit], dev_sha:
     last = next((c.sha for c in reversed(commits) if kind(c) == "pick"), None)
     measured = {e.path: parse_lock(e.path, g.show(last, e.path)).entries_without_integrity
                 for e in (between(g, base, last).values() if last else ()) if e.new and files.matches(e.path, hygiene.LOCKS)}
+    if commits:  # a lockfile only a bump changed: measured at the tip
+        measured |= {e.path: parse_lock(e.path, g.show(commits[-1].sha, e.path)).entries_without_integrity
+                     for e in between(g, base, commits[-1].sha).values() if e.new and files.matches(e.path, hygiene.LOCKS) and e.path not in measured}
     if measured != {x["path"]: x["entries_without_integrity"] for x in doc.get("lockfiles", [])}:
-        raise Refusal("lock-entries", f"entries without integrity {measured} at the last pick, {doc.get('lockfiles')} in the document")
+        raise Refusal("lock-entries", f"entries without integrity {measured} at the last pick and the tip, {doc.get('lockfiles')} in the document")
 
 
 def check_identity(g: Git, commits: Sequence[Commit], app: Identity | None = None) -> None:

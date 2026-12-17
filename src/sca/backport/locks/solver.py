@@ -37,11 +37,30 @@ class ToolError(RuntimeError):
     """No toolchain of the right major for the lockfile."""
 
 
+NPM_ERROR = re.compile(r"^npm (?:error|ERR!)", re.M)
+
+
+def trimmed(text: str) -> str:
+    """The output kept of a tool: the last ``TAIL`` characters, but the ``npm error`` / ``npm ERR!`` lines first when there are any (the update notices
+    of npm come last and would hide them), then the rest of the tail, within ``TAIL``."""
+    if not NPM_ERROR.search(text):
+        return text[-TAIL:]
+    lines = text.splitlines()
+    errors = "\n".join(l for l in lines if NPM_ERROR.match(l))[:TAIL]
+    return (errors + "\n" + "\n".join(l for l in lines if not NPM_ERROR.match(l))[-TAIL:])[:TAIL]
+
+
+def brief(out: str) -> str:
+    """The reason text of a tool output: the start when it begins with npm error lines, else the last 300 characters."""
+    out = out.strip()
+    return out[:300] if NPM_ERROR.match(out) else out[-300:]
+
+
 def run(cmd: list[str], cwd: Path, env: dict[str, str], timeout: int = 1800) -> tuple[int, str]:
     try:
         done = subprocess.run([shutil.which(cmd[0], path=env.get("PATH")) or cmd[0], *cmd[1:]], cwd=cwd, env=env, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=timeout, check=False)
-        return done.returncode, (done.stdout + done.stderr)[-TAIL:]
+        return done.returncode, trimmed(done.stdout + done.stderr)
     except FileNotFoundError as error:
         return 127, f"command not found: {error}"
     except subprocess.TimeoutExpired:
@@ -120,8 +139,8 @@ def readmes(text: str) -> list[str]:
 def snapshot(root: Path, lock: str, dest: Path) -> str | None:
     """Copy into ``dest`` the files the package manager needs for ``lock`` (manifests, locks, config of its directory tree, so npm
     workspace members and uv members are there, and the root config, and the readme files a ``pyproject.toml`` declares); a symlink in that set
-    is a reason (the check then fails with it, as for any other file of the set), nothing is followed. A declared readme that is a symlink or under
-    one is that reason too; one that is absent, not a regular file, absolute or outside the tree (``..``) is not copied."""
+    is a reason (the check then fails with it, as for any other file of the set), nothing is followed. A symlinked directory is skipped, not a reason
+    (it holds nothing of the set); the lock's own directory or a parent of it that is one is (``symlink``). A declared readme that is a symlink or under one is a reason; one that is absent, not a regular file, absolute or outside the tree (``..``) is not copied."""
     top = root / PurePosixPath(lock).parent
     for name in PM_CONFIG:
         if linked(root / name):
@@ -129,10 +148,10 @@ def snapshot(root: Path, lock: str, dest: Path) -> str | None:
         if (root / name).is_file():
             shutil.copyfile(root / name, dest / name)
     for directory, dirs, files in os.walk(top):
-        found = [d for d in dirs if linked(Path(directory, d))] + [f for f in files if f in COPY and linked(Path(directory, f))]
+        found = [f for f in files if f in COPY and linked(Path(directory, f))]
         if found:
             return f"{Path(directory, found[0]).relative_to(root).as_posix()} is a symlink"
-        dirs[:] = [d for d in dirs if d not in SKIP_COPY]
+        dirs[:] = [d for d in dirs if d not in SKIP_COPY and not linked(Path(directory, d))]  # a symlinked directory is not walked: nothing of it is copied
         target = dest / Path(directory).relative_to(root)
         for name in (f for f in files if f in COPY):
             target.mkdir(parents=True, exist_ok=True)
@@ -174,6 +193,8 @@ class Locks:
             env = {**self.base, "HOME": home, "USERPROFILE": home, "APPDATA": home, "LOCALAPPDATA": home, "POETRY_NO_INTERACTION": "1", **self.explicit}
             if cmd[0] == "poetry":
                 env["POETRY_VIRTUALENVS_CREATE"] = "false"
+            if cmd[0] == "npm":
+                env["NPM_CONFIG_UPDATE_NOTIFIER"] = "false"  # no update notice among the output lines that name the cause
             if self.python and cmd[0] == "uv":
                 env["UV_PYTHON"] = self.python
             return self.runner(cmd, cwd, env)
@@ -223,7 +244,7 @@ class Locks:
             return str(error)
         cmd, _ = self.commands(fmt, wanted)
         code, out = self.go(cmd, root / PurePosixPath(lock).parent)
-        return None if code == 0 else f"{' '.join(cmd)}: {out.strip()[-300:]}"
+        return None if code == 0 else f"{' '.join(cmd)}: {brief(out)}"
 
     def update(self, root: Path, lock: str, pkg: str, version: str, read: Reader | None = None, manifest: tuple[str, str] | None = None) -> str | None:
         """The targeted update of ``pkg`` to ``version`` in ``lock`` in place (5.4 table, column Targeted update; allowed for bumps only,
@@ -255,7 +276,7 @@ class Locks:
             cmd = self.commands(fmt, wanted)[0]
             code, out = self.go(cmd, cwd)
         if code:
-            return f"{' '.join(cmd)}: {out.strip()[-300:]}"
+            return f"{' '.join(cmd)}: {brief(out)}"
         try:
             locked = {e.version for e in parse(lock, (root / lock).read_text("utf-8")).entries if norm(e.name) == norm(pkg)}
         except (LockError, OSError) as error:
@@ -282,11 +303,11 @@ class Locks:
             cwd = copy / PurePosixPath(lock).parent
             if before.fmt == UV:  # ``uv lock --check`` is both the solver and the comparison
                 code, out = self.go(["uv", "lock", "--check"], cwd)
-                return None if code == 0 else f"uv lock --check: {out.strip()[-300:]}"
+                return None if code == 0 else f"uv lock --check: {brief(out)}"
             for step in [*pre, cmd]:
                 code, out = self.go(step, cwd)
                 if code:
-                    return f"{' '.join(step)}: {out.strip()[-300:]}"
+                    return f"{' '.join(step)}: {brief(out)}"
             try:
                 after = parse(lock, (copy / lock).read_text("utf-8"))
             except (LockError, OSError) as error:

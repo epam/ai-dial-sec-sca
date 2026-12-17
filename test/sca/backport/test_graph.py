@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from fakes import FakeRegistry
-from sim import Sim
+from sim import ID, Sim
 from test_picks import Line
 from test_picks_locks import manifest as manifest_of, npm_lock as lock_of, runner as lock_runner
 from worlds import NOW, vuln
@@ -164,8 +164,7 @@ def test_a_pick_linked_by_a_path_that_the_closure_does_not_confirm_is_dropped_wi
 def parent_line(git_repo, bumps):
     """A line whose ``parent`` depends on ``child``; ``bumps`` are the dev commits ``(version of parent, version of child)``."""
     line = Line(git_repo, {"package.json": manifest(), LOCK: npm_lock()})
-    for parent, child in bumps:
-        line.dev(f"bump parent {parent}", {"package.json": manifest(parent), LOCK: npm_lock(parent, child)})
+    line.shas = [line.dev(f"bump parent {parent}", {"package.json": manifest(parent), LOCK: npm_lock(parent, child)}) for parent, child in bumps]
     return line
 
 
@@ -250,3 +249,73 @@ def test_a_path_pick_is_taken_out_of_the_built_stack_without_a_rebuild_and_the_o
     assert (first.code, first.new_sha, first.closing, first.closes_by) == ("skip: no-closure", None, [], None)
     assert second.new_sha != before and g("rev-parse", "HEAD") == second.new_sha == stack.head and g("rev-list", "--count", f"{stack.base}..HEAD") == "1"
     assert g("status", "--porcelain") == "" and "1.0.1" in g.show("HEAD", "package.json")
+
+
+def test_a_path_claim_goes_to_the_first_path_pick_that_lands_a_held_one_hands_it_on(git_repo):
+    line = Line(git_repo, two_files("1.0.0", "1.0.0"))
+    shas = [line.dev("bump parent", two_files("1.1.0", "1.0.0")), line.dev("bump extra", two_files("1.1.0", "1.0.1"))]  # both are on a path to child
+    first, second = line.run(CHILD, parents={"child": {"parent", "extra"}}, held={shas[0]: ("CVE-X",)}).picks
+    assert (first.code, first.held_ids, first.via_path) == ("hold: new-id", [], ["CVE-C"])
+    assert (second.code, second.via_path, second.closes_by) == ("picked: full", ["CVE-C"], "path")  # the held pick never held the claim
+
+
+def test_a_kept_pick_that_does_not_replay_ends_skip_conflict_with_its_direct_ids_not_applied_and_the_lane_goes_on(git_repo):
+    line = parent_line(git_repo, [("1.1.0", "1.0.0"), ("1.2.0", "1.0.0")])
+    g = Git(line.repo.path)
+    stack = line.run([Record("CVE-C", "child", "lang", "HIGH", False, True, "1.0.5"), Record("CVE-P", "parent", "lang", "HIGH", False, True, "1.2.0")], parents={"child": {"parent"}})
+    first, second = stack.picks
+    assert (first.closes_by, second.closes_by, second.code) == ("path", "direct", "picked: full")
+    built = SimpleNamespace(stack=stack, bumps=Bumps(), failed=False)
+    job.remove_picks(g, built, stack.base, {first.sha})
+    assert (first.code, first.new_sha) == ("skip: no-closure", None)
+    assert (second.code, second.new_sha, second.not_applied, second.closes) == ("skip: conflict", None, ["CVE-P"], []) and "does not replay" in second.detail[0]
+    assert g("rev-parse", "HEAD") == stack.head == stack.base and g("status", "--porcelain") == ""
+
+
+def test_a_kept_bump_that_does_not_replay_leaves_its_ids_not_applied(git_repo):
+    line = Line(git_repo, two_files("1.0.0", "1.0.0"))
+    line.dev("bump parent", two_files("1.1.0", "1.0.0"))
+    line.dev("bump parent again", two_files("1.2.0", "1.0.0"))
+    g = Git(line.repo.path)
+    stack = line.run([*CHILD, Record("CVE-P", "parent", "lang", "HIGH", False, True, "1.2.0")], parents=PARENTS)
+    first, second = stack.picks
+    bump = bumps.Bump("parent", "npm", "1.1.0", "1.2.0", ["CVE-P"], new_sha=second.new_sha)  # the second commit stands for a bump
+    built = SimpleNamespace(stack=picks.Stack(stack.base, stack.dev, stack.merge_base, bump.new_sha, [first], []), bumps=Bumps([bump]), failed=False)
+    job.remove_picks(g, built, stack.base, {first.sha})
+    assert [(b.code, b.new_sha) for b in built.bumps.bumps] == [("skip: conflict", None)] and built.bumps.leftovers == {"CVE-P": "not-applied"}
+    assert bumps.why(built.bumps.bumps[0]) == "not-applied" and g("rev-parse", "HEAD") == stack.base
+
+
+def test_a_kept_pick_whose_lockfile_fails_the_solver_check_after_the_replay_goes_out_with_the_reason(git_repo):
+    line = Line(git_repo, two_files("1.0.0", "1.0.0"))
+    line.dev("bump parent", two_files("1.1.0", "1.0.0"))
+    line.dev("bump extra", two_files("1.1.0", "1.0.1"))
+    g = Git(line.repo.path)
+    records = [*CHILD, Record("CVE-E", "extra", "lang", "HIGH", False, True, "1.0.1")]
+    stack = line.run(records, parents=PARENTS)
+    first, second = stack.picks
+    built = SimpleNamespace(stack=stack, bumps=Bumps(), failed=False)
+    locks = Locks(lock_runner(ci=lambda text: "extra1.0.1" in text), env={})
+    job.remove_picks(g, built, stack.base, {first.sha}, locks)
+    assert (first.code, second.code, second.not_applied) == ("skip: no-closure", "skip: conflict", ["CVE-E"])
+    assert "npm ci --dry-run" in second.detail[0] and second.detail[0].startswith(LOCK) and g("rev-parse", "HEAD") == stack.base
+
+
+def test_the_solver_reason_is_the_detail_of_every_pick_a_failed_whole_stack_check_takes_out():
+    pick = picks.Pick("a" * 40, "s", [LOCK], "picked: full", "full", "b" * 40, closes=["CVE-1"])
+    built = SimpleNamespace(stack=picks.Stack("b", "d", "m", "h", [pick, picks.Pick("c" * 40, "t", [], "skip: no-closure")], unsolved={LOCK: "npm ci: boom"}), bumps=Bumps(), failed=False)
+    out = job.unapplied(built).stack.picks
+    assert (out[0].code, out[0].detail, out[0].not_applied, out[1].detail) == ("revert: solver", (f"{LOCK}: npm ci: boom",), ["CVE-1"], ())
+
+
+def test_closes_by_is_for_landed_picks_only():
+    held = picks.Pick("a" * 40, "s", [], "hold: new-id", closing=["CVE-C"], via_path=["CVE-C"])
+    assert held.closes_by == "path"  # a candidate
+    assert result.deps_lane(None, picks.Stack("b", "d", "m", "h", [held], []), Bumps(), SimpleNamespace(closed={}))["picks"][0]["closes_by"] is None
+
+
+def test_the_npm_major_source_is_recorded_for_a_bump_only_result_too(tmp_path):
+    sim = Sim(tmp_path, vulns=[vuln(ID, fixed="4.17.21")])
+    doc = sim.run()
+    assert doc["lanes"]["deps"]["picks"] == [] and [b["package"] for b in doc["lanes"]["deps"]["bumps"]] == ["lodash"]
+    assert [(x["path"], x["npm_major_source"]) for x in doc["lockfiles"]] == [("package-lock.json", ".tool-versions")]
