@@ -218,3 +218,15 @@ def test_the_cap_includes_the_marker_and_a_body_with_no_room_fails():
     with pytest.raises(ValueError):
         render.body(big)
 
+
+def test_a_bump_links_only_the_ids_the_closure_closed_and_the_others_stay_leftovers_with_where():
+    from sca.backport import result
+    from sca.backport.account import Accounting
+    from sca.backport.bumps import Bump, Bumps
+
+    bump = Bump("lodash", "npm", "4.17.15", "4.17.21", ["CVE-1", "CVE-2"], new_sha="b" * 40)
+    acct = Accounting({"CVE-1": ("lodash@4.17.15>4.17.21",)}, {}, {"CVE-2": "partial: still-resolved"}, where={"CVE-2": [{"path": "b/package-lock.json", "module": "b", "version": "4.17.15"}]})
+    lane = result.deps_lane(None, None, Bumps([bump]), acct)
+    assert lane["bumps"][0]["closes"] == ["CVE-1"]
+    left = result.leftovers(acct, [])
+    assert left == [{"id": "CVE-2", "package": "", "reason": "partial: still-resolved", "where": [{"path": "b/package-lock.json", "module": "b", "version": "4.17.15"}]}]

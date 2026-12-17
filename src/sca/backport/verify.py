@@ -480,9 +480,14 @@ def check_messages(g: Git, doc: Mapping, commits: Sequence[Commit]) -> None:
             text = image.message(c.entries[0].path, ids)
         elif (named := closes.get(ids[0])) is None or not all(isinstance(i, str) and ID.fullmatch(i) for i in named):
             raise Refusal("message", f"{c.sha}: the document lists no bump {ids[0]!r} with the finding ids it closes")
-        else:
+        else:  # the message names the ids the bump targeted, the document those of them the closure closed (a subset)
+            targeted = re.search(r"(?m)^Closes: (.+)$", c.message)
+            wanted = targeted[1].split(", ") if targeted else []
+            open_ids = {x["id"] for x in doc.get("leftovers", ())}  # the targeted ids the closure left open are leftovers of the document
+            if not all(ID.fullmatch(i) for i in wanted) or not set(named) <= set(wanted) <= set(named) | open_ids:
+                raise Refusal("message", f"{c.sha}: the ids of the message are not the closed and the leftover ids of the document")
             pkg, _, change = ids[0].rpartition("@")
-            text = bumps.message(pkg, *change.partition(">")[::2], named)
+            text = bumps.message(pkg, *change.partition(">")[::2], wanted)
         if c.message != g.raw("stripspace", input=text.encode("utf-8", "surrogateescape")).stdout.decode("utf-8", "surrogateescape"):
             raise Refusal("message", f"{c.sha}: the message is not the one the {k} producer writes")
 

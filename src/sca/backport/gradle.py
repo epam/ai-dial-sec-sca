@@ -19,6 +19,7 @@ CONFIGURATION = (r"(?:implementation|api|compileOnly|runtimeOnly|testImplementat
                  r"testAnnotationProcessor|classpath|developmentOnly|compile|runtime|testCompile|[a-zA-Z]+Implementation|[a-zA-Z]+Api)")
 RE_COORD = re.compile(r"\b" + CONFIGURATION + r"""\s*\(?\s*(?P<bom>(?:enforcedPlatform|platform)\s*\(\s*)?['"]([\w.\-]+):([\w.\-]+)(?::((?:[\w.+\-]|\$\{[^}'\"]+\}|\$\w+)+))?(?::[\w\-.]+)?['"]""")
 RE_VCOORD = re.compile(r"""['"]([\w.\-]+):([\w.\-]+):((?:[\w.+\-]|\$\{[^}'\"]+\}|\$\w+)+)(?::[\w\-.]+)?['"]""")  # a versioned coordinate anywhere: force, strictly, constraints
+RE_SUBSTITUTED = re.compile(r"""\bsubstitute\s*\(?\s*module\s*\(\s*['"][^'"]*['"]\s*\)\s*\)?""")  # dependencySubstitution: the replaced coordinate is no declaration
 RE_MAVEN_BOM = re.compile(r"""\bmavenBom\s*\(?\s*['"]([\w.\-]+):([\w.\-]+):""")  # io.spring.dependency-management
 RE_CATALOG_BOM = re.compile(r"\b(?:enforcedPlatform|platform)\s*\(\s*([A-Za-z]\w*(?:\.\w+)+)")  # platform(libs.some.bom)
 RE_PLUGIN = re.compile(r"""\bid\s*\(?\s*['"]([\w.\-]+)['"]\s*\)?\s*version\s*\(?\s*['"]([^'"]+)['"]""")
@@ -71,6 +72,7 @@ def parse_gradle(files: dict[str, str], out: Declared, aliases: dict[str, str]) 
                 if m.group(1) in aliases:
                     out.boms.add(aliases[m.group(1)])
             seen = set()
+            line = RE_SUBSTITUTED.sub("", line)  # what a substitution uses instead is a declaration, what it replaces is not
             for m in RE_COORD.finditer(line):
                 group, artifact, version = m.group(2, 3, 4)
                 seen.add((group, artifact))

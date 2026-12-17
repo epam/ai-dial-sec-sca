@@ -28,7 +28,7 @@ def deps_lane(g: Git | None, stack: Stack | None, bumps: Bumps, acct: Accounting
     picks = [{"sha": p.sha, "patch_id": patch_id(g, f"{p.sha}^1", p.sha) if g else None, "subject": p.subject, "status": status(p.code), "code": p.code,
               "files": p.files, "pick": p.code.split(": ")[1] if p.new_sha else None, "closes": p.closes if p.new_sha else [], "commit": p.new_sha,
               "detail": [str(d) for d in p.detail]} for p in (stack.picks if stack else ())]
-    made = [{"package": b.pkg, "from": b.old, "to": b.new, "ecosystem": b.eco, "closes": b.ids if b.new_sha else [], "code": b.code or b.leftover or None,
+    made = [{"package": b.pkg, "from": b.old, "to": b.new, "ecosystem": b.eco, "closes": [i for i in b.ids if i in acct.closed] if b.new_sha else [], "code": b.code or b.leftover or None,
              "commit": b.new_sha} for b in bumps.bumps]
     return {"picks": picks, "bumps": made, "closed": [{"id": i, "stack": list(s)} for i, s in sorted(acct.closed.items())]}
 

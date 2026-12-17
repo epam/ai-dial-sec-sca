@@ -289,3 +289,22 @@ def test_a_registry_that_cannot_tell_which_versions_exist_leaves_the_target_stan
     line = Line(git_repo, {"package.json": PACKAGE})
     _, _, out = bump(line, [rec("CVE-1")], Broken(NOW))
     assert [(b.pkg, b.new, b.code) for b in out.bumps] == [("lodash", "1.2.0", "")]
+
+
+def test_a_dependency_substitution_source_is_no_declaration_of_the_version():
+    build = """dependencies {
+    implementation 'com.google.guava:guava:32.1.3-jre'
+    constraints {
+        implementation 'com.google.guava:guava:32.1.3-jre'
+    }
+}
+configurations.all {
+    resolutionStrategy.dependencySubstitution {
+        substitute module("com.google.guava:guava:31.0.1-jre") using module("com.google.guava:guava:32.1.3-jre")
+        substitute(module('org.old:thing:1.0')) using module('org.new:thing:2.0')
+    }
+}
+"""
+    assert bumps.java_version({"build.gradle": build}, norm("com.google.guava:guava")) == "32.1.3-jre"
+    assert bumps.java_version({"build.gradle": build}, norm("org.old:thing")) is None
+    assert bumps.java_version({"build.gradle": build}, norm("org.new:thing")) == "2.0"

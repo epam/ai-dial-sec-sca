@@ -691,3 +691,17 @@ def test_picks_are_bytes_under_a_gitattributes_eol_rule(tmp_path, base_attribute
     tip = commits[-1].sha
     assert g("rev-parse", f"{tip}:package.json") == o.git("rev-parse", f"{dev}:package.json")
     assert g.raw("cat-file", "blob", f"{tip}:package.json").stdout == pkg
+
+
+def test_a_bump_whose_ids_the_closure_left_open_passes_with_its_message_naming_the_targeted_ids(world):
+    """The commit message names the ids the bump targeted, the document the ones the closure closed: a subset passes if the rest are leftovers; an id the message lacks, or one no leftover explains, is refused."""
+    bump = world.doc["lanes"]["deps"]["bumps"][0]
+    assert bump["closes"] == ["CVE-2"]
+
+    def with_closes(ids):
+        lanes = {**world.doc["lanes"], "deps": {**world.doc["lanes"]["deps"], "bumps": [{**bump, "closes": ids}]}}
+        return {**world.doc, "lanes": lanes, "leftovers": [*world.doc["leftovers"], *([{"id": "CVE-2", "package": "other", "reason": "partial: still-resolved"}] if not ids else [])]}
+
+    assert world.verified(world.path, with_closes([]), app=APP).commits
+    assert world.refused(world.path, with_closes(["CVE-2", "CVE-9"])) == "message"
+    assert world.refused(world.path, {**with_closes([]), "leftovers": []}) == "message"  # open, but not a leftover of the document
