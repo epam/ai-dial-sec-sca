@@ -11,25 +11,26 @@ from .state import MARKER, MARKER_LIMIT, Marker
 
 LIMIT = 60000
 KEPT = 20  # leftovers kept in the marker
-TIERS = {0: "full", 2: "dependencies only", 3: "image only", 4: "stopped (ci: red-final)"}
 SECTION = re.compile(r"^## .*$", re.MULTILINE)
+SIBLING = re.compile(r"^- Other PR: .*$", re.MULTILINE)
+WHICH = {"deps": "dependencies", "image": "base images"}
 
-
-KEEP = ("hash", "tier_key", "key_parts", "base_sha", "level", "fixable_ids", "held")
+KEEP = ("hash", "level_key", "key_parts", "base_sha", "level", "level_since", "fixable_ids", "held")
 
 
 def marker(doc: Mapping, keep: Marker | None = None, fields: Sequence[str] = KEEP) -> str:
-    """The marker line of ``doc``. ``keep``: the branch is not rewritten (a human commit, tier 4): the old ``fields`` stay (by default the
-    ``hash``, ``tier_key`` with its ``key_parts``, ``level``, ``fixable_ids``, ``base_sha`` and ``held``), only ``codes`` and ``leftovers`` are refreshed.
+    """The marker line of ``doc``. ``keep``: the branch is not rewritten (a human commit, a held lane, level ``stopped``): the old ``fields`` stay (by
+    default the ``hash``, ``level_key`` with its ``key_parts``, ``level`` with its ``level_since``, ``fixable_ids``, ``base_sha`` and ``held``), only
+    ``codes`` and ``leftovers`` are refreshed.
     ``<``, ``>`` and ``&`` are escaped in the JSON so that nothing in it can close the comment or make markup. ValueError when it is too big."""
     items = [{"id": x["id"], "reason": x["reason"]} for x in doc["leftovers"]]
-    m = {"v": 2, "hash": doc["need"]["hash"], "tier_key": doc["need"]["tier_key"], "base_sha": doc["base"]["sha"], "findings_source": doc["findings_source"],
-         "level": doc["level"], "codes": doc["codes"], "leftovers": items[:KEPT], "leftovers_more": max(0, len(items) - KEPT),
-         "fixable_ids": doc["need"]["fixable_ids"], "held": doc["held"], "key_parts": doc["need"].get("tier_parts")}
+    m = {"v": 3, "lane": doc["lane"], "hash": doc["need"]["hash"], "level_key": doc["need"]["level_key"], "key_parts": doc["need"]["key_parts"],
+         "base_sha": doc["base"]["sha"], "findings_source": doc["findings_source"], "level": doc["level"], "level_since": doc["level_since"],
+         "codes": doc["codes"], "leftovers": items[:KEPT], "leftovers_more": max(0, len(items) - KEPT), "fixable_ids": doc["need"]["fixable_ids"]}
+    if doc["lane"] == "deps":
+        m["held"] = doc["held"]
     if keep:
-        m |= {k: getattr(keep, k) for k in fields}  # ``key_parts`` go with the ``tier_key`` they describe
-    if not m["key_parts"]:
-        del m["key_parts"]
+        m |= {k: getattr(keep, k) for k in fields if k != "held" or doc["lane"] == "deps"}  # ``key_parts`` go with the ``level_key`` they describe
     text = json.dumps(m, sort_keys=True, separators=(",", ":")).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
     if len(text) > MARKER_LIMIT:
         raise ValueError(f"the PR marker is {len(text)} characters, over the limit of {MARKER_LIMIT}: too many fixable ids to keep it")
@@ -69,32 +70,40 @@ def table(head: Sequence[str], rows: Sequence[Sequence[object]], room: int) -> s
     return "\n".join(lines)
 
 
-def fixes(doc: Mapping) -> tuple[list[list[str]], list[list[str]], int]:
-    """The rows of the dependency and image tables and the count of applied picks that close no id."""
-    repo, deps, ids = doc["repo"], doc["lanes"]["deps"], {}
+def fixes(doc: Mapping) -> tuple[list[list[str]], int]:
+    """The rows of the lane's table of fixes (dependencies: package or commit, change, ids closed, source; image: image, digest, ids expected, lane)
+    and, for the deps lane, the count of applied picks that close no id."""
+    repo, lane = doc["repo"], doc["lanes"]
+    if "image" in lane:
+        expected: dict[str, list[str]] = {}
+        for item in lane["image"]["expected"]:
+            for stack_id in item["stack"]:
+                expected.setdefault(stack_id, []).append(item["id"])
+        return [[code(s.partition("@")[0]), code("@" + s.partition("@")[2][:19]), ", ".join(map(code, i)), "image"] for s, i in expected.items()], 0
+    deps, ids = lane["deps"], {}
     for item in deps["closed"]:
         for stack_id in item["stack"]:
             ids.setdefault(stack_id, []).append(item["id"])
-    rows, linked = [], set()
+    rows = []
     for p in deps["picks"]:
         key = f"{p['sha']}:{p['pick']}"
         if p["commit"] and key in ids:
             rows.append([code(short(p["subject"], 80)), p["pick"], ", ".join(map(code, ids[key])), f"[{p['sha'][:12]}](https://github.com/{repo}/commit/{p['sha']})"])
-            linked.add(key)
     for b in deps["bumps"]:
         key = f"{b['package']}@{b['from']}>{b['to']}"
         if b["commit"] and key in ids:
             rows.append([code(b["package"]), code(f"{b['from']} -> {b['to']}"), ", ".join(map(code, ids[key])), "bump"])
-    pure = sum(1 for p in deps["picks"] if p["commit"] and f"{p['sha']}:{p['pick']}" not in ids)
-    expected = {}
-    for item in doc["lanes"]["image"]["expected"]:
-        for stack_id in item["stack"]:
-            expected.setdefault(stack_id, []).append(item["id"])
-    return rows, [[code(s.partition("@")[0]), code("@" + s.partition("@")[2][:19]), ", ".join(map(code, i)), "image"] for s, i in expected.items()], pure
+    return rows, sum(1 for p in deps["picks"] if p["commit"] and f"{p['sha']}:{p['pick']}" not in ids)
+
+
+def where(x: Mapping) -> str:
+    """The places of a ``partial: still-resolved`` leftover, as ``path: version``."""
+    return "; ".join(f"{w['path']}: {w['version']}" for w in x.get("where", ()))
 
 
 def leftover_rows(doc: Mapping) -> list[list[str]]:
-    return [[code(x["id"]), code(x["package"]), x["reason"], code(short(x["note"], 120)) if x.get("note") else ""] for x in doc["leftovers"]]
+    return [[code(x["id"]), code(x["package"]), x["reason"], code(short(x["note"], 120)) if x.get("note") else "", code(short(where(x), 200)) if x.get("where") else ""]
+            for x in doc["leftovers"]]
 
 
 BOILERPLATE = ("gradle-failure:", "::error::", "BUILD FAILED", "* Try", "* Get more help", "> Run with", "FAILURE:")
@@ -109,47 +118,62 @@ def cause_of(detail: str) -> str:
     return next((x for x in reversed(lines) if x and not x.startswith(BOILERPLATE)), "")
 
 
+def link(repo: str, number: int | None) -> str:
+    """The Summary line that links the other lane's open PR of the line (``pr.sibling``, 10.3)."""
+    return f"- Other PR: [#{number}](https://github.com/{repo}/pull/{number})" if number else "- Other PR: none"
+
+
+def relink(text: str, repo: str, number: int | None) -> str:
+    """``text`` (a body) with the sibling line of ``number``: body only, the marker and everything else are as they were."""
+    return SIBLING.sub(lambda _: link(repo, number), text, count=1)
+
+
 def body(doc: Mapping) -> str:
     """``pr-body.md`` (RK4): Summary, Security fixes, Leftovers, Verification, How to rerun, then the marker."""
-    deps, image, pure = fixes(doc)
-    pred, ci = doc["prediction"], doc["ci"]
-    unknown = [c for c in doc["closure"] if "unpredicted" in c]
-    apart = [c for c in doc["closure"] if c["crosscheck"] in ("trivy-open", "trivy-closed")][:20]  # the list is capped, the full one is in backport.json
-    runs = doc["resolution"]
-    failed, blind = sorted({r["failure"] for r in runs if r["failure"]}), sum(not r["used_for_scans"] for r in runs)
-    cause = next((c for r in runs if r["failure"] and r.get("detail") and (c := short(cause_of(r["detail"]), 120))), "")
-    disputes = [c["id"] + " (" + c["crosscheck"] + ")" for c in apart]
+    lane, rows_, pure = doc["lane"], *fixes(doc)
+    ci = doc["ci"]
+    codes = [c for c in doc["codes"] if c.startswith(("line:", "ci:", "pr:", "dry-run", "level:", "findings:"))]
     head = [
         "## Summary", "",
-        f"- Tier: {doc['level']} ({TIERS[doc['level']]})",
+        f"- Lane: {lane}",
+        f"- Level: {doc['level']}{' (ci: red-final)' if doc['level'] == 'stopped' else ''}",
         f"- Triggers: {', '.join(doc['triggers']) or 'none'}",
         f"- Priority: {doc['priority']}",
         f"- Findings: {doc['findings_source']}",
-        *([f"- Codes: {', '.join(c for c in doc['codes'] if c.startswith(('line:', 'ci:', 'demoted', 'pr:', 'dry-run')))}"]
-          if any(c.startswith(('line:', 'ci:', 'demoted', 'pr:', 'dry-run')) for c in doc["codes"]) else []),
+        *([f"- Codes: {', '.join(codes)}"] if codes else []),
+        link(doc["repo"], doc["pr"].get("sibling")),
         "", "## Security fixes", "",
     ]
     line = marker(doc)
+    if lane == "deps":
+        pred, runs = doc["prediction"], doc["resolution"]
+        unknown = [c for c in doc["closure"] if "unpredicted" in c]
+        apart = [c for c in doc["closure"] if c["crosscheck"] in ("trivy-open", "trivy-closed")][:20]  # the list is capped, the full one is in backport.json
+        failed, blind = sorted({r["failure"] for r in runs if r["failure"]}), sum(not r["used_for_scans"] for r in runs)
+        cause = next((c for r in runs if r["failure"] and r.get("detail") and (c := short(cause_of(r["detail"]), 120))), "")
+        disputes = [c["id"] + " (" + c["crosscheck"] + ")" for c in apart]
+        checks = [
+            f"- Prediction: {pred['scanner']}" if pred["scanner"].startswith("unavailable")
+            else f"- Closure by resolved versions: {len(doc['lanes']['deps']['closed'])} of {len(doc['closure'])} fixable ids closed"
+                 + (f", {len(unknown)} unpredicted" if unknown else ""),
+            *([f"- Gradle resolution: {len(runs)} runs, failed: {', '.join(failed) or 'none'}{f' ({code(cause)})' if cause else ''}; {blind} trees scanned without the generated lockfiles"] if failed or blind else []),
+            *([f"- Trivy cross-check ({pred['scanner']}) disagrees: {', '.join(disputes)}"] if apart else []),
+        ]
+        fixed = [table(["package or commit", "change", "ids closed", "source"], rows_, 20000) if rows_ else "No dependency ids closed.",
+                 *(["", f"Applied picks that close no listed id: {pure}."] if pure else [])]
+    else:
+        checks = ["- Expected ids: the daily report verifies them after the rebuild"]
+        fixed = [table(["image", "digest", "ids expected", "lane"], rows_, 10000) if rows_ else "No image ids expected."]
     tail = [
-        "## Verification", "",
-        f"- Prediction: {pred['scanner']}" if pred["scanner"].startswith("unavailable")
-        else f"- Closure by resolved versions: {len(doc['lanes']['deps']['closed'])} of {len(doc['closure'])} fixable ids closed"
-             + (f", {len(unknown)} unpredicted" if unknown else ""),
-        *([f"- Gradle resolution: {len(runs)} runs, failed: {', '.join(failed) or 'none'}{f' ({code(cause)})' if cause else ''}; {blind} trees scanned without the generated lockfiles"] if failed or blind else []),
-        *([f"- Trivy cross-check ({pred['scanner']}) disagrees: {', '.join(disputes)}"] if apart else []),
-        f"- PR CI: {ci['state'] or 'not read yet'}", "",
+        "## Verification", "", *checks, f"- PR CI: {ci['state'] or 'not read yet'}", "",
         "## How to rerun", "",
-        f"Dispatch the `SCA backport` workflow with `lines` = `{doc['line']}` and `force`. The label `sca-backport:hold` snoozes the line.", "",
+        f"Dispatch the `SCA backport` workflow with `lines` = `{doc['line']}` and `force`. The label `sca-backport:hold` snoozes this PR's lane.", "",
         line,
     ]
-    fixed = ["### Dependencies", "", table(["package or commit", "change", "ids closed", "source"], deps, 20000) if deps else "No dependency ids closed.",
-             *(["", f"Applied picks that close no listed id: {pure}."] if pure else []),
-             "", "### Image (expected ids, the daily report verifies)", "",
-             table(["image", "digest", "ids expected", "lane"], image, 10000) if image else "No image ids expected.", ""]
-    before = "\n".join(head + fixed + ["## Leftovers", ""]) + "\n"
+    before = "\n".join(head + fixed + ["", "## Leftovers", ""]) + "\n"
     after = "\n" + "\n".join(tail)
     rows = leftover_rows(doc)
-    middle = table(["id", "package", "reason", "note"], rows, LIMIT - len(before) - len(after) - 100) if rows else "None."
+    middle = table(["id", "package", "reason", "note", "where"], rows, LIMIT - len(before) - len(after) - 100) if rows else "None."
     return capped(before + middle + "\n" + after + "\n")
 
 
@@ -162,26 +186,27 @@ def capped(text: str) -> str:
 def patch(old: str, doc: Mapping, keep: Marker | None, fields: Sequence[str] = KEEP) -> str:
     """The body of a PR whose branch is not rewritten: the old one with the Leftovers section and the marker replaced."""
     line = marker(doc, keep, fields)
-    text = re.sub(r"^- Tier: .*$", f"- Tier: {doc['level']} ({TIERS[doc['level']]})", MARKER.sub("", old.rstrip()).rstrip() + "\n", flags=re.MULTILINE)
+    text = re.sub(r"^- Level: .*$", f"- Level: {doc['level']}{' (ci: red-final)' if doc['level'] == 'stopped' else ''}", MARKER.sub("", old.rstrip()).rstrip() + "\n", flags=re.MULTILINE)
     found = [m for m in SECTION.finditer(text) if m[0] == "## Leftovers"]
     start = found[0].start() if found else len(text)
     end = next((m.start() for m in SECTION.finditer(text) if m.start() > start), len(text)) if found else len(text)
     rows = leftover_rows(doc)
     room = LIMIT - len(text[:start]) - len(text[end:]) - len(line) - 20
-    section = "## Leftovers\n\n" + (table(["id", "package", "reason", "note"], rows, room) if rows else "None.") + "\n\n"
+    section = "## Leftovers\n\n" + (table(["id", "package", "reason", "note", "where"], rows, room) if rows else "None.") + "\n\n"
     return capped((text[:start] + section + text[end:]).rstrip() + "\n\n" + line + "\n")
 
 
 def row(doc: Mapping) -> list[str]:
-    """One row of the job summary from a ``backport.json``: line, trigger or code, tier, PR and branch action, ids closed and expected, leftovers."""
-    ended = not doc["lanes"]["deps"]["picks"] and not doc["stack"]
+    """One row of the job summary from a ``backport.json``: line, lane, trigger or code, level, PR and branch action, ids closed and expected, leftovers."""
+    lane = doc["lanes"].get("deps") or doc["lanes"].get("image") or {}
+    ended = not doc["stack"] and not doc["triggers"]
     what = ", ".join(doc["triggers"]) if doc["triggers"] else next((c for c in doc["codes"] if c.startswith(("skip", "line", "pr", "noop", "failed"))), "none")
-    return [doc["line"], what, str(doc["level"]) if not ended or doc["triggers"] else "-", f"{doc['pr']['action']} / {doc['branch']['action']}",
-            str(len(doc["lanes"]["deps"]["closed"])), str(len(doc["lanes"]["image"]["expected"])), str(len(doc["leftovers"])),
-            ", ".join(c for c in doc["codes"] if c.startswith(("line:", "ci:", "demoted", "pr:", "dry-run", "failed")))]
+    return [doc["line"], doc.get("lane", "-"), what, doc["level"] if not ended else "-", f"{doc['pr']['action']} / {doc['branch']['action']}",
+            str(len(lane.get("closed", ()))), str(len(lane.get("expected", ()))), str(len(doc["leftovers"])),
+            ", ".join(c for c in doc["codes"] if c.startswith(("line:", "ci:", "pr:", "level:", "dry-run", "failed")))]
 
 
 def summary(docs: Sequence[Mapping]) -> str:
-    """The job summary: one row per line."""
-    rows = [row(d) for d in sorted(docs, key=lambda d: (d["repo"], tuple(map(int, d["line"].split(".")))))]
-    return "## Security backport\n\n" + table(["line", "trigger or code", "tier", "PR / branch", "closed", "expected", "leftovers", "line codes"], rows, 10 ** 6) + "\n"
+    """The job summary: one row per line and lane."""
+    rows = [row(d) for d in sorted(docs, key=lambda d: (d["repo"], tuple(map(int, d["line"].split("."))), d.get("lane", "")))]
+    return "## Security backport\n\n" + table(["line", "lane", "trigger or code", "level", "PR / branch", "closed", "expected", "leftovers", "line codes"], rows, 10 ** 6) + "\n"

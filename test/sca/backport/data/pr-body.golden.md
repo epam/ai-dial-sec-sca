@@ -1,14 +1,14 @@
 ## Summary
 
-- Tier: 0 (full)
+- Lane: deps
+- Level: full
 - Triggers: fixable, dev-commit
 - Priority: critical
 - Findings: artifact:7
-- Codes: demoted: T2
+- Codes: ci: red-grace
+- Other PR: [#8](https://github.com/example/repo/pull/8)
 
 ## Security fixes
-
-### Dependencies
 
 | package or commit | change | ids closed | source |
 |---|---|---|---|
@@ -17,18 +17,12 @@
 
 Applied picks that close no listed id: 1.
 
-### Image (expected ids, the daily report verifies)
-
-| image | digest | ids expected | lane |
-|---|---|---|---|
-| `Dockerfile` | `@sha256:333333333333` | `CVE-2020-2` | image |
-
 ## Leftovers
 
-| id | package | reason | note |
-|---|---|---|---|
-| `CVE-2020-3` | `minimist` | major-only |  |
-| `CVE-2020-4` | `other` | hold: min-age | `until 2026-12-20` |
+| id | package | reason | note | where |
+|---|---|---|---|---|
+| `CVE-2020-3` | `minimist` | major-only |  |  |
+| `CVE-2020-4` | `other` | hold: min-age | `until 2026-12-20` |  |
 
 ## Verification
 
@@ -39,6 +33,6 @@ Applied picks that close no listed id: 1.
 
 ## How to rerun
 
-Dispatch the `SCA backport` workflow with `lines` = `1.2` and `force`. The label `sca-backport:hold` snoozes the line.
+Dispatch the `SCA backport` workflow with `lines` = `1.2` and `force`. The label `sca-backport:hold` snoozes this PR's lane.
 
-<!-- sca-backport: {"base_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","codes":["demoted: T2","picked: part"],"findings_source":"artifact:7","fixable_ids":["CVE-2020-1","CVE-2020-2","GHSA-x"],"hash":"1111111111111111111111111111111111111111111111111111111111111111","held":[{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","until":"2026-12-20"}],"leftovers":[{"id":"CVE-2020-3","reason":"major-only"},{"id":"CVE-2020-4","reason":"hold: min-age"}],"leftovers_more":0,"level":0,"tier_key":"2222222222222222222222222222222222222222222222222222222222222222","v":2} -->
+<!-- sca-backport: {"base_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","codes":["ci: red-grace","picked: part"],"findings_source":"artifact:7","fixable_ids":["CVE-2020-1","CVE-2020-2","GHSA-x"],"hash":"1111111111111111111111111111111111111111111111111111111111111111","held":[{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","until":"2026-12-20"}],"key_parts":{"base_sha":"4444444444444444444444444444444444444444444444444444444444444444","fixable_ids":"5555555555555555555555555555555555555555555555555555555555555555"},"lane":"deps","leftovers":[{"id":"CVE-2020-3","reason":"major-only"},{"id":"CVE-2020-4","reason":"hold: min-age"}],"leftovers_more":0,"level":"full","level_key":"2222222222222222222222222222222222222222222222222222222222222222","level_since":"2026-12-14","v":3} -->

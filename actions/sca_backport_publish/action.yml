@@ -1,9 +1,9 @@
 name: Security backport (write side)
-description: Verify the artifact of sca_backport run and write the backport branch and the draft pull request as the GitHub App. The only action that holds the App key; it installs no tool and runs no code of the repo
+description: Verify the artifact of sca_backport run and write the backport branch and the draft pull request of each lane as the GitHub App. The only action that holds the App key; it installs no tool and runs no code of the repo
 
 inputs:
   artifact-dir:
-    description: Directory with the artifact of sca_backport run (backport.json, pr-body.md, stack.bundle)
+    description: Directory with the artifact of sca_backport run, one directory per lane (deps/, image/) with backport.json, pr-body.md, stack.bundle
     required: true
   line:
     description: The release line X.Y the artifact was built for
@@ -37,9 +37,9 @@ outputs:
   status:
     description: ok, dry-run, refused or failed
     value: ${{ steps.publish.outputs.status }}
-  pr-url:
-    description: URL of the backport pull request, empty when there is none
-    value: ${{ steps.publish.outputs.pr-url }}
+  pr-urls:
+    description: Comma separated URLs of the pull requests the run created or updated (deps, then image), empty when there is none
+    value: ${{ steps.publish.outputs.pr-urls }}
 
 runs:
   using: "composite"

@@ -14,6 +14,7 @@ PATH = ".github/sca-backport.toml"
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DEFAULT_REGISTRIES = ("files.pythonhosted.org", "pypi.org", "registry.npmjs.org")  # sorted: the hashed form
 TOOLCHAIN = ("node", "python", "java")
+LANES = ("deps", "image")
 LINE = re.compile(r"[0-9]+\.[0-9]+")
 HOST = re.compile(r"(?:[a-z0-9-]+\.)+[a-z0-9-]+")
 
@@ -30,6 +31,15 @@ class LinePolicy:
 
 
 @dataclass(frozen=True)
+class Demotion:
+    """``[demotion.<lane>]`` (RK2): what a red PR of the lane becomes and when the backport acts on it (normative 8)."""
+    on_red: str = "stop"
+    grace_hours: int = 0
+    checks: str | tuple[str, ...] = "required"  # ``"required"`` or the names of the check runs and status contexts that count
+    restart_after_days: int | None = None
+
+
+@dataclass(frozen=True)
 class Policy:
     enabled: bool = False
     dry_run: bool = False
@@ -38,11 +48,12 @@ class Policy:
     allowed_registries: tuple[str, ...] = DEFAULT_REGISTRIES
     base_registry: str | None = None  # the host of the private base image registry (``BASE_REGISTRY_*`` go to it only)
     lines: Mapping[str, LinePolicy] = field(default_factory=dict)
+    demotion: Mapping[str, Demotion] = field(default_factory=lambda: {lane: Demotion() for lane in LANES})
 
-    def hashed(self, line: str) -> dict[str, Any]:
-        """The part of the policy that feeds the need hash of ``line``: the repo-level
-        fields and the entry of that line (other lines' entries are not hashed)."""
-        entry = self.lines.get(line, LinePolicy())
+    def hashed(self, line: str, lane: str) -> dict[str, Any]:
+        """The part of the policy that feeds the need hash of ``lane`` of ``line``: the repo-level fields except ``demotion``, the entry of that
+        line (other lines' entries are not hashed) and that lane's ``demotion`` table."""
+        entry, demotion = self.lines.get(line, LinePolicy()), self.demotion[lane]
         return {
             "enabled": self.enabled,
             "dry_run": self.dry_run,
@@ -55,6 +66,8 @@ class Policy:
                 "exclude": entry.exclude,
                 "toolchain": dict(sorted(entry.toolchain.items())),
             },
+            "demotion": {"on_red": demotion.on_red, "grace_hours": demotion.grace_hours, "checks": demotion.checks if isinstance(demotion.checks, str) else sorted(demotion.checks),
+                         "restart_after_days": demotion.restart_after_days},
         }
 
     def line_code(self, line: str, today: date, requested: Iterable[str] | None = None) -> str | None:
@@ -100,13 +113,32 @@ def parse_line(line: str, table: Any) -> LinePolicy:
     return LinePolicy(eol, typed(table, "exclude", bool, where, False), toolchain)
 
 
+def parse_demotion(lane: str, table: Any) -> Demotion:
+    where = f"demotion.{lane}."
+    if not isinstance(table, dict):
+        raise PolicyError(f"demotion.{lane}: expected a table")
+    unknown(table, ("on_red", "grace_hours", "checks", "restart_after_days"), where)
+    on_red = typed(table, "on_red", str, where, "stop")
+    if on_red == "closing-only":
+        raise PolicyError(f"{where}on_red: \"closing-only\" is not available until RO3 is settled")
+    if on_red != "stop":
+        raise PolicyError(f"{where}on_red: expected \"stop\", got {on_red!r}")
+    grace, restart = typed(table, "grace_hours", int, where, 0), table.get("restart_after_days")
+    if grace < 0 or restart is not None and (not isinstance(restart, int) or isinstance(restart, bool) or restart < 1):
+        raise PolicyError(f"{where}: grace_hours must be 0 or more and restart_after_days a whole number of days of 1 or more")
+    checks = table.get("checks", "required")
+    if checks != "required" and not (isinstance(checks, list) and checks and all(isinstance(n, str) and n for n in checks)):
+        raise PolicyError(f"{where}checks: expected \"required\" or a list of check names, got {checks!r}")
+    return Demotion(on_red, grace, checks if checks == "required" else tuple(checks), restart)
+
+
 def parse(text: str) -> Policy:
     """The policy of a ``.github/sca-backport.toml`` text; ``PolicyError`` when invalid."""
     try:
         table = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
         raise PolicyError(f"{PATH}: not valid TOML: {error}") from error
-    unknown(table, ("enabled", "dry_run", "assist", "schedule", "allowed_registries", "base_registry", "lines"), "")
+    unknown(table, ("enabled", "dry_run", "assist", "schedule", "allowed_registries", "base_registry", "lines", "demotion"), "")
     schedule = typed(table, "schedule", str, "", "mon")
     if schedule not in WEEKDAYS:
         raise PolicyError(f"schedule: expected one of {', '.join(WEEKDAYS)}, got {schedule!r}")
@@ -119,6 +151,8 @@ def parse(text: str) -> Policy:
     lines = typed(table, "lines", dict, "", {})
     if bad := [line for line in lines if not LINE.fullmatch(line)]:
         raise PolicyError(f"lines: {bad[0]!r} is not a release line of the form X.Y")
+    demotion = typed(table, "demotion", dict, "", {})
+    unknown(demotion, LANES, "demotion.")
     return Policy(
         enabled=typed(table, "enabled", bool, "", False),
         dry_run=typed(table, "dry_run", bool, "", False),
@@ -127,4 +161,5 @@ def parse(text: str) -> Policy:
         allowed_registries=tuple(sorted({*DEFAULT_REGISTRIES, *registries})),  # RK2: "add per repo"
         base_registry=base,
         lines={line: parse_line(line, entry) for line, entry in lines.items()},
+        demotion={lane: parse_demotion(lane, demotion.get(lane, {})) for lane in LANES},
     )

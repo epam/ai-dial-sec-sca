@@ -101,8 +101,8 @@ def test_a_red_base_is_not_a_ci_red_trigger():
 
 def test_a_human_commit_blocks_ci_red():
     w = open_pr_world([run(conclusion="failure")], [run()])
-    human = w.fake.add_commit("fix by hand", [w.fake.refs["heads/sca-backport/release-1.2"]], author="alice")
-    w.fake.refs["heads/sca-backport/release-1.2"] = human
+    human = w.fake.add_commit("fix by hand", [w.fake.refs["heads/sca-backport/deps/release-1.2"]], author="alice")
+    w.fake.refs["heads/sca-backport/deps/release-1.2"] = human
     result = w.run(ON_DAY)["1.2"]
     assert result.triggers == [] and result.codes == ["line: human-commit", "skip: no-trigger"]
 
@@ -114,8 +114,8 @@ def test_a_human_commit_blocks_ci_red():
 ])
 def test_only_the_apps_own_commits_with_a_trailer_are_the_fixers(author, message):
     w = open_pr_world([run(conclusion="failure")], [run()])
-    other = w.fake.add_commit(message, [w.fake.refs["heads/sca-backport/release-1.2"]], author=author)
-    w.fake.refs["heads/sca-backport/release-1.2"] = other
+    other = w.fake.add_commit(message, [w.fake.refs["heads/sca-backport/deps/release-1.2"]], author=author)
+    w.fake.refs["heads/sca-backport/deps/release-1.2"] = other
     result = w.run(ON_DAY)["1.2"]
     assert result.triggers == [] and "line: human-commit" in result.codes
 

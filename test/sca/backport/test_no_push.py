@@ -64,11 +64,11 @@ def test_publish_with_a_scratch_clone_that_cannot_write_to_its_remote_succeeds(t
 
     calls = len(w.fake.calls)
     out = tmp_path / "publish"
-    args = argparse.Namespace(artifact_dir=w.out, repo=REPO, app_slug="app", app_user_id=42, dev_branch="development", dry_run=False, policy=None, output_dir=out,
+    args = argparse.Namespace(artifact_dir=w.root, repo=REPO, app_slug="app", app_user_id=42, dev_branch="development", dry_run=False, policy=None, output_dir=out,
                               line="1.2", min_release_age_days=3)
     assert cli.publish_job(args, GitHub(READ, w.fake, sleep=lambda s: None), GitHub(APP, w.fake, sleep=lambda s: None), clone, sleep=lambda s: None,
                            registry=w.registry, now=w.now) == 0
     allowed(w.fake, calls)
-    assert w.fake.refs["heads/sca-backport/release-1.2"] and len(w.fake.prs) == 1 and not gone.exists()
+    assert w.fake.refs["heads/sca-backport/deps/release-1.2"] and len(w.fake.prs) == 1 and not gone.exists()
     assert w.origin.git("for-each-ref", "--format=%(refname) %(objectname)") == before  # the local origin was never written
     assert subprocess.run(["git", "push", str(gone), "HEAD"], cwd=w.origin.path, capture_output=True).returncode != 0  # the path really fails on write

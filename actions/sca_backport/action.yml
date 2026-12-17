@@ -1,5 +1,5 @@
 name: Security backport (read side)
-description: Evaluate the release lines of a repo (evaluate), build the backport of one line without writing to GitHub (run), or print the table of all lines (summary). Holds no write credential; the write side is sca_backport_publish
+description: Evaluate the release lines of a repo (evaluate), build the backport of one line, both lanes, without writing to GitHub (run), or print the table of all lines (summary). Holds no write credential; the write side is sca_backport_publish
 
 inputs:
   command:
@@ -77,10 +77,10 @@ inputs:
 
 outputs:
   matrix:
-    description: "evaluate: JSON list of {line, toolchain} of the lines that go on to run"
+    description: "evaluate: JSON list of {line, toolchain} of the lines where a lane goes on to run"
     value: ${{ steps.evaluate.outputs.matrix }}
   codes:
-    description: "evaluate: JSON object line -> code or effect"
+    description: "evaluate: JSON object line -> lane (deps, image) -> code or effect"
     value: ${{ steps.evaluate.outputs.codes }}
   go:
     description: "run: true when publish has work"

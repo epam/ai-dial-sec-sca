@@ -57,7 +57,7 @@ def targeted(name: str, version: str):
 class Made(World):
     """The artifact of the producers on a ``Line`` (Base ``release``, Dev ``main``), in the shape of the ``Sim`` world of ``test_verify``."""
 
-    def __init__(self, tmp: Path) -> None:
+    def __init__(self, tmp: Path, lane: str = "deps") -> None:
         self.tmp, self.n = tmp, 0
         (tmp / "origin").mkdir()
         repo = self.repo = GitRepo(tmp / "origin")
@@ -65,25 +65,29 @@ class Made(World):
         Line(repo, {"package.json": manifest(ms=">=0"), LOCK: lock(), **gradle, **{p: f"FROM {old}\n" for p, (old, _) in DOCKERFILES.items()}})
         self.base = repo.git("rev-parse", "release")
         self.dev = repo.commit("bump lodash", {"package.json": manifest("1.1.0", ms=">=0"), LOCK: lock("1.1.0")})
-        g = Git(repo.path)
-        runner = Runner({"npm": "10.9.2"}, {"npm install lodash@": targeted("lodash", "1.2.0"), "npm install ms@": targeted("ms", "2.1.3")})
-        locks, poms = Locks(runner, env={}), Poms(FakeRegistry(NOW))
-        records = [rec("CVE-1", fixed="1.2.0", installed=("1.1.0",)), rec("CVE-2", "ms", "2.1.3", ("2.0.0",)), rec("CVE-3", JACKSON, "2.15.4", ("2.15.0",))]
-        stack = picks.run(g, "release", "main", poms, records, locks=locks, allowed=DEFAULT_REGISTRIES)
-        made = bumps.run(g, stack, records, poms, locks, None, DEFAULT_REGISTRIES)
-        for path, (old, new) in DOCKERFILES.items():  # as ``image.run`` writes them: the reference pinned, one commit per Dockerfile
-            target = repo.path / path
-            target.write_bytes(target.read_bytes().replace(old.encode(), f"{new}@{DIGEST}".encode()))
-            repo.git("add", "--", path)
-            repo.git("commit", "-q", "--author", image.AUTHOR, "-m", f"fix(image): refresh the base image of {path}\n\nBackport-Image: {path}@{DIGEST}\nBackport-lane: image")
+        if lane == "image":  # the image lane of the run: one commit per Dockerfile on Base, as ``image.run`` writes them (the reference pinned)
+            repo.git("checkout", "-q", "-B", picks.BRANCH, self.base)
+            for path, (old, new) in DOCKERFILES.items():
+                target = repo.path / path
+                target.write_bytes(target.read_bytes().replace(old.encode(), f"{new}@{DIGEST}".encode()))
+                repo.git("add", "--", path)
+                repo.git("commit", "-q", "--author", image.AUTHOR, "-m", f"fix(image): refresh the base image of {path}\n\nBackport-Image: {path}@{DIGEST}\nBackport-lane: image")
+            stack, made = None, None
+        else:
+            g = Git(repo.path)
+            runner = Runner({"npm": "10.9.2"}, {"npm install lodash@": targeted("lodash", "1.2.0"), "npm install ms@": targeted("ms", "2.1.3")})
+            locks, poms = Locks(runner, env={}), Poms(FakeRegistry(NOW))
+            records = [rec("CVE-1", fixed="1.2.0", installed=("1.1.0",)), rec("CVE-2", "ms", "2.1.3", ("2.0.0",)), rec("CVE-3", JACKSON, "2.15.4", ("2.15.0",))]
+            stack = picks.run(g, "release", "main", poms, records, locks=locks, allowed=DEFAULT_REGISTRIES)
+            made = bumps.run(g, stack, records, poms, locks, None, DEFAULT_REGISTRIES)
         self.path = tmp / "stack.bundle"
         repo.git("bundle", "create", str(self.path), picks.BRANCH, f"^{self.base}")
         self.work = tmp / "work"
         subprocess.run(["git", "clone", "-q", "--no-checkout", str(repo.path), str(self.work)], check=True, capture_output=True)
         self.git("fetch", "-q", str(self.path), f"refs/heads/{picks.BRANCH}:refs/heads/orig")
         self.commits = verify.read(PublishGit(self.work), self.base, self.git("rev-parse", "orig"))
-        self.doc = {"stack": reconcile.stack_of(c.message for c in self.commits), "lockfiles": result.lockfiles(stack, made),
-                    "lanes": {"deps": {"bumps": [{"package": b.pkg, "from": b.old, "to": b.new, "closes": b.ids, "commit": b.new_sha} for b in made.bumps]}}}
+        self.doc = {"lane": lane, "stack": reconcile.stack_of(c.message for c in self.commits), "lockfiles": result.lockfiles(stack, made) if made else [],
+                    "lanes": {"deps": {"bumps": [{"package": b.pkg, "from": b.old, "to": b.new, "closes": b.ids, "commit": b.new_sha} for b in made.bumps]}} if made else {"image": {}}}
         self.origin, self.registry = repo.path, Aged()
 
     def scratch(self) -> PublishGit:
@@ -94,6 +98,11 @@ class Made(World):
 @pytest.fixture(scope="module")
 def made(tmp_path_factory) -> Made:
     return Made(tmp_path_factory.mktemp("made"))
+
+
+@pytest.fixture(scope="module")
+def imaged(tmp_path_factory) -> Made:
+    return Made(tmp_path_factory.mktemp("imaged"), "image")
 
 
 def at(s: list[dict], needle: str) -> int:
@@ -115,8 +124,7 @@ def test_the_producers_artifact_and_its_rebuild_verify(made):
     """The positive control: a pick with its lockfile, the Gradle bump (``java_edit``: the property only), the lodash bump (the targeted lock
     update only), the bump from an unknown version (``>=0`` and no lock entry), three image commits; the job's bundle and its rebuild pass."""
     kinds = [(verify.kind(c), sorted(e.path for e in c.entries)) for c in made.commits]
-    assert kinds == [("pick", [LOCK, "package.json"]), ("bump", ["gradle.properties"]), ("bump", [LOCK]), ("bump", [LOCK]),
-                     *(("image", [p]) for p in DOCKERFILES)]
+    assert kinds == [("pick", [LOCK, "package.json"]), ("bump", ["gradle.properties"]), ("bump", [LOCK]), ("bump", [LOCK])]
     assert made.doc["stack"][1:4] == [f"{JACKSON}@2.15.0>2.15.4", "lodash@1.1.0>1.2.0", "ms@unknown>2.1.3"]
     assert [(x["path"], x["entries_without_integrity"]) for x in made.doc["lockfiles"]] == [(LOCK, 0)]
     for path in (made.path, made.build(made.stack())):
@@ -148,6 +156,16 @@ ROWS = {
         "another Gradle property changed": lambda w, s: (put(w, s, "Backport-Bump: com", "gradle.properties", "jackson=2.15.4\nevil=1\n"), None),
         "the Gradle property beyond the target": lambda w, s: (put(w, s, "Backport-Bump: com", "gradle.properties", "jackson=2.15.5\n"), None),
     },
+}
+
+
+@pytest.mark.parametrize(("rule", "case"), [(rule, case) for rule, cases in ROWS.items() for case in cases])
+def test_a_mutated_artifact_is_refused_with_the_rule_slug(made, rule, case):
+    commits, doc = ROWS[rule][case](made, made.stack())
+    assert made.refused(made.build(commits), doc) == rule
+
+
+IMAGE_ROWS = {
     "image": {
         "an x.y.z tag beyond its minor": lambda w, s: (put(w, s, "Backport-Image: Dockerfile@", "Dockerfile", f"FROM node:20.12.0-alpine@{DIGEST}\n"), None),
         "an x.y.z tag down": lambda w, s: (put(w, s, "Backport-Image: Dockerfile@", "Dockerfile", f"FROM node:20.11.0-alpine@{DIGEST}\n"), None),
@@ -156,10 +174,16 @@ ROWS = {
 }
 
 
-@pytest.mark.parametrize(("rule", "case"), [(rule, case) for rule, cases in ROWS.items() for case in cases])
-def test_a_mutated_artifact_is_refused_with_the_rule_slug(made, rule, case):
-    commits, doc = ROWS[rule][case](made, made.stack())
-    assert made.refused(made.build(commits), doc) == rule
+@pytest.mark.parametrize(("rule", "case"), [(rule, case) for rule, cases in IMAGE_ROWS.items() for case in cases])
+def test_a_mutated_image_artifact_is_refused_with_the_rule_slug(imaged, rule, case):
+    commits, doc = IMAGE_ROWS[rule][case](imaged, imaged.stack())
+    assert imaged.refused(imaged.build(commits), doc) == rule
+
+
+def test_the_image_artifact_and_its_rebuild_verify(imaged):
+    assert [(verify.kind(c), sorted(e.path for e in c.entries)) for c in imaged.commits] == [("image", [p]) for p in DOCKERFILES]
+    for path in (imaged.path, imaged.build(imaged.stack())):
+        assert [c.tree for c in imaged.verified(path).commits] == [c.tree for c in imaged.commits]
 
 
 CONTROLS = {  # the lockfile content is not re-derived: entries the solver may add pass when Base or Dev has them or their host is allowed
@@ -238,7 +262,7 @@ def test_a_part_pick_keeps_the_dependency_files_of_the_live_ecosystems_only(git_
     tip = bundle.unpack(scratch, tmp_path / "s.bundle", base, dev_sha=dev)
     commits = verify.read(scratch, base, tip)
     assert [e.path for e in commits[0].entries] == ["requirements.txt"]
-    assert verify.verify(scratch, {"stack": [f"{dev}:part"], "lockfiles": []}, commits, dev_sha=dev, policy=Policy(),
+    assert verify.verify(scratch, {"lane": "deps", "stack": [f"{dev}:part"], "lockfiles": []}, commits, dev_sha=dev, policy=Policy(),
                          age=hygiene.Age(Aged(), 3, NOW)).commits
 
 

@@ -1,47 +1,163 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "SCA backport publish.json",
-  "description": "What `sca backport publish` did with one artifact (schema 1): the actions it took, its refusal or error. backport.json is never rewritten.",
+  "description": "What `sca backport publish` did with the artifact of one lane (schema 2): the actions it took, its refusal or error. backport.json is never rewritten.",
   "type": "object",
-  "required": ["schema", "repo", "line", "codes", "branch", "pr", "writes", "refusal", "error"],
+  "required": [
+    "schema",
+    "repo",
+    "line",
+    "lane",
+    "codes",
+    "branch",
+    "pr",
+    "writes",
+    "refusal",
+    "error"
+  ],
   "additionalProperties": false,
   "properties": {
-    "schema": {"const": 1},
-    "repo": {"type": "string"},
-    "line": {"type": ["string", "null"], "pattern": "^[0-9]+\\.[0-9]+$(?!\\n)"},
-    "codes": {"type": "array", "items": {"type": "string"}},
+    "schema": {
+      "const": 2
+    },
+    "repo": {
+      "type": "string"
+    },
+    "line": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9]+\\.[0-9]+$(?!\\n)"
+    },
+    "lane": {
+      "enum": [
+        "deps",
+        "image"
+      ]
+    },
+    "codes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "branch": {
       "type": "object",
-      "required": ["name", "action", "prev_sha", "head_sha"],
+      "required": [
+        "name",
+        "action",
+        "prev_sha",
+        "head_sha"
+      ],
       "additionalProperties": false,
       "properties": {
-        "name": {"type": ["string", "null"]},
-        "action": {"enum": ["created", "updated", "rebuilt", "noop", "blocked"]},
-        "prev_sha": {"type": ["string", "null"]},
-        "head_sha": {"type": ["string", "null"]}
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "action": {
+          "enum": [
+            "created",
+            "updated",
+            "rebuilt",
+            "noop",
+            "blocked"
+          ]
+        },
+        "prev_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "head_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "pr": {
       "type": "object",
-      "required": ["number", "url", "action"],
+      "required": [
+        "number",
+        "url",
+        "action"
+      ],
       "additionalProperties": false,
       "properties": {
-        "number": {"type": ["integer", "null"]},
-        "url": {"type": ["string", "null"]},
-        "action": {"enum": ["created", "updated", "closed", "none"]}
+        "number": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "action": {
+          "enum": [
+            "created",
+            "updated",
+            "closed",
+            "none"
+          ]
+        }
       }
     },
     "writes": {
       "type": "array",
-      "items": {"type": "object", "required": ["op"], "properties": {"op": {"type": "string"}}}
+      "items": {
+        "type": "object",
+        "required": [
+          "op"
+        ],
+        "properties": {
+          "op": {
+            "type": "string"
+          }
+        }
+      }
     },
     "refusal": {
       "anyOf": [
-        {"type": "null"},
-        {"type": "object", "required": ["rule", "detail"], "additionalProperties": false, "properties": {"rule": {"type": "string"}, "detail": {"type": "string"}}}
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "rule",
+            "detail"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "rule": {
+              "type": "string"
+            },
+            "detail": {
+              "type": "string"
+            }
+          }
+        }
       ]
     },
-    "error": {"type": ["string", "null"]},
-    "note": {"type": "string", "description": "why nothing was done when that is no failure: the policy is off, or the write conflict (line: write-conflict)"}
+    "error": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "note": {
+      "type": "string",
+      "description": "why nothing was done when that is no failure: the policy is off, or the write conflict (line: write-conflict)"
+    }
   }
 }

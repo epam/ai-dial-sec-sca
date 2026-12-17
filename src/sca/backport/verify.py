@@ -204,13 +204,13 @@ def check_caps(g: Git, commits: Sequence[Commit]) -> None:
 
 
 def check_stack_ids(doc: Mapping, commits: Sequence[Commit]) -> None:
-    """Check 1: each commit names the ids of one lane (exactly one for a pick or a bump), and the ids of all commits, in order and each once,
-    are ``doc.stack``."""
+    """Check 1: each commit names the ids of one kind (exactly one for a pick or a bump) that belongs to the lane of the document (the lane of its
+    bundle), and the ids of all commits, in order and each once, are ``doc.stack``."""
     ids: list[str] = []
     for c in commits:
         lanes, named = marks(c.message), state.stack_ids(c.message)
-        if len(lanes) != 1 or (lanes != {"image"} and len(named) != 1):
-            raise Refusal("stack-ids", f"{c.sha}: trailers of {sorted(lanes) or 'no'} lane(s), {len(named)} id(s)")
+        if len(lanes) != 1 or (lanes != {"image"} and len(named) != 1) or {"image" if k == "image" else "deps" for k in lanes} != {doc["lane"]}:
+            raise Refusal("stack-ids", f"{c.sha}: trailers of {sorted(lanes) or 'no'} kind(s), {len(named)} id(s), the bundle is of the {doc['lane']} lane")
         ids += named
     if not ids or ids != list(doc["stack"]) or len(set(ids)) != len(ids):
         raise Refusal("stack-ids", f"stack ids {ids} of the commits, {list(doc['stack'])} in the document")

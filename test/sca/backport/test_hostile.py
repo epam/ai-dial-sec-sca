@@ -362,8 +362,8 @@ def test_binary_files_in_a_candidate_and_a_binary_manifest_are_defined(git_repo)
 
 # GitHub data -------------------------------------------------------------------------------------------------------------------------------
 
-MARKER = {"v": 2, "hash": "a" * 64, "tier_key": "b" * 64, "base_sha": "c" * 40, "findings_source": "artifact", "level": 0, "codes": [], "leftovers": [],
-          "leftovers_more": 0, "fixable_ids": ["CVE-1"], "held": []}
+MARKER = {"v": 3, "lane": "deps", "hash": "a" * 64, "level_key": "b" * 64, "key_parts": {"base_sha": "1" * 64, "fixable_ids": "2" * 64}, "base_sha": "c" * 40,
+          "findings_source": "artifact", "level": "full", "level_since": "2026-12-14", "codes": [], "leftovers": [], "leftovers_more": 0, "fixable_ids": ["CVE-1"], "held": []}
 
 
 def body(marker) -> str:
@@ -378,11 +378,16 @@ def marker_cases():
     yield "in-a-code-fence", f"```\n<!-- sca-backport: {good} -->\n```", False
     yield "truncated-json", f"x\n<!-- sca-backport: {good[:-20]} -->", False
     yield "truncated-comment", f"x\n<!-- sca-backport: {good}", False
-    yield "two-markers-last-wins-or-none", f"<!-- sca-backport: {json.dumps({**MARKER, 'level': 3})} -->\n<!-- sca-backport: {good} -->", True
+    yield "two-markers-last-wins-or-none", f"<!-- sca-backport: {json.dumps({**MARKER, 'level': 'stopped'})} -->\n<!-- sca-backport: {good} -->", True
     yield "wrong-version", body({**MARKER, "v": 1}), False
+    yield "old-version-2", body({**MARKER, "v": 2}), False
     yield "version-is-true", body({**MARKER, "v": True}), False
-    yield "level-out-of-range", body({**MARKER, "level": 9}), False
+    yield "level-out-of-range", body({**MARKER, "level": "closing-only"}), False
     yield "level-is-bool", body({**MARKER, "level": False}), False
+    yield "lane-unknown", body({**MARKER, "lane": "both"}), False
+    yield "level-since-bad", body({**MARKER, "level_since": "2026-13-45"}), False
+    yield "key-parts-short", body({**MARKER, "key_parts": {"base_sha": "1" * 12, "fixable_ids": "2" * 12}}), False
+    yield "image-with-held", body({**MARKER, "lane": "image", "key_parts": {**MARKER["key_parts"], "base_digests": "3" * 64}}), False
     yield "extra-key", body({**MARKER, "extra": 1}), False
     yield "missing-key", body({k: v for k, v in MARKER.items() if k != "held"}), False
     yield "hash-not-hex", body({**MARKER, "hash": "z" * 64}), False

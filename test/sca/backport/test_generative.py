@@ -137,7 +137,7 @@ def shuffled(value, rng: random.Random):
 
 def stack_commits(w: World, doc: dict) -> list[str]:
     """The stack commits of a run (fetched from its bundle into a scratch ref), oldest first."""
-    bundle = w.sim.out / "stack.bundle"
+    bundle = w.sim.root / doc["lane"] / "stack.bundle"
     if not doc["stack"]:
         assert not bundle.exists()
         return []
@@ -146,20 +146,27 @@ def stack_commits(w: World, doc: dict) -> list[str]:
     return o.git("rev-list", "--reverse", f"{doc['base']['sha']}..refs/chk/work").split()
 
 
-def properties(w: World, doc: dict) -> None:
+def properties(w: World, docs: dict[str, dict]) -> None:
+    deps, image = docs["deps"], docs["image"]
+    for doc in docs.values():
+        assert "failed" not in doc["codes"], doc.get("error")
+    # every in-scope id has exactly one reason: closed by the deps lane, expected by the image lane, or one leftover of its lane
+    closed, expected = {c["id"] for c in deps["lanes"]["deps"]["closed"]}, {e["id"] for e in image["lanes"]["image"]["expected"]}
+    left = [x["id"] for doc in docs.values() for x in doc["leftovers"]]
+    assert len(left) == len(set(left)) and not closed & expected and not closed & set(left) and not expected & set(left), (closed, expected, left)
+    if all(doc["branch"]["action"] in ("created", "updated", "rebuilt") for doc in docs.values()):  # both lanes ran and wrote a result: every id is accounted
+        assert closed | expected | set(left) == w.ids, (closed, expected, left, w.ids)
+    for doc in docs.values():
+        lane_properties(w, doc)
+    w.seen["image"] |= bool(image["lanes"]["image"]["commits"])
+
+
+def lane_properties(w: World, doc: dict) -> None:
     o = w.sim.origin
     g = Git(o.path)
-    assert "failed" not in doc["codes"], doc.get("error")
-    # every in-scope id has exactly one reason: closed, expected by the image lane, or one leftover
-    closed, expected = {c["id"] for c in doc["lanes"]["deps"]["closed"]}, {e["id"] for e in doc["lanes"]["image"]["expected"]}
-    left = [x["id"] for x in doc["leftovers"]]
-    assert len(left) == len(set(left)) and not closed & expected and not closed & set(left) and not expected & set(left), (closed, expected, left)
-    if doc["branch"]["action"] in ("created", "updated", "rebuilt"):  # the lanes ran and wrote a result: every id is accounted
-        assert closed | expected | set(left) == w.ids, (closed, expected, left, w.ids)
     commits = stack_commits(w, doc)
     w.seen["stack"] |= bool(commits)
-    w.seen["image"] |= bool(doc["lanes"]["image"]["commits"])
-    held = {p["sha"] for p in doc["lanes"]["deps"]["picks"] if p["status"] == "held"}
+    held = {p["sha"] for p in doc["lanes"]["deps"]["picks"] if p["status"] == "held"} if doc["lane"] == "deps" else set()
     named, subjects = set(), set()
     for sha in commits:
         message = o.git("show", "-s", "--format=%B", sha)
@@ -192,20 +199,24 @@ def posix_name(path: str) -> str:
 def run_world(w: World) -> None:
     sim = w.sim
     doc = sim.run()
-    properties(w, doc)
-    first = (sim.out / "backport.json").read_bytes()
+    properties(w, sim.docs)
+    first = {lane: (sim.root / lane / "backport.json").read_bytes() for lane in sim.docs}
+    docs = dict(sim.docs)
     report = json.loads(sim.fake.run_artifacts[7][0]["files"]["report.json"])
     sim.fake.run_artifacts[7][0]["files"]["report.json"] = json.dumps(shuffled(report, w.rng))
-    again = sim.run()  # the same inputs with the keys of the report in another order: the same hashes and the same bytes
-    assert (again["need"]["hash"], again["need"]["tier_key"]) == (doc["need"]["hash"], doc["need"]["tier_key"])
-    assert (sim.out / "backport.json").read_bytes() == first
+    sim.run()  # the same inputs with the keys of the report in another order: the same hashes and the same bytes
+    for lane, again in sim.docs.items():
+        assert (again["need"]["hash"], again["need"]["level_key"]) == (docs[lane]["need"]["hash"], docs[lane]["need"]["level_key"])
+        assert (sim.root / lane / "backport.json").read_bytes() == first[lane]
     sim.fake.run_artifacts[7][0]["files"]["report.json"] = json.dumps(report)
-    if doc["pr"]["action"] in ("created", "updated"):  # a second round on top of the published branch
+    if any(d["pr"]["action"] in ("created", "updated") for d in docs.values()):  # a second round on top of the published branches
         out = sim.publish_real(doc)
-        assert out["refusal"] is out["error"] is None and not {"failed", "line: verify-failed", "line: write-conflict"} & set(out["codes"]), out
+        for lane, one in sim.published.items():
+            assert one["refusal"] is one["error"] is None and not {"failed", "line: verify-failed", "line: write-conflict"} & set(one["codes"]), (lane, one)
         w.history(w.rng.randint(1, 3))
         w.recipe.append("round 2")
-        properties(w, sim.run())
+        sim.run()
+        properties(w, sim.docs)
 
 
 def pin(seed: int, tmp_path) -> None:

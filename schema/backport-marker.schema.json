@@ -6,28 +6,50 @@
   "additionalProperties": false,
   "required": [
     "v",
+    "lane",
     "hash",
-    "tier_key",
+    "level_key",
+    "key_parts",
     "base_sha",
     "findings_source",
     "level",
+    "level_since",
     "codes",
     "leftovers",
     "leftovers_more",
-    "fixable_ids",
-    "held"
+    "fixable_ids"
   ],
   "properties": {
     "v": {
-      "const": 2
+      "const": 3
+    },
+    "lane": {
+      "enum": [
+        "deps",
+        "image"
+      ]
     },
     "hash": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$(?!\\n)"
     },
-    "tier_key": {
+    "level_key": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$(?!\\n)"
+    },
+    "key_parts": {
+      "type": "object",
+      "propertyNames": {
+        "enum": [
+          "base_sha",
+          "base_digests",
+          "fixable_ids"
+        ]
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$(?!\\n)"
+      }
     },
     "base_sha": {
       "type": "string",
@@ -39,11 +61,13 @@
     },
     "level": {
       "enum": [
-        0,
-        2,
-        3,
-        4
+        "full",
+        "stopped"
       ]
+    },
+    "level_since": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$(?!\\n)"
     },
     "codes": {
       "type": "array",
@@ -78,7 +102,7 @@
               "image: no-dockerfile",
               "image: private-registry",
               "image: not-predicted",
-              "dropped-by-demotion",
+              "partial: still-resolved",
               "unpredicted: gradle-resolution",
               "unpredicted: lock-unparsable",
               "unpredicted: no-version",
@@ -90,9 +114,9 @@
               "picked: part",
               "skip: already-present",
               "skip: empty",
-              "demoted: T2",
-              "demoted: T3",
               "ci: stale",
+              "ci: red-grace",
+              "level: closing-only",
               "ci: red-final",
               "line: base-red",
               "line: base-moved",
@@ -165,7 +189,7 @@
               "image: no-dockerfile",
               "image: private-registry",
               "image: not-predicted",
-              "dropped-by-demotion",
+              "partial: still-resolved",
               "unpredicted: gradle-resolution",
               "unpredicted: lock-unparsable",
               "unpredicted: no-version",
@@ -211,20 +235,30 @@
         "additionalProperties": false
       },
       "maxItems": 200
-    },
-    "key_parts": {
-      "type": "object",
-      "propertyNames": {
-        "enum": [
-          "base_sha",
-          "base_digests",
-          "fixable_ids"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "lane": {
+            "const": "deps"
+          }
+        },
+        "required": [
+          "lane"
         ]
       },
-      "additionalProperties": {
-        "type": "string",
-        "pattern": "^[0-9a-f]{12}$(?!\\n)"
+      "then": {
+        "required": [
+          "held"
+        ]
+      },
+      "else": {
+        "properties": {
+          "held": false
+        }
       }
     }
-  }
+  ]
 }

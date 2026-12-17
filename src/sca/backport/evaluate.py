@@ -10,14 +10,14 @@ from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import quote
 
-from . import candidates, ci, image, need, state, window
+from . import candidates, ci, image, levels, need, state, window
 from .files import NPM_LOCKS, matches
 from .findings import Findings, LineFindings
 from .ghapi import GitHub, GitHubError
 from .hygiene import LOCKS
 from .locks.parse import LockError, parse
 from .locks.solver import npm_major
-from .policy import LinePolicy, Policy
+from .policy import LANES, LinePolicy, Policy
 from .registry import RegistryError
 
 # effects: nothing to do, close the open PR, refresh the PR body only, run the lanes, or the findings
@@ -46,16 +46,18 @@ class Run:
 
 @dataclass
 class Result:
+    """The evaluation of one lane of a line."""
     line: str
-    code: str | None = None  # the code of the step that ended the evaluation; None: the lanes are due
+    lane: str
+    code: str | None = None  # the code of the step that ended the evaluation; None: the lane is due
     effect: str = NONE
-    codes: list[str] = field(default_factory=list)  # the code and the line codes set on the way (``ci: stale``)
+    codes: list[str] = field(default_factory=list)  # the code and the line codes set on the way (``ci: stale``, ``ci: red-grace``)
     triggers: list[str] = field(default_factory=list)
     priority: str | None = None
     findings_source: str | None = None
     need: dict[str, Any] | None = None
-    tier_key: str | None = None
-    tier_parts: dict[str, str] | None = None  # the short hashes of the parts of ``tier_key`` (the marker keeps them)
+    level_key: str | None = None
+    key_parts: dict[str, str] | None = None  # the sha256 of each part of ``level_key`` (the marker keeps them)
     ci: dict[str, Any] | None = None
     pr: int | None = None
     base_sha: str | None = None  # the tip of ``release-X.Y`` the evaluation used
@@ -68,38 +70,70 @@ class Result:
 
 
 def gate(run: Run, result: Result, immediate: bool) -> Result:
-    """No findings: the own scan (a later milestone) runs only when the line would run anyway (step 7)."""
+    """No findings: the own scan (a later milestone) runs only when the lane would run anyway (step 7)."""
     if not (immediate or need.is_scheduled(run.policy.schedule, run.now.date())):
         return result.end("skip: not-scheduled")
     result.effect = OWN_SCAN
     return result
 
 
-def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, line_tags: list[str]) -> Result:
-    result = Result(line)
+@dataclass
+class Shared:
+    """What both lanes of a line read once: the findings, the release images and the dev candidates."""
+    run: Run
+    line: str
+    base_sha: str
+    found: LineFindings | None
+    source: str
+    pins: Mapping[str, str]
+    digests: Mapping[str, str]
+    _cands: candidates.Candidates | None = None
+
+    @property
+    def cands(self) -> candidates.Candidates:
+        if self._cands is None:
+            self._cands = candidates.find(self.run.gh, self.run.repo, self.base_sha, self.run.dev_sha)
+        return self._cands
+
+
+def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, line_tags: list[str]) -> list[Result]:
+    """The two lanes of a line, deps then image (N.3). Steps 1 and 2 are the line's and end both lanes."""
     policy, today = run.policy, run.now.date()
-    pr = state.newest_pr(run.gh, run.repo, line)
-    open_pr = pr if pr and pr.state == "open" else None
-    result.pr = pr.number if pr else None
-    # 1 window: only a line that left it closes its PR; a line the ``lines`` input leaves out is not evaluated
+    prs = {lane: state.newest_pr(run.gh, run.repo, line, lane) for lane in LANES}
+    results = {lane: Result(line, lane, pr=pr.number if pr else None) for lane, pr in prs.items()}
+    opened = {lane: pr for lane, pr in prs.items() if pr and pr.state == "open"}
+    # 1 window: only a line that left it closes its PRs; a line the ``lines`` input leaves out is not evaluated
     if code := None if in_window else "line: outside-window":
-        return result.end(code, CLOSE_PR if open_pr else NONE)
+        return [r.end(code, CLOSE_PR if lane in opened else NONE) for lane, r in results.items()]
     if code := policy.line_code(line, today):
-        return result.end(code, CLOSE_PR if open_pr else NONE)
+        return [r.end(code, CLOSE_PR if lane in opened else NONE) for lane, r in results.items()]
     if policy.line_code(line, today, run.requested):
-        return result.end("line: excluded")
+        return [r.end("line: excluded") for r in results.values()]
     # 2 branch
     if base_sha is None:
-        return result.end("line: no-branch")
-    result.base_sha = base_sha
+        return [r.end("line: no-branch") for r in results.values()]
+    found = run.findings.line(line)
+    source = "artifact" if found else "own-scan"
+    found = found or run.own.get(line)
+    pins, digests = run.pinned.get(line, {}), run.base_digests.get(line, {})
+    if run.base_images and found and (found.images or source == "own-scan") and not (pins or digests):
+        pins, digests = run.base_images(base_sha, found.images, source == "own-scan")
+    shared = Shared(run, line, base_sha, found, source, pins, digests)
+    return [evaluate_lane(shared, lane, prs[lane], results[lane], line_tags) for lane in LANES]
+
+
+def evaluate_lane(sh: Shared, lane: str, pr: state.Pr | None, result: Result, line_tags: list[str]) -> Result:
+    """Steps 3 to 9 of one lane, which read its PR (``pr``: the newest of its branch) and its marker."""
+    run, line, base_sha, found = sh.run, sh.line, sh.base_sha, sh.found
+    policy, today, demotion = run.policy, run.now.date(), run.policy.demotion[lane]
+    open_pr = pr if pr and pr.state == "open" else None
+    result.base_sha, result.findings_source = base_sha, sh.source
     # 3 hold, 4 marker
     if open_pr and state.HOLD in open_pr.labels:
         return result.end("line: held", REFRESH_BODY)
     if open_pr and open_pr.marker is None:
         return result.end("pr: marker-lost")
-    found = run.findings.line(line)
-    result.findings_source = "artifact" if found else "own-scan"
-    found = found or run.own.get(line)
+    marker = open_pr.marker if open_pr else None
     # 5 a closed or merged newest PR (10.3)
     baseline: list[str] = []
     if pr and not open_pr:
@@ -111,26 +145,23 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
                 return result.end("pr: closed")
         elif found is None:
             return gate(run, result, run.force)
-        elif not set(found.fixable()) - set(pr.marker.fixable_ids):
+        elif not set(found.fixable(need.CLASS[lane])) - set(pr.marker.fixable_ids):
             return result.end("pr: closed")
     # 6 triggers
-    marker = open_pr.marker if open_pr else None
-    fixable = found.fixable() if found else []
-    pins, digests = run.pinned.get(line, {}), run.base_digests.get(line, {})
-    if run.base_images and found and (found.images or result.findings_source == "own-scan") and not (pins or digests):
-        pins, digests = run.base_images(base_sha, found.images, result.findings_source == "own-scan")
-    cands = candidates.find(run.gh, run.repo, base_sha, run.dev_sha) if found else None
+    fixable = found.fixable(need.CLASS[lane]) if found else []
     if found:
-        result.priority = need.priority(found.records, own_scan=result.findings_source == "own-scan")
-        result.need = need.need(base_sha, digests, fixable, cands.eligible, policy.hashed(line))
-        result.tier_key = need.tier_key(base_sha, digests, found.fixable("lang"))
-        result.tier_parts = need.tier_parts(base_sha, digests, found.fixable("lang"))
+        result.priority = need.priority(found.records, lane)
+        cands = sh.cands if lane == "deps" else None
+        result.need = need.need(lane, base_sha, sh.digests, fixable, cands.eligible if cands else (), policy.hashed(line, lane))
+        values = need.key_values(lane, base_sha, sh.digests, marker.fixable_ids if sh.source == "own-scan" and marker else fixable)  # an own-scan id set is no evidence of a change
+        result.level_key, result.key_parts = need.level_key(values), need.key_parts(values)
     on_branch: set[str] = set()
     ci_red = False
     if open_pr:
-        branch = state.branch_commits(run.gh, run.repo, base_sha, state.BRANCH.format(line=line))
+        name = state.BRANCH.format(lane=lane, line=line)
+        branch = state.branch_commits(run.gh, run.repo, base_sha, name)
         on_branch = candidates.named([c["commit"]["message"] for c in branch])
-        names = ci.required(run.gh, run.repo, f"release-{line}")
+        names = ci.counted(run.gh, run.repo, f"release-{line}", demotion.checks)
         head = ci.read(run.gh, run.repo, names, open_pr.head_sha, run.now, run.ci_stale)
         base = ci.read(run.gh, run.repo, names, base_sha, run.now, run.ci_stale)
         result.ci = {"state": head.state, "head_sha": head.sha, "base_state": base.state}
@@ -141,12 +172,14 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
         human = not all(state.is_own(c, run.app_slug) for c in branch)
         if human:
             result.codes.append("line: human-commit")
-        ci_red = (head.state == ci.RED and base.state != ci.RED and marker.level != 4
-                  and not human and result.tier_key == marker.tier_key)
+        if head.state == ci.RED and base.state != ci.RED and marker.level != levels.STOPPED and not human and result.level_key == marker.level_key:
+            ci_red = head.red_for(run.now, timedelta(hours=demotion.grace_hours))
+            if not ci_red:
+                result.codes.append("ci: red-grace")
     # a closing candidate needs package data (clone): by paths, any eligible one not on the branch; a cap leaves it open
-    new_candidate = bool(fixable) and (cands.capped or bool(set(cands.eligible) - on_branch)) if found else False
-    result.triggers = need.triggers(fixable, marker, base_sha, today, new_candidate=new_candidate, force=run.force, ci_red=ci_red, baseline=baseline,
-                                 digest_stale=image.stale(pins, digests))
+    new_candidate = bool(fixable) and (cands.capped or bool(set(cands.eligible) - on_branch)) if found and lane == "deps" else False
+    result.triggers = need.triggers(lane, fixable, marker, base_sha, today, new_candidate=new_candidate, force=run.force, ci_red=ci_red,
+                                    restart_after_days=demotion.restart_after_days, baseline=baseline, digest_stale=image.stale(sh.pins, sh.digests))
     # 7 schedule
     immediate = set(result.triggers) & set(need.IMMEDIATE)
     if found is None:
@@ -156,9 +189,9 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
     if not immediate and result.priority != "critical" and not need.is_scheduled(policy.schedule, today):
         return result.end("skip: not-scheduled")
     # 8 unchanged
-    if not cands.capped and marker and result.need["hash"] == marker.hash and not set(result.triggers) & set(need.SKIP_BLOCKING):
+    if not (lane == "deps" and cands.capped) and marker and result.need["hash"] == marker.hash and not set(result.triggers) & set(need.SKIP_BLOCKING):
         return result.end("skip: unchanged")
-    # 9 the lanes decide (``pr: stale`` or ``noop`` when there is nothing to deliver)
+    # 9 the lane decides (``pr: stale`` or ``noop`` when there is nothing to deliver)
     result.effect = RUN
     return result
 
@@ -170,26 +203,30 @@ def survey(gh: GitHub, repo: str) -> tuple[dict[str, str], list[str], list[str]]
     return heads, tags, window.window(window.stable_lines(heads, tags))
 
 
-def evaluate_one(run: Run, line: str) -> Result:
+def failed(line: str, error: Exception) -> list[Result]:
+    return [Result(line, lane, error=str(error)).end("failed") for lane in LANES]
+
+
+def evaluate_one(run: Run, line: str) -> list[Result]:
     """The evaluation of one line (a failure is ``failed``)."""
     heads, tags, in_window = survey(run.gh, run.repo)
     try:
         return evaluate_line(run, line, line in in_window, heads.get(f"release-{line}"), window.line_tags(tags, line))
     except (GitHubError, RegistryError, ValueError) as error:
-        return Result(line, error=str(error)).end("failed")
+        return failed(line, error)
 
 
 def evaluate(run: Run) -> list[Result]:
-    """One result per line: the window, then the lines outside it that still have an open backport PR.
+    """One result per line and lane: the window, then the lines outside it that still have an open backport PR.
     A failure of one line (``failed``) does not stop the others (N.2)."""
     heads, tags, in_window = survey(run.gh, run.repo)
     outside = sorted(set(state.open_lines(run.gh, run.repo)) - set(in_window), key=lambda l: tuple(map(int, l.split("."))), reverse=True)
-    results = []
+    results: list[Result] = []
     for line in in_window + outside:
         try:
-            results.append(evaluate_line(run, line, line in in_window, heads.get(f"release-{line}"), window.line_tags(tags, line)))
+            results += evaluate_line(run, line, line in in_window, heads.get(f"release-{line}"), window.line_tags(tags, line))
         except (GitHubError, RegistryError, ValueError) as error:
-            results.append(Result(line, error=str(error)).end("failed"))
+            results += failed(line, error)
     return results
 
 

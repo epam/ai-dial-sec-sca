@@ -207,6 +207,7 @@ class Tree:
     blank: set[str] = field(default_factory=set)
     failures: dict[str, str] = field(default_factory=dict)
     seen: dict[str, set[str]] = field(default_factory=dict)
+    places: dict[str, dict[str, set[str]]] = field(default_factory=dict)  # package -> version -> the files (lockfiles, requirements) that resolve it
     pins: set[str] = field(default_factory=set)  # packages with a version from an exact pin of a requirements file
     locked: set[str] = field(default_factory=set)  # packages with a version from a lockfile
 
@@ -214,10 +215,11 @@ class Tree:
         """The version of the package is a pin alone: a missing package at the result then means "not known", not "removed"."""
         return pkg in self.pins and pkg not in self.locked
 
-    def add(self, name: str, version: str | None, eco: str, *, local: bool = False, pin: bool = False) -> None:
+    def add(self, name: str, version: str | None, eco: str, path: str, *, local: bool = False, pin: bool = False) -> None:
         if version:
             (self.pins if pin else self.locked).add(norm(name))
             self.versions.setdefault(norm(name), set()).add(version)
+            self.places.setdefault(norm(name), {}).setdefault(version, set()).add(path)
             self.seen.setdefault(norm(name), set()).add(eco)
         elif not local:
             self.blank.add(norm(name))
@@ -244,11 +246,11 @@ def read(g: Git, rev: str, gradle: Gradle | None = None) -> Tree:
             tree.failures["maven" if matches(path, ("*.lockfile",)) else "npm" if matches(path, NPM_LOCKS) else "pypi"] = LOCK_UNPARSABLE
             continue
         for e in lock.entries:
-            tree.add(e.name, e.version, ECOSYSTEM[lock.fmt], local=e.host.startswith("workspace"))
+            tree.add(e.name, e.version, ECOSYSTEM[lock.fmt], path, local=e.host.startswith("workspace"))
     for path in pins:
         for line in g.show(rev, path).splitlines():
             if found := PIN.fullmatch(line):
-                tree.add(found[1], found[2], "pypi", pin=True)
+                tree.add(found[1], found[2], "pypi", path, pin=True)
     return tree
 
 
@@ -257,6 +259,7 @@ class Closure:
     closed: frozenset[str]
     unpredicted: dict[str, str]  # id -> reason code
     crosscheck: dict[str, str]  # id -> agree, trivy-open, trivy-closed or n/a
+    remaining: dict[str, list[dict]] = field(default_factory=dict)  # open id -> the unsafe versions the result still resolves, with their files
 
 
 def ecosystems(pkg: str, *trees: Tree) -> set[str]:
@@ -283,6 +286,14 @@ def judge(r: Record, base: Tree, head: Tree) -> bool | str:
         return VERSION_UNPARSABLE
 
 
+def remaining(r: Record, head: Tree) -> list[dict]:
+    """Where the result still resolves a version unsafe for ``r``: ``{path, module, version}`` per file and version (``module``: the directory of the
+    file, ``.`` for the root: the Gradle module or workspace the lockfile belongs to)."""
+    pkg = norm(r.pkg)
+    return [{"path": path, "module": posixpath.dirname(path) or ".", "version": version} for version, paths in sorted(head.places.get(pkg, {}).items())
+            if not safe_for(version, {"fixed": r.fixed}) for path in sorted(paths)]
+
+
 def closure(records: Collection[Record], base: Tree, head: Tree, before: Collection[str], after: Collection[str]) -> Closure:
     """The verdict per deps id (a language id with a fixable record found in source): closed when every record of the id is closed, open when one
     is open, else ``unpredicted``. ``before``, ``after``: the Trivy ids of Base and of the result tree (the cross-check)."""
@@ -290,15 +301,16 @@ def closure(records: Collection[Record], base: Tree, head: Tree, before: Collect
     for r in records:
         if r.cls == "lang" and r.in_source and r.fixable and r.fixed:
             by_id.setdefault(r.id, []).append(judge(r, base, head))
-    closed, unpredicted, crosscheck = set(), {}, {}
+    closed, unpredicted, crosscheck, open_at = set(), {}, {}, {}
     for vid, verdicts in by_id.items():
         reasons = [v for v in verdicts if isinstance(v, str)]
         if False in verdicts:
             decided = False
+            open_at[vid] = [w for r in records if r.id == vid and r.cls == "lang" and r.in_source and r.fixable and r.fixed for w in remaining(r, head)]
         elif reasons:
             unpredicted[vid], decided = reasons[0], None
         else:
             closed.add(vid)
             decided = True
         crosscheck[vid] = "n/a" if decided is None or vid not in before else "agree" if decided == (vid not in after) else "trivy-open" if decided else "trivy-closed"
-    return Closure(frozenset(closed), unpredicted, crosscheck)
+    return Closure(frozenset(closed), unpredicted, crosscheck, open_at)

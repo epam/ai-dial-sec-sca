@@ -59,7 +59,7 @@ class Stack:
     picks: list[Pick]
     line_codes: list[str] = field(default_factory=list)  # ``line: unsupported-lock``, once per ecosystem: ``line: unsupported-lock (npm)``
     lockfiles: list[dict] = field(default_factory=list)  # per changed supported lockfile: path, format, version, entries, entries_without_integrity
-    demote: dict[str, str] = field(default_factory=dict)  # lockfile -> reason where the solver check fails with no lock-only pick left: demote the tier (8)
+    unsolved: dict[str, str] = field(default_factory=dict)  # lockfile -> reason where the solver check fails with no lock-only pick left: a red deps PR (stopped, or ``skip: lock`` without a PR, 5.4)
 
 
 def closes(changes: list[Change], records: list[Record]) -> list[str]:
@@ -174,10 +174,10 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
         allowed: tuple[str, ...] | None = None, rounds: int = ROUNDS, seconds: float = SECONDS, age: hygiene.Age | None = None,
         held: Mapping[str, tuple] | None = None) -> Stack:
     """The stack of Dev's dependency commits on Base, oldest first, in the checkout ``g`` (left on ``branch``). ``locks`` turns on
-    lock regeneration and the solver check (at most ``rounds`` reverts and ``seconds`` in all, then the tier is demoted with
+    lock regeneration and the solver check (at most ``rounds`` reverts and ``seconds`` in all, then the PR is stopped with
     ``solver-budget``), ``allowed`` (``allowed_registries``) the lockfile entries of ``hold: new-source``, ``age`` the ``hold: min-age``
     check, ``held`` the commits ``hold: new-id`` keeps out (key = dev sha, ``*`` = all). A covered lockfile that
-    does not parse is never dropped: it is reverted with its pick, or demoted."""
+    does not parse is never dropped: it is reverted with its pick, or the PR stops."""
     base_sha, dev_sha = g("rev-parse", f"{base}^{{commit}}"), g("rev-parse", f"{dev}^{{commit}}")
     merge_base = g("merge-base", base_sha, dev_sha)
     dead = unsupported_lines((p, g.show(base_sha, p)) for p in g.lines("ls-tree", "-r", "--name-only", base_sha) if is_lock(p))
@@ -233,7 +233,7 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
         stack = build()
         stack.lockfiles, covered, failing = lockfiles(g, base_sha) if any(p.new_sha for p in stack.picks) else ([], [], {})
         if not locks:
-            stack.demote = failing
+            stack.unsolved = failing
             return stack
         for path in covered:
             if path not in failing and (why := locks.check(g.path, path, show)):
@@ -242,10 +242,10 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
             return stack
         newest = next((p for p in reversed(stack.picks) if p.lock_only and p.new_sha and failing.keys() & set(p.files)), None)
         if newest is None:
-            stack.demote = failing
+            stack.unsolved = failing
             return stack
         if time.monotonic() - started > seconds:
             break
         reverted[newest.sha] = newest.closes
-    stack.demote = dict.fromkeys(failing, "solver-budget")
+    stack.unsolved = dict.fromkeys(failing, "solver-budget")
     return stack
