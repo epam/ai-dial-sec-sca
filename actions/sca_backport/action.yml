@@ -200,6 +200,7 @@ runs:
         npm install -g "npm@$MAJOR"
     # The Python of the line goes first: pipx binds Poetry and uv to the Python on the PATH
     - name: Set up the Python of the line
+      id: line-python
       if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
@@ -209,12 +210,15 @@ runs:
       shell: bash
       env:
         MAJOR: ${{ fromJSON(inputs.toolchain || '{}').poetry }}
+        PYTHON: ${{ steps.line-python.outputs.python-path }}
       run: |
         [[ "$MAJOR" =~ ^[0-9]+$ ]] || { echo "bad poetry major" >&2; exit 1; }
         pipx install --force ${PYTHON:+--python "$PYTHON"} "poetry==$MAJOR.*"
     - name: Install uv
       if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').uv
       shell: bash
+      env:
+        PYTHON: ${{ steps.line-python.outputs.python-path }}
       run: pipx install --force ${PYTHON:+--python "$PYTHON"} uv
     - name: Set up Java
       if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').java
