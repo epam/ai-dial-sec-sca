@@ -164,7 +164,7 @@ def test_the_stack_is_restored_when_the_closing_pick_still_conflicts_after_its_p
     line.dev("bump a", {"requirements.txt": "a==1.1\nb==1.0\n"})
     line.dev("bump b", {"requirements.txt": "a==1.1\nb==1.1\n"})
     stack = line.run([r for r in ANY if r.pkg == "b"])
-    assert codes(stack) == ["skip: no-closure", "skip: conflict"] and all(p.new_sha is None and p.detail in ((), ("requirements.txt",)) for p in stack.picks)
+    assert codes(stack) == ["skip: conflict", "skip: conflict"] and all(p.new_sha is None and p.detail in ((), ("requirements.txt",)) for p in stack.picks)
     assert stack.head == stack.base and Git(line.repo.path)("status", "--porcelain") == ""
 
 
@@ -216,6 +216,25 @@ def test_two_closing_picks_with_one_prerequisite_apply_it_once(git_repo, monkeyp
     attempts = watch(monkeypatch)
     stack = line.run([r for r in ANY if r.pkg == "b"])
     assert codes(stack) == ["picked: prerequisite", "picked: full", "picked: full"] and attempts.count("bump a") == 1
+
+
+def test_the_retry_skips_a_held_prerequisite_and_prunes_the_set_to_the_one_the_closing_pick_needs(git_repo):
+    from datetime import timedelta
+
+    from sca.backport import hygiene
+
+    fill = "".join(f"f{i}==1.0\n" for i in range(6))
+    text = lambda a, b, y, z: f"a=={a}\nb=={b}\n{fill}y=={y}\n{fill.replace('f', 'g')}z=={z}\n"  # noqa: E731
+    line = Line(git_repo, {"requirements.txt": text("1.0", "1.0", "1.0", "1.0"), "package.json": pkg()})
+    needed = line.dev("bump a", {"requirements.txt": text("1.1", "1.0", "1.0", "1.0")})  # on the line next to the closing pick: needed
+    young = line.dev("bump z", {"requirements.txt": text("1.1", "1.0", "1.0", "1.1")})  # held for min-age: skipped, the retry goes on
+    line.dev("bump y", {"requirements.txt": text("1.1", "1.0", "1.1", "1.1")})  # applies, but the closing pick does not need it: pruned
+    line.dev("bump b", {"requirements.txt": text("1.1", "1.1", "1.1", "1.1")})
+    fake = FakeRegistry(NOW)
+    fake.released.update({("pypi", "z", "1.1"): NOW - timedelta(hours=1), ("pypi", "b", "1.1"): NOW - timedelta(days=30), ("pypi", "a", "1.1"): NOW - timedelta(days=30), ("pypi", "y", "1.1"): NOW - timedelta(days=30)})
+    stack = line.run([r for r in ANY if r.pkg == "b"], fake, age=hygiene.Age(fake, 3, NOW))
+    assert codes(stack) == ["picked: prerequisite", "hold: min-age", "skip: no-closure", "picked: full"] and stack.picks[0].sha == needed and stack.picks[1].sha == young
+    assert Git(line.repo.path)("show", "HEAD:requirements.txt") == text("1.1", "1.1", "1.0", "1.0").rstrip("\n")
 
 
 def test_a_non_closing_commit_after_the_closing_pick_is_never_a_prerequisite(git_repo):

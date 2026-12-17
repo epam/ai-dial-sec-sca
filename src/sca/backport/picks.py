@@ -102,7 +102,7 @@ def apply(g: Git, pick: Pick, changes: list[Change], records: list[Record], live
     def skip(code: str, detail: tuple = ()) -> None:
         g.raw("cherry-pick", "--quit", check=False)
         g("reset", "-q", "--hard", prev)
-        pick.code, pick.detail, pick.locks = code, detail, []
+        pick.code, pick.detail, pick.locks, pick.new_sha = code, detail, [], None
 
     merge = ("-m", "1") if len(g("show", "-s", "--format=%P", sha).split()) > 1 else ()
     done = g.raw("cherry-pick", "-n", *merge, sha, check=False)
@@ -216,36 +216,52 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
             mine = {f for f in pick.files if live(f)}
             return [q for q in picks if q.code == "skip: no-closure" and mine & {f for f in q.files if live(f)}]
 
+        def undo(q: Pick) -> None:
+            q.code, q.detail, q.new_sha, q.locks, q.how, q.until, q.held_ids, q.not_applied = "skip: no-closure", (), None, [], "", "", [], []
+
         def attempt(pick: Pick) -> None:
-            """A closing pick: applied, and when it conflicts or its lock fails, once more after its prerequisites (5.2 rule 6)."""
+            """A closing pick: applied, and when it conflicts or its lock fails, once more after prerequisites (5.2 rule 6). The candidates are the
+            earlier non-closing commits on its dependency files, oldest first; one under a hold or that does not apply keeps its own outcome and is
+            left out. When the pick then applies, the set is pruned to a minimal one with git alone (no solver, no lock regeneration): newest
+            first, a prerequisite goes when the pick still applies without it. The kept set is applied once more with the lock regeneration."""
             if not clear(pick):
                 return
             mark = g("rev-parse", "HEAD")
             apply(g, pick, diffs[pick.sha].changes, list(records), live, regen)
             if pick.code in RETRY and (before := prerequisites(pick)):
                 first = (pick.code, pick.detail)
-                pre, ready = [], True
+
+                def stack(pre: list[Pick], lock) -> bool:
+                    g("reset", "-q", "--hard", mark)
+                    for q in pre:
+                        apply(g, q, diffs[q.sha].changes, list(records), live, lock)
+                        if not q.new_sha:
+                            return False
+                    apply(g, pick, diffs[pick.sha].changes, list(records), live, lock)
+                    return bool(pick.new_sha)
+
+                pre = []
                 for q in before:
                     if not clear(q):
-                        ready = False
-                        break
-                    apply(g, q, diffs[q.sha].changes, list(records), live, regen)
-                    if q.code == "skip: empty":  # nothing to bring in (5.2 rule 4): the retry goes on without it
                         continue
-                    if not q.new_sha:
-                        ready = False
-                        break
-                    pre.append(q)
+                    apply(g, q, diffs[q.sha].changes, list(records), live)
+                    if q.new_sha:  # a prerequisite that is empty (5.2 rule 4) or does not apply keeps its code and the retry goes on
+                        pre.append(q)
+                apply(g, pick, diffs[pick.sha].changes, list(records), live)  # on the tree the prerequisites left
+                ready, pruned = bool(pick.new_sha), False
+                for q in reversed(pre) if ready else ():
+                    if len(pre) > 1 and stack(rest := [x for x in pre if x is not q], None):
+                        pre, pruned = rest, True
+                        undo(q)
+                if ready and (pruned or regen):
+                    ready = stack(pre, regen)
                 if ready:
-                    apply(g, pick, diffs[pick.sha].changes, list(records), live, regen)
-                if ready and pick.new_sha:
                     for q in pre:
                         q.code, q.detail = "picked: prerequisite", (f"prerequisite of {pick.sha}",)
-                else:  # the stack is restored; the closing pick keeps its code, a prerequisite its own hold or revert, the others are non-closing again
+                else:  # the stack is restored; the closing pick keeps its code, a prerequisite its own hold, revert or failure, the others are non-closing again
                     g("reset", "-q", "--hard", mark)
-                    for q in before:
-                        if not q.code.startswith(("hold:", "revert:")):
-                            q.code, q.detail, q.new_sha, q.locks, q.how, q.until, q.held_ids, q.not_applied = "skip: no-closure", (), None, [], "", "", [], []
+                    for q in pre:
+                        undo(q)
                     pick.code, pick.detail, pick.new_sha, pick.locks, pick.how = *first, None, [], ""
             if pick.code in NOT_APPLIED:
                 pick.not_applied = pick.closing

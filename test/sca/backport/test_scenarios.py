@@ -174,7 +174,7 @@ def test_3_the_stack_is_restored_when_the_closing_pick_still_fails(sim):
     closing = sim.dev("4.17.21", message="bump lodash", other="1.1.0")  # still conflicts on the lodash line of Base after ``other``
     doc = sim.run()
     picks = picks_of(doc)
-    assert (picks[other]["code"], picks[closing]["code"]) == ("skip: no-closure", "skip: conflict") and picks[other]["commit"] is None
+    assert (picks[other]["code"], picks[closing]["code"]) == ("skip: conflict", "skip: conflict") and picks[other]["commit"] is None  # the prerequisite conflicts on Base too: it keeps its own outcome
     assert not [s for s in doc["stack"] if s.startswith((other, closing))]
 
 
