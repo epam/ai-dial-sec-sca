@@ -510,6 +510,9 @@
           "npm_major_source": {
             "type": "string"
           },
+          "python_source": {
+            "type": "string"
+          },
           "path": {
             "type": "string"
           },

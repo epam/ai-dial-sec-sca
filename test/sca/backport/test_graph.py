@@ -2,6 +2,7 @@
 
 import json
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -319,3 +320,13 @@ def test_the_npm_major_source_is_recorded_for_a_bump_only_result_too(tmp_path):
     doc = sim.run()
     assert doc["lanes"]["deps"]["picks"] == [] and [b["package"] for b in doc["lanes"]["deps"]["bumps"]] == ["lodash"]
     assert [(x["path"], x["npm_major_source"]) for x in doc["lockfiles"]] == [("package-lock.json", ".tool-versions")]
+
+
+def test_the_python_source_is_recorded_per_poetry_lockfile_also_when_it_comes_from_the_policy(git_repo):
+    poetry = (Path(__file__).parent / "data" / "poetry-2.lock").read_text("utf-8")
+    line = Line(git_repo, {"pyproject.toml": '[tool.poetry.dependencies]\npython = ">=3.11,<3.12"\n', "poetry.lock": poetry})
+    line.dev("lock", {"poetry.lock": poetry + "\n# touched\n"})
+    g = Git(line.repo.path)
+    g("checkout", "-q", "main")
+    for python, source in ((None, "tool.poetry.dependencies.python"), ("3.13", "policy")):
+        assert [x["python_source"] for x in picks.lockfiles(g, "release", "main", python)[0]] == [source]

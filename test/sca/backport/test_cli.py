@@ -290,3 +290,20 @@ def test_run_passes_the_cache_dir_to_every_trivy_call(tmp_path, monkeypatch):
     image.trivy_scan("x", cache_dir=cache)
     ownscan.trivy_runner(cache, version="v1")(tmp_path)
     assert [e["TRIVY_CACHE_DIR"] for e in envs if "TRIVY_CACHE_DIR" in e] == [str(cache.resolve())] * 2
+
+
+def test_the_python_of_the_poetry_and_uv_lockfiles_joins_the_toolchain_unless_the_policy_names_one():
+    from sca.backport import evaluate
+    from sca.backport.policy import LinePolicy
+
+    poetry = TREE["api/poetry.lock"]
+    files = {"api/poetry.lock": poetry, "api/pyproject.toml": '[tool.poetry.dependencies]\npython = ">=3.11,<3.12"\n'}
+    gh, _ = tree_gh(files)
+    assert evaluate.toolchain(gh, REPO, "b" * 40, None) == {"poetry": "2", "python": "3.11"}
+    assert evaluate.toolchain(gh, REPO, "b" * 40, LinePolicy(toolchain={"python": "3.13"})) == {"poetry": "2", "python": "3.13"}  # the policy wins
+    both = {**files, "svc/uv.lock": "version = 1\n", "svc/.python-version": "3.12\n"}  # two lockfiles that ask for different Pythons: none is picked here
+    assert "python" not in evaluate.toolchain(tree_gh(both)[0], REPO, "b" * 40, None)
+    same = {**files, "svc/uv.lock": "version = 1\n", "svc/.python-version": "3.11\n"}
+    assert evaluate.toolchain(tree_gh(same)[0], REPO, "b" * 40, None)["python"] == "3.11"
+    bad = {**files, "api/pyproject.toml": '[project]\nrequires-python = "<3.11"\n'}  # nothing satisfies: the run names the constraint
+    assert "python" not in evaluate.toolchain(tree_gh(bad)[0], REPO, "b" * 40, None)

@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -357,3 +358,68 @@ def test_npm_runs_with_the_update_notifier_off_and_its_error_lines_come_first_wi
     kept = solver.trimmed(text)
     assert kept.startswith("npm error code ERESOLVE\nnpm error Could not resolve dependency\nnpm ERR! last line\n") and len(kept) <= solver.TAIL and "npm notice" in kept
     assert solver.brief(kept).startswith("npm error code") and solver.trimmed("a\n" * 2000) == ("a\n" * 2000)[-solver.TAIL:] and solver.brief("x" * 500) == "x" * 300
+
+
+# -- D3: the Python of Poetry and uv lockfiles ---------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("spec, minor", [(">=3.11,<3.12", "3.11"), ("^3.11", "3.11"), ("~3.12", "3.12"), ("~=3.11", "3.11"), ("==3.12.*", "3.12"), (">3.10", "3.11"),
+                                         ("!=3.11.*,>=3.11", "3.12"), (">=3.11.5,<3.12", "3.11"), (">=3.9 <3.14", "3.11"), ("^3.12 || ^3.9", "3.11"), (">=3.9", "3.11"), ("3.13.*", "3.13")])
+def test_the_lowest_supported_minor_the_constraint_admits(spec, minor):
+    assert solver.lowest_python(spec, "requires-python") == minor
+
+
+@pytest.mark.parametrize("spec", ["<3.11", ">=3.9,<3.10", "^0.1", ">=3.15", "~=2.7"])
+def test_a_constraint_no_supported_minor_satisfies_is_a_visible_error_naming_it(spec):
+    with pytest.raises(solver.ToolError, match="no supported Python .* satisfies " + re.escape(repr(spec))):
+        solver.lowest_python(spec, "requires-python")
+    with pytest.raises(solver.ToolError, match="not understood"):
+        solver.lowest_python("latest", "requires-python")
+
+
+def test_the_python_comes_from_python_version_then_requires_python_then_poetry_each_in_the_lock_directory_then_the_root():
+    toml = lambda text: {"pyproject.toml": text}
+    pv = {".python-version": "3.12.4\n"}
+    both = {**pv, **toml('[project]\nrequires-python = ">=3.11,<3.12"\n')}
+    assert solver.python_version(reader(both), "poetry.lock") == ("3.12.4", ".python-version")
+    assert solver.python_version(reader(toml('[project]\nrequires-python = ">=3.11,<3.12"\n[tool.poetry.dependencies]\npython = "^3.13"\n')), "poetry.lock") == ("3.11", "requires-python")
+    assert solver.python_version(reader(toml('[tool.poetry.dependencies]\npython = "^3.13"\n')), "poetry.lock") == ("3.13", "tool.poetry.dependencies.python")
+    assert solver.python_version(reader({"svc/.python-version": "3.13", **pv}), "svc/poetry.lock") == ("3.13", ".python-version")
+    assert solver.python_version(reader({"svc/pyproject.toml": "[project]\nname = 'x'\n", **pv}), "svc/poetry.lock") == ("3.12.4", ".python-version")
+    assert solver.python_version(reader({"svc/pyproject.toml": "[project]\nname = 'x'\n", **toml('[project]\nrequires-python = ">=3.12"\n')}), "svc/poetry.lock") == ("3.12", "requires-python")
+    assert solver.python_version(reader({".python-version": "pypy3.10\n", **toml("not toml [")}), "poetry.lock") == (None, None)
+    assert [solver.python_source(reader(both), "poetry.lock", policy) for policy in (None, "3.13")] == [".python-version", "policy"]
+    assert solver.python_source(reader(toml('[project]\nrequires-python = "<3.11"\n')), "poetry.lock") is None
+
+
+RAG = '[tool.poetry.dependencies]\npython = ">=3.11,<3.12"\n'
+
+
+class Pythons(Poetry):
+    """The Poetry fake with a Python on PATH."""
+
+    def __init__(self, python="Python 3.12.3"):
+        super().__init__()
+        self.python = python
+
+    def __call__(self, cmd, cwd, env):
+        if cmd[:2] == ["python", "--version"]:
+            self.calls.append(" ".join(cmd))
+            return 0, self.python
+        return super().__call__(cmd, cwd, env)
+
+
+def test_poetry_runs_on_the_python_the_constraint_admits_another_minor_is_a_visible_error(tmp_path):
+    root = poetry_tree(tmp_path / "a", pyproject='[tool.poetry]\nreadme = "README.md"\n' + RAG)
+    why = Locks(Pythons("Python 3.12.3")).check(root, "poetry.lock")
+    assert why == "python 3.11 is required (tool.poetry.dependencies.python), found: Python 3.12.3"
+    assert Locks(Pythons("Python 3.11.9")).check(root, "poetry.lock") is None
+    assert Locks(Pythons("Python 3.12.3"), python="3.12").check(root, "poetry.lock") is None  # the policy wins and is not judged
+    bad = poetry_tree(tmp_path / "b", pyproject='[project]\nrequires-python = "<3.11"\n')
+    assert "no supported Python" in Locks(Pythons()).check(bad, "poetry.lock") and "'<3.11'" in Locks(Pythons()).check(bad, "poetry.lock")
+
+
+def test_uv_gets_the_derived_python_unless_the_policy_has_one(tmp_path):
+    root = tree(tmp_path / "u", {"pyproject.toml": '[project]\nrequires-python = ">=3.12,<3.13"\n', "uv.lock": 'version = 1\nrequires-python = ">=3.12"\n'})
+    runner = Runner()
+    assert Locks(runner).check(root, "uv.lock") is None
+    assert runner.calls[-1][2]["UV_PYTHON"] == "3.12"
+    assert Locks(Runner(), python="3.14").check(root, "uv.lock") is None

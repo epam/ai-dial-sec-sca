@@ -217,8 +217,9 @@ def build(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
         built, clo, pred = build_image(t, ev, g, records, found, base_sha), resolve.Closure(frozenset(), {}, {}), {"scanner": "unavailable: nothing delivered", "before_ids": [], "after_ids": []}
     if lane == "deps" and built.stack and not built.failed:  # the lockfiles the picks change (measured at the last pick) and those only a bump changes, with the source of their npm major
         last = next((p.new_sha for p in reversed(built.stack.picks) if p.new_sha), None)
-        own = picks.lockfiles(g, base_sha, last)[0] if last else []
-        built.stack.lockfiles = own + [x for x in picks.lockfiles(g, base_sha)[0] if x["path"] not in {y["path"] for y in own}]
+        python = t.j.locks.python if t.j.locks else None
+        own = picks.lockfiles(g, base_sha, last, python)[0] if last else []
+        built.stack.lockfiles = own + [x for x in picks.lockfiles(g, base_sha, python=python)[0] if x["path"] not in {y["path"] for y in own}]
     head = g("rev-parse", "HEAD")
     acct = account.account(lane, records, clo.closed, built.stack.picks if built.stack else (), built.bumps, built.expected, built.reasons,
                            details=built.details, unpredicted=clo.unpredicted, remaining=clo.remaining)

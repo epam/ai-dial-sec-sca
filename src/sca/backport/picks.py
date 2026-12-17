@@ -20,7 +20,7 @@ from .findings import Record
 from .gitrepo import Git, base_history, patch_id
 from .gradle import Poms
 from .locks.parse import NPM, LockError, parse
-from .locks.solver import Locks, npm_major
+from .locks.solver import Locks, npm_major, python_source
 from .majors import diff
 
 BRANCH = "sca-backport-work"
@@ -168,7 +168,7 @@ MANIFESTS = ("package.json", "pyproject.toml")
 ROUNDS, SECONDS = 10, 3600.0  # the budget of the revert loop
 
 
-def lockfiles(g: Git, base: str, rev: str = "HEAD") -> tuple[list[dict], list[str], dict[str, str]]:
+def lockfiles(g: Git, base: str, rev: str = "HEAD", python: str | None = None) -> tuple[list[dict], list[str], dict[str, str]]:
     """The lockfiles the solver check covers: those changed in ``base..HEAD`` and those whose directory's manifest changed. Returns
     the info of the parsed changed ones (path, format, version, entries, entries_without_integrity), the covered paths and, per
     covered lockfile that does not parse, the reason."""
@@ -186,7 +186,8 @@ def lockfiles(g: Git, base: str, rev: str = "HEAD") -> tuple[list[dict], list[st
             if path in names:
                 info.append({"path": path, "format": lock.fmt, "version": lock.version, "entries": len(lock.entries),
                              "entries_without_integrity": lock.entries_without_integrity,
-                             **({"npm_major_source": npm_major(lambda p: g.show(base, p), path)[1]} if lock.fmt == NPM else {})})
+                             **({"npm_major_source": npm_major(lambda p: g.show(base, p), path)[1]} if lock.fmt == NPM else {}),
+                             **({"python_source": source} if lock.fmt != NPM and (source := python_source(lambda p: g.show(base, p), path, python)) else {})})
     return info, paths, bad
 
 
@@ -326,7 +327,7 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
     started = time.monotonic()
     for _ in range(rounds + 1):
         stack = build()
-        stack.lockfiles, covered, failing = lockfiles(g, base_sha) if any(p.new_sha for p in stack.picks) else ([], [], {})
+        stack.lockfiles, covered, failing = lockfiles(g, base_sha, python=locks.python if locks else None) if any(p.new_sha for p in stack.picks) else ([], [], {})
         if not locks:
             stack.unsolved = failing
             return stack

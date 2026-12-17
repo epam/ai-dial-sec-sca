@@ -16,7 +16,7 @@ from .findings import Findings, LineFindings
 from .ghapi import GitHub, GitHubError
 from .hygiene import LOCKS
 from .locks.parse import LockError, parse
-from .locks.solver import npm_major
+from .locks.solver import ToolError, npm_major, python_version
 from .policy import LANES, LinePolicy, Policy
 from .registry import RegistryError
 
@@ -223,7 +223,7 @@ def evaluate(run: Run) -> list[Result]:
 
 def toolchain(gh: GitHub, repo: str, base: str | None, entry: LinePolicy | None) -> dict[str, str]:
     """The tools a run of the line installs: the policy's ``toolchain`` (``node``, ``python``, ``java``) over what the Base tree shows, the
-    ``npm`` and ``poetry`` major (as ``Locks.tool`` reads it), ``uv`` for a uv.lock and ``gradle`` for a Gradle build in the root (the JDKs and Gradle of the version resolution, RD16). The format comes from the file name, only a
+    ``npm`` and ``poetry`` major (as ``Locks.tool`` reads it), the ``python`` of the Poetry and uv lockfiles when the policy has none (``python_version``; none when they ask for different ones), ``uv`` for a uv.lock and ``gradle`` for a Gradle build in the root (the JDKs and Gradle of the version resolution, RD16). The format comes from the file name, only a
     poetry.lock is read (its blob). One major per tool: of several lockfiles the first by path decides, one that needs another major
     gets the ``ToolError`` leftover of the run. A tree or a read that GitHub cannot give leaves the detected part empty: the run decides."""
     found: dict[str, str] = {}
@@ -256,6 +256,16 @@ def toolchain(gh: GitHub, repo: str, base: str | None, entry: LinePolicy | None)
                 major = "latest"
             if major:
                 found.setdefault("npm" if matches(path, NPM_LOCKS) else "poetry" if matches(path, ("poetry.lock",)) else "uv", str(major))
+        pythons, unsatisfied = set(), False
+        for path in sorted(locks):
+            if matches(path, ("poetry.lock", "uv.lock")) and not (entry and "python" in entry.toolchain):
+                try:
+                    pythons.add(python_version(lambda p: blob(locks[p]) if p in locks else read(p), path)[0])
+                except ToolError:
+                    unsatisfied = True  # the run says why
+        pythons.discard(None)  # a lockfile that names no Python takes the one of the others
+        if len(pythons) == 1 and not unsatisfied:  # one toolchain Python: lockfiles that ask for different ones get none here, and each run step names its own
+            found["python"] = pythons.pop()
     except GitHubError:
         found = {}
     return {**found, **(entry.toolchain if entry else {})}
