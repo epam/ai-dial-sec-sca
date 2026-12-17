@@ -38,8 +38,11 @@ class Git:
 
 
 def auth(token: str | None) -> dict[str, str]:
-    """The environment of one git call that sends ``token`` as an HTTP header (never in the URL, the argv or the repo's config)."""
-    return {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraheader",
+    """The environment of one git call that sends ``token`` as an HTTP header (never in the URL, the argv or the repo's config). The header is scoped
+    to the GitHub server (``http.<server>/.extraheader``, as ``actions/checkout`` does; the server is ``GITHUB_SERVER_URL``, ``https://github.com``
+    by default), so that git and git-lfs never send it to another host: a ``lfs.url`` of the repo's ``.lfsconfig`` or a redirect to a storage host."""
+    scope = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/") + "/"
+    return {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.{scope}.extraheader",
             "GIT_CONFIG_VALUE_0": "AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode()} if token else {}
 
 

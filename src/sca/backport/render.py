@@ -97,6 +97,18 @@ def leftover_rows(doc: Mapping) -> list[list[str]]:
     return [[code(x["id"]), code(x["package"]), x["reason"], code(short(x["note"], 120)) if x.get("note") else ""] for x in doc["leftovers"]]
 
 
+BOILERPLATE = ("gradle-failure:", "::error::", "BUILD FAILED", "* Try", "* Get more help", "> Run with", "FAILURE:")
+
+
+def cause_of(detail: str) -> str:
+    """The one line that says why a Gradle resolution failed, from the output tail (stderr first, then stdout with the Gradle log and the class line):
+    the line after ``* What went wrong:``, else the last line that is not boilerplate (the class line, ``::error::``, ``BUILD FAILED``, Gradle's hints)."""
+    lines = [x.strip() for x in detail.splitlines()]
+    if "* What went wrong:" in lines:
+        return next((x for x in lines[lines.index("* What went wrong:") + 1:] if x), "")
+    return next((x for x in reversed(lines) if x and not x.startswith(BOILERPLATE)), "")
+
+
 def body(doc: Mapping) -> str:
     """``pr-body.md`` (RK4): Summary, Security fixes, Leftovers, Verification, How to rerun, then the marker."""
     deps, image, pure = fixes(doc)
@@ -105,7 +117,7 @@ def body(doc: Mapping) -> str:
     apart = [c for c in doc["closure"] if c["crosscheck"] in ("trivy-open", "trivy-closed")][:20]  # the list is capped, the full one is in backport.json
     runs = doc["resolution"]
     failed, blind = sorted({r["failure"] for r in runs if r["failure"]}), sum(not r["used_for_scans"] for r in runs)
-    cause = next((short(r["detail"].splitlines()[-1], 120) for r in runs if r["failure"] and r.get("detail")), "")
+    cause = next((c for r in runs if r["failure"] and r.get("detail") and (c := short(cause_of(r["detail"]), 120))), "")
     disputes = [c["id"] + " (" + c["crosscheck"] + ")" for c in apart]
     head = [
         "## Summary", "",

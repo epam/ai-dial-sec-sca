@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -72,7 +73,7 @@ def script_generator(env: Mapping[str, str] | None = None) -> Generator:
                 raise Unresolved(TIME_BUDGET, "gradle: the time budget of the line ran out") from error
         if proc.returncode:
             rate = stdout.strip().endswith("gradle-failure: rate-limit")
-            raise Unresolved(RATE_LIMIT if rate else GRADLE_FAILED, f"gradle: {tail(stdout + stderr)}")
+            raise Unresolved(RATE_LIMIT if rate else GRADLE_FAILED, f"gradle: {tail(stderr + chr(10) + stdout)}")  # stdout last: the Gradle log and the class line are the end of the tail
 
     return run
 
@@ -97,14 +98,19 @@ def uses_lfs(g: Git, sha: str) -> bool:
     return any("filter=lfs" in g.show(sha, p) for p in g.lines("ls-tree", "-r", "--name-only", sha) if posixpath.basename(p) == ".gitattributes")
 
 
-def lfs_tree(g: Git, sha: str, tree: Path, seconds: float, env: Mapping[str, str]) -> None:
+def lfs_tree(g: Git, sha: str, tree: Path, deadline: float, env: Mapping[str, str]) -> None:
     """The one place the backport uses Git LFS. The clone disables attribute filters (``info/attributes`` is shared by its worktrees), so a tree
     with LFS files (``gradle/wrapper/gradle-wrapper.jar`` of many repos) would have pointers and the wrapper would not run. A resolution of such a
     tree gets its scratch tree as a repo of its own: it reads the objects of the clone (``alternates``), has the clone's ``origin`` for the LFS server,
     runs ``git lfs install --local`` and checks ``sha`` out, so that the LFS smudge fetches every file of the tree, as ``actions/checkout`` with
     ``lfs: true`` does for the daily scan. No ``git lfs``: ``Unresolved`` (``gradle-resolution``) that says so. The stack, pick and verify paths
     never get LFS files."""
-    run = lambda *args: subprocess.run(["git", *args], cwd=tree, env={**ENV, **env}, capture_output=True, text=True, check=False, timeout=max(1, seconds))
+    def run(*args: str) -> subprocess.CompletedProcess:
+        left = deadline - time.monotonic()  # one deadline for every step of a resolution (``Gradle.resolve``)
+        if left <= 0:
+            raise Unresolved(TIME_BUDGET, "git lfs: the time budget of the line ran out")
+        return subprocess.run(["git", *args], cwd=tree, env={**ENV, **env}, capture_output=True, text=True, check=False, timeout=left)
+
     try:
         if run("lfs", "version").returncode:
             raise Unresolved(GRADLE_FAILED, "git lfs is not installed, and the build has Git LFS files (the Gradle wrapper jar?)")
@@ -160,8 +166,8 @@ class Gradle:
                     g("worktree", "add", "-q", "--detach", str(tree), sha)
                 try:
                     if lfs:
-                        lfs_tree(g, sha, tree, left, self.git_env)
-                    self.generate(tree, left)
+                        lfs_tree(g, sha, tree, start + left, self.git_env)
+                    self.generate(tree, start + left - time.monotonic())
                     found = {p.relative_to(tree).as_posix(): p.read_text("utf-8", "replace") for p in sorted(tree.rglob("*.lockfile")) if p.is_file() and not p.is_symlink()}
                 except Unresolved as error:
                     failure = error
@@ -169,7 +175,8 @@ class Gradle:
                     if not lfs:
                         g("worktree", "remove", "--force", str(tree))
         if failure:
-            print(f"gradle resolution of {sha[:12]} failed ({failure.reason}):\n{failure}", file=sys.stderr)
+            stop = secrets.token_hex(16)  # the tail is output of the build: no workflow command in it (``::error::``, ``::add-mask::``) may act
+            print(f"::stop-commands::{stop}\ngradle resolution of {sha[:12]} failed ({failure.reason}):\n{failure}\n::{stop}::", file=sys.stderr)
         self.runs.append({"sha": sha, "seconds": round(time.monotonic() - start, 1), "lockfiles": len(found), "failure": failure.reason if failure else None,
                           "detail": str(failure) if failure else None, "reused": False, "used_for_scans": failure is None})
         return failure or found

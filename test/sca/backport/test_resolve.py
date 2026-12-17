@@ -259,7 +259,7 @@ def test_the_own_scan_of_a_gradle_line_whose_resolution_failed_says_so_instead_o
     doc = sim.run()
     assert doc["findings_source"] == "own-scan" and "findings: gradle-unresolved" in doc["codes"]
     assert [(r["lockfiles"], r["failure"], r["used_for_scans"]) for r in doc["resolution"]][0] == (0, resolve.RATE_LIMIT, False)
-    assert doc["resolution"][0]["detail"] == "boom" and doc["codes"] == ["findings: gradle-unresolved"]
+    assert doc["resolution"][0]["detail"] == "boom" and doc["codes"] == ["findings: gradle-unresolved", "skip: no-trigger"]
     assert doc["lanes"]["deps"]["picks"] == [] and doc["stack"] == [] and doc["pr"]["action"] == "none" and doc["planned_writes"] == []  # no known ids: no deps PR (RD6)
 
 
@@ -365,11 +365,11 @@ def test_the_budget_of_the_line_caps_every_run_and_a_spent_one_is_time_budget_wi
     gen = Generator("1")
     gradle = resolve.Gradle(lambda tree, seconds: seen.append(seconds) or gen(tree, seconds), budget=100)
     gradle.lockfiles(g, base)
-    assert seen == [100]
+    assert seen == [pytest.approx(100, abs=1)]
     gradle.runs[0]["seconds"] = 100.0  # all of it was used
     with pytest.raises(Unresolved) as error:
         gradle.lockfiles(g, "HEAD")
-    assert error.value.reason == resolve.TIME_BUDGET and seen == [100] and gradle.runs[1]["failure"] == resolve.TIME_BUDGET
+    assert error.value.reason == resolve.TIME_BUDGET and seen == [pytest.approx(100, abs=1)] and gradle.runs[1]["failure"] == resolve.TIME_BUDGET
     assert resolve.read(g, "HEAD", gradle).failures == {"maven": resolve.TIME_BUDGET}
 
 
@@ -495,3 +495,71 @@ def test_a_tree_without_lfs_files_never_runs_git_lfs(git_repo, monkeypatch):
     monkeypatch.setattr(resolve.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or real(cmd, **kw))
     assert resolve.Gradle(Generator("1")).lockfiles(g, "HEAD")
     assert not [c for c in calls if "lfs" in c]
+
+
+def test_the_token_header_is_scoped_to_the_github_server_only(monkeypatch):
+    from sca.backport import gitrepo
+
+    only = gitrepo.auth("tok")
+    assert only["GIT_CONFIG_COUNT"] == "1" and [k for k in only if k.startswith("GIT_CONFIG_KEY")] == ["GIT_CONFIG_KEY_0"] and only["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://ghe.example.com/")
+    assert gitrepo.auth("tok")["GIT_CONFIG_KEY_0"] == "http.https://ghe.example.com/.extraheader" and gitrepo.auth(None) == {}
+
+
+def test_an_own_scan_gradle_line_without_resolution_still_runs_the_image_lane(tmp_path):
+    sim = Sim(tmp_path, image_lane=True, pinned=True)  # the FROM is pinned to an old digest: the digest trigger
+    sim.origin.git("checkout", "-q", "release-1.2")
+    sim.origin.commit("gradle", GRADLE)
+    sim.origin.git("checkout", "-q", "development")
+    sim.dev("4.17.21")
+    sim.gradle = Generator(fail=resolve.GRADLE_FAILED)
+    sim.set_findings([sim.os_vuln(), vuln(ID, fixed="4.17.21")], age=timedelta(days=3))  # a stale artifact: the own scan
+    doc = sim.run()
+    assert doc["findings_source"] == "own-scan" and "findings: gradle-unresolved" in doc["codes"] and "digest" in doc["triggers"]
+    assert len(doc["lanes"]["image"]["commits"]) == 1 and doc["lanes"]["deps"]["picks"] == [] and doc["lanes"]["deps"]["bumps"] == []
+    assert all(s.startswith("Dockerfile@") for s in doc["stack"]) and doc["resolution"][0]["failure"] == resolve.GRADLE_FAILED
+
+
+WENT_WRONG = """gradle: Gradle: network failure, retry in 30 s
+> Task :resolveAndLockAllConfigurations FAILED
+FAILURE: Build failed with an exception.
+* What went wrong:
+Execution failed for task ':resolveAndLockAllConfigurations'.
+> Could not resolve io.netty:netty-codec:4.1.108.Final.
+* Try:
+> Run with --stacktrace option to get the stack trace.
+BUILD FAILED in 12s
+::error::Gradle failed to resolve dependencies
+gradle-failure: resolution"""
+
+
+def test_the_cause_in_the_pr_body_is_the_line_after_what_went_wrong_else_the_last_line_that_is_no_boilerplate():
+    from sca.backport import render
+
+    assert render.cause_of(WENT_WRONG) == "Execution failed for task ':resolveAndLockAllConfigurations'."
+    assert render.cause_of("gradle: Gradle: network failure, retry in 30 s\nstatus code 429 from Maven Central\n::error::Gradle failed to resolve dependencies\ngradle-failure: rate-limit") \
+        == "status code 429 from Maven Central"
+    assert render.cause_of("::error::x\ngradle-failure: resolution\nBUILD FAILED") == ""
+
+
+def test_the_failure_tail_in_the_job_log_cannot_run_workflow_commands(git_repo, capfd):
+    g, _ = gradle_repo(git_repo)
+    gradle = resolve.Gradle(lambda tree, seconds: (_ for _ in ()).throw(Unresolved(resolve.GRADLE_FAILED, "::add-mask::secret\n::error::x")))
+    gradle.scan_files(g, "HEAD")
+    lines = capfd.readouterr().err.splitlines()
+    first, last = lines[0], lines[-1]
+    assert first.startswith("::stop-commands::") and last == f"::{first.removeprefix('::stop-commands::')}::" and "::add-mask::secret" in lines
+
+
+def test_the_lfs_steps_and_the_generator_share_one_deadline(git_repo):
+    import time
+
+    g = lfs_repo(git_repo)
+    with pytest.raises(Unresolved) as error:
+        resolve.lfs_tree(g, g("rev-parse", "HEAD"), git_repo.path / "x", time.monotonic() - 1, {})
+    assert error.value.reason == resolve.TIME_BUDGET
+    seen = []
+    gradle = resolve.Gradle(lambda tree, seconds: seen.append(seconds), budget=100, git_env={"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "lfs.storage", "GIT_CONFIG_VALUE_0": str(git_repo.path / ".git" / "lfs")})
+    if subprocess.run(["git", "lfs", "version"], capture_output=True, check=False).returncode == 0:
+        gradle.lockfiles(g, "HEAD")
+        assert 0 < seen[0] < 100  # what the LFS steps used is not left to Gradle

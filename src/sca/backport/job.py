@@ -43,7 +43,7 @@ class Job:
     trivy_version: str = ownscan.PINNED
     dry_run: bool = False
     gradle: resolve.Generator | None = None  # the Gradle lockfile generator of RD16 (None: no Gradle resolution, as in the unit tests)
-    git_env: Mapping[str, str] = field(default_factory=dict)  # the token header for ``git lfs`` of a Gradle resolution (``gitrepo.auth``)
+    git_env: Mapping[str, str] = field(default_factory=dict, repr=False)  # the token header for ``git lfs`` of a Gradle resolution (``gitrepo.auth``)
 
 
 def execute(j: Job) -> dict:
@@ -89,12 +89,15 @@ def plan(j: Job, tmp: Path) -> tuple[dict, str | None]:
         g = j.clone(tmp / "repo")
         run = replace(run, own={line: ownscan.line_findings(scanner.scan(g, ev.base_sha), f"release-{line}")})
         ev = evaluate.evaluate_one(run, line)
+    no_deps = bool(gradle and gradle.failed and ev.findings_source == "own-scan")
+    if no_deps:
+        # 3: the own scan of a Gradle line without its resolution knows no ids: a deps PR then is not security-driven (RD6). The deps lane delivers
+        # nothing (no ids, no deps candidates; an open PR stays and is ``pr: stale``); the image lane acts as usual (its digest trigger needs no ids)
+        run = replace(run, own={line: ownscan.line_findings([], f"release-{line}")})
+        ev = evaluate.evaluate_one(run, line)
+        ev.codes.append("findings: gradle-unresolved")
     if ev.error:
         return skeleton(j, ev, note=ev.error), None
-    if gradle and gradle.failed and ev.findings_source == "own-scan":
-        # 3: the own scan of a Gradle line without its resolution knows no ids: a deps PR then is not security-driven (RD6), nothing is delivered and an open PR stays
-        pr = state.newest_pr(j.gh, j.repo, line)
-        return skeleton(j, ev, codes=["findings: gradle-unresolved", *(["pr: stale"] if pr and pr.state == "open" else [])], resolution=gradle.runs), None
     if ev.effect == evaluate.REFRESH_BODY:  # ``line: held``: nothing is pushed, the body and the marker carry the code
         pr = state.newest_pr(j.gh, j.repo, line)
         return frozen(j, ev, run.findings.line(line) or run.own.get(line), pr, pr, pr.marker, "held", priority=None, source=found_source(ev, run))
@@ -104,15 +107,16 @@ def plan(j: Job, tmp: Path) -> tuple[dict, str | None]:
             info = {"number": pr.number, "url": pr.url or None, "action": "closed", "label": None}
             note = {"op": "close-pr", "number": pr.number, "comment": f"closed by the security backport: {ev.code}"}
             return skeleton(j, ev, pr=info, writes=[note]), None
-        return skeleton(j, ev), None
-    return build(j, ev, run, g or j.clone(tmp / "repo"), scanner, gradle)
+        return skeleton(j, ev, resolution=gradle.runs if gradle else []), None
+    return build(j, ev, run, g or j.clone(tmp / "repo"), scanner, gradle, no_deps)
 
 
 def label(priority: str) -> str:
     return f"sca-backport:{priority}"
 
 
-def build(j: Job, ev: evaluate.Result, run: evaluate.Run, g: Git, scanner: ownscan.Scanner, gradle: resolve.Gradle | None = None) -> tuple[dict, str | None]:
+def build(j: Job, ev: evaluate.Result, run: evaluate.Run, g: Git, scanner: ownscan.Scanner, gradle: resolve.Gradle | None = None,
+          no_deps: bool = False) -> tuple[dict, str | None]:
     gh, repo, line, policy = j.gh, j.repo, j.line, run.policy
     found = run.findings.line(line) or run.own[line]
     base_sha, dev_sha, name = ev.base_sha, run.dev_sha, state.BRANCH.format(line=line)
@@ -132,7 +136,7 @@ def build(j: Job, ev: evaluate.Result, run: evaluate.Run, g: Git, scanner: ownsc
         images = dict.fromkeys(files, "")
     else:
         files, images = None, found.images
-    deps_c, image_c = bool(ev.need["candidates"]) or bool(found.fixable("lang")), bool(images)
+    deps_c, image_c = not no_deps and (bool(ev.need["candidates"]) or bool(found.fixable("lang"))), bool(images)
     level = tiers.start(marker.level if marker else None, deps_c, image_c, key_changed=bool(marker) and marker.tier_key != ev.tier_key,
                         on_demand="on-demand" in ev.triggers, red="ci-red" in ev.triggers)
     moves = transitions(ev, marker, level)
@@ -149,7 +153,7 @@ def build(j: Job, ev: evaluate.Result, run: evaluate.Run, g: Git, scanner: ownsc
         g("checkout", "-q", "-B", picks.BRANCH, base_sha)
         g("reset", "-q", "--hard")
         stack, made = None, bumps.Bumps()
-        if "deps" in lanes:
+        if "deps" in lanes and not no_deps:
             poms, age = Poms(j.registry), hygiene.Age(j.registry, j.min_age_days, run.now)
 
             def attempt(held):

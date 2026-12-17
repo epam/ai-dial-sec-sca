@@ -553,7 +553,7 @@ def test_git_runs_with_its_own_config_and_no_token_in_the_environment(monkeypatc
     for setting in ("core.hooksPath=", "core.fsmonitor=false", "transfer.fsckObjects=true", "protocol.allow=never"):
         assert setting in plain
     assert "protocol.file.allow=always" not in plain and not any("read-token" in a for a in plain)
-    assert authed["GIT_CONFIG_KEY_0"] == "http.extraheader" and not any("secret" in v for v in authed.values())
+    assert authed["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader" and authed["GIT_CONFIG_COUNT"] == "1" and not any("secret" in v for v in authed.values())
 
 
 def test_no_transport_is_allowed_unless_the_call_names_one(git_repo, tmp_path):
