@@ -211,11 +211,11 @@ runs:
         MAJOR: ${{ fromJSON(inputs.toolchain || '{}').poetry }}
       run: |
         [[ "$MAJOR" =~ ^[0-9]+$ ]] || { echo "bad poetry major" >&2; exit 1; }
-        pipx install --force --python "$(command -v python)" "poetry==$MAJOR.*"
+        pipx install --force ${PYTHON:+--python "$PYTHON"} "poetry==$MAJOR.*"
     - name: Install uv
       if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').uv
       shell: bash
-      run: pipx install --force --python "$(command -v python)" uv
+      run: pipx install --force ${PYTHON:+--python "$PYTHON"} uv
     - name: Set up Java
       if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').java
       uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0

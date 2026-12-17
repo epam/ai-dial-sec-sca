@@ -302,6 +302,19 @@ def test_a_kept_pick_whose_lockfile_fails_the_solver_check_after_the_replay_goes
     assert "npm ci --dry-run" in second.detail[0] and second.detail[0].startswith(LOCK) and g("rev-parse", "HEAD") == stack.base
 
 
+def test_a_failing_lockfile_is_matched_to_a_kept_commit_that_changed_only_the_manifest_beside_it(git_repo):
+    line = Line(git_repo, two_files("1.0.0", "1.0.0"))
+    line.dev("bump parent", {LOCK: two_files("1.1.0", "1.0.0")[LOCK]})  # the lockfile only: the path pick that goes out
+    line.dev("range of extra", {"package.json": two_files("1.1.0", "1.0.1")["package.json"]})  # the manifest only: kept
+    g = Git(line.repo.path)
+    stack = line.run([*CHILD, Record("CVE-E", "extra", "lang", "HIGH", False, True, "1.0.1")], parents=PARENTS)
+    first, second = stack.picks
+    assert first.new_sha and second.new_sha
+    built = SimpleNamespace(stack=stack, bumps=Bumps(), failed=False)
+    job.remove_picks(g, built, stack.base, {first.sha}, Locks(lock_runner(ci=lambda text: True), env={}))
+    assert (first.code, second.code) == ("skip: no-closure", "skip: conflict") and second.detail[0].startswith(LOCK) and g("rev-parse", "HEAD") == stack.base
+
+
 def test_the_solver_reason_is_the_detail_of_every_pick_a_failed_whole_stack_check_takes_out():
     pick = picks.Pick("a" * 40, "s", [LOCK], "picked: full", "full", "b" * 40, closes=["CVE-1"])
     built = SimpleNamespace(stack=picks.Stack("b", "d", "m", "h", [pick, picks.Pick("c" * 40, "t", [], "skip: no-closure")], unsolved={LOCK: "npm ci: boom"}), bumps=Bumps(), failed=False)

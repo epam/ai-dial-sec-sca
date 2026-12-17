@@ -390,6 +390,13 @@ def test_the_python_comes_from_python_version_then_requires_python_then_poetry_e
     assert solver.python_source(reader(toml('[project]\nrequires-python = "<3.11"\n')), "poetry.lock") is None
 
 
+def test_a_star_python_is_no_constraint_and_the_alternatives_split_on_one_or_two_bars():
+    toml = lambda spec: {"pyproject.toml": f'[tool.poetry.dependencies]\npython = "{spec}"\n'}
+    assert [solver.python_version(reader(toml(spec)), "poetry.lock") for spec in ("*", "", " ")] == [(None, None)] * 3
+    assert solver.python_version(reader(toml("^3.12 | ^3.11")), "poetry.lock") == ("3.11", "tool.poetry.dependencies.python")
+    assert solver.python_version(reader(toml("^3.13 || ^3.12")), "poetry.lock") == ("3.12", "tool.poetry.dependencies.python")
+
+
 RAG = '[tool.poetry.dependencies]\npython = ">=3.11,<3.12"\n'
 
 

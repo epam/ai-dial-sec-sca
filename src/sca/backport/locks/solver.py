@@ -134,7 +134,7 @@ def holds(clause: str, v: tuple[int, ...]) -> bool:
 
 def lowest_python(spec: str, source: str) -> str:
     """The lowest supported minor that admits some patch of it under ``spec``; ``ToolError`` naming the constraint when none does."""
-    alternatives = [re.split(r"\s*,\s*|\s+", re.sub(r"(\^|~=|~|==|!=|>=|<=|>|<)\s+", r"\1", alt.strip())) for alt in spec.split("||")]
+    alternatives = [re.split(r"\s*,\s*|\s+", re.sub(r"(\^|~=|~|==|!=|>=|<=|>|<)\s+", r"\1", alt.strip())) for alt in re.split(r"\|\|?", spec)]
     for minor in PYTHONS:
         x, y = map(int, minor.split("."))
         if any(all(holds(c, (x, y, p)) for c in alt if c) for alt in alternatives for p in range(31)):
@@ -158,7 +158,7 @@ def python_version(read: Reader, lock: str) -> tuple[str | None, str | None]:
             continue
         for spec, source in (((data.get("project") or {}).get("requires-python"), "requires-python"),
                              ((((data.get("tool") or {}).get("poetry") or {}).get("dependencies") or {}).get("python"), "tool.poetry.dependencies.python")):
-            if isinstance(spec, str) and spec.strip():
+            if isinstance(spec, str) and spec.strip() not in ("", "*"):
                 return lowest_python(spec, source), source
     return None, None
 

@@ -6,6 +6,7 @@ the result is a dry run. A failure of one lane leaves the other written (N.2).""
 from __future__ import annotations
 
 import json
+import posixpath
 import subprocess
 import tempfile
 from collections.abc import Callable, Mapping
@@ -293,7 +294,8 @@ def remove_picks(g: Git, built: SimpleNamespace, base_sha: str, gone: set[str], 
         if bad is None and locks:
             failing = next(((path, why) for path in picks.lockfiles(g, base_sha)[1] if (why := locks.check(g.path, path, show))), None)
             if failing:
-                bad = next((c for c in reversed(commits) if c not in dropped and failing[0] in g.lines("diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", c)), None)
+                near = {failing[0], *(posixpath.join(posixpath.dirname(failing[0]), m) for m in picks.MANIFESTS)}  # the lockfile and the manifests beside it
+                bad = next((c for c in reversed(commits) if c not in dropped and near & set(g.lines("diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", c))), None)
                 if bad is None:
                     raise RuntimeError(f"{failing[0]}: {failing[1]}")
                 reason = f"{failing[0]}: {failing[1]}"
