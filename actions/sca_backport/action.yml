@@ -60,10 +60,10 @@ inputs:
     description: Whitespace separated files or directories with evaluate.json, backport.json and publish.json files (summary)
     default: ""
   gpr-username:
-    description: User for GitHub Packages Maven repositories (run only)
+    description: User for GitHub Packages Maven repositories (run only); empty means the workflow actor
     default: ""
   gpr-password:
-    description: Token for GitHub Packages Maven repositories (run only)
+    description: Token for GitHub Packages Maven repositories (run only); empty means the job token, which needs the caller permission packages read
     default: ""
   base-registry-user:
     description: User of the private base image registry of the policy (evaluate, run)
@@ -287,8 +287,8 @@ runs:
         PYTHONPATH: ${{ github.action_path }}/../../src
         PYTHON: ${{ steps.engine-python.outputs.python-path }}
         GH_TOKEN: ${{ inputs.token }}
-        GPR_USERNAME: ${{ inputs.gpr-username }}
-        GPR_PASSWORD: ${{ inputs.gpr-password }}
+        GPR_USERNAME: ${{ inputs.gpr-username || github.actor }}
+        GPR_PASSWORD: ${{ inputs.gpr-password || github.token }}
         BASE_REGISTRY_USER: ${{ inputs.base-registry-user }}
         BASE_REGISTRY_PASSWORD: ${{ inputs.base-registry-password }}
         CACHE_DIR: ${{ runner.temp }}/trivy-cache

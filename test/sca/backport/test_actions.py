@@ -68,6 +68,11 @@ def test_credentials_are_referenced_only_where_they_are_needed(name):
     assert reference_violations(load(name)) == []
 
 
+def test_gpr_credentials_default_to_the_actor_and_the_job_token_and_a_given_value_wins():
+    env = next(s for s in load(READ)["runs"]["steps"] if s.get("id") == "run")["env"]
+    assert env["GPR_USERNAME"] == "${{ inputs.gpr-username || github.actor }}" and env["GPR_PASSWORD"] == "${{ inputs.gpr-password || github.token }}"
+
+
 MINT = "  - id: mint\n    uses: actions/create-github-app-token@" + "a" * 40 + "\n    with: {private-key: '${{ inputs.app-private-key }}'}\n"
 
 
