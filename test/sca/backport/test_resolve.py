@@ -102,7 +102,7 @@ def test_versions_that_cannot_be_read_make_the_id_unpredicted_with_the_reason(ve
     base, head = versions(files, files)
     out = resolve.closure([rec()], base, head, {"CVE-1"}, {"CVE-1"})
     assert out.closed == frozenset() and out.unpredicted == {"CVE-1": reason} and out.crosscheck == {"CVE-1": "n/a"}
-    assert account.account([rec()], out.closed, unpredicted=out.unpredicted).leftovers == {"CVE-1": reason}  # neither closed nor a guessed leftover
+    assert account.account("deps", [rec()], out.closed, unpredicted=out.unpredicted).leftovers == {"CVE-1": reason}  # neither closed nor a guessed leftover
 
 
 def test_a_version_the_engine_cannot_order_is_no_version():
@@ -514,10 +514,11 @@ def test_an_own_scan_gradle_line_without_resolution_still_runs_the_image_lane(tm
     sim.dev("4.17.21")
     sim.gradle = Generator(fail=resolve.GRADLE_FAILED)
     sim.set_findings([sim.os_vuln(), vuln(ID, fixed="4.17.21")], age=timedelta(days=3))  # a stale artifact: the own scan
-    doc = sim.run()
-    assert doc["findings_source"] == "own-scan" and "findings: gradle-unresolved" in doc["codes"] and "digest" in doc["triggers"]
-    assert len(doc["lanes"]["image"]["commits"]) == 1 and doc["lanes"]["deps"]["picks"] == [] and doc["lanes"]["deps"]["bumps"] == []
-    assert all(s.startswith("Dockerfile@") for s in doc["stack"]) and doc["resolution"][0]["failure"] == resolve.GRADLE_FAILED
+    deps = sim.run()
+    image = sim.docs["image"]
+    assert image["findings_source"] == deps["findings_source"] == "own-scan" and "findings: gradle-unresolved" in deps["codes"] and "digest" in image["triggers"]
+    assert len(image["lanes"]["image"]["commits"]) == 1 and deps["lanes"]["deps"]["picks"] == [] and deps["lanes"]["deps"]["bumps"] == [] and deps["stack"] == []
+    assert all(s.startswith("Dockerfile@") for s in image["stack"])
 
 
 WENT_WRONG = """gradle: Gradle: network failure, retry in 30 s

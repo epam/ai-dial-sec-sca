@@ -15,7 +15,7 @@ def commit(ids, login="app[bot]", parent=BASE):
 
 
 def pr(state="open", base=BASE):
-    marker = Marker("1" * 64, "2" * 64, base, "artifact", 0, [], [], 0, [], [])
+    marker = Marker("deps", "1" * 64, base, "artifact", [], [], 0, [], [])
     return Pr(1, state, False, frozenset(), marker, "h")
 
 

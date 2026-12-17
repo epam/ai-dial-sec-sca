@@ -21,7 +21,7 @@ from sca.backport.verify import Identity
 from sca.rules import VersionError
 
 APPID = Identity("app", 42)
-NAME = "heads/sca-backport/release-1.2"
+NAME = "heads/sca-backport/deps/release-1.2"
 
 
 def written(w: Sim, start: int = 0) -> list[tuple[str, str]]:
@@ -44,7 +44,7 @@ class Stand:
         w = self.w
         self.start = start = len(w.fake.calls)
         args = {"read": GitHub(READ, w.fake, sleep=self.sleeps.append), "write": GitHub(APP, w.fake, sleep=self.sleeps.append), "repo": REPO, "artifact": w.out,
-                "app": APPID, "output": w.tmp / "publish.json", "line": "1.2", "registry": w.registry, "now": w.now, "sleep": self.sleeps.append, "clone": lambda dest: PublishGit.clone(str(w.origin.path), dest), **over}
+                "app": APPID, "output": w.tmp / "publish.json", "line": "1.2", "lane": "deps", "registry": w.registry, "now": w.now, "sleep": self.sleeps.append, "clone": lambda dest: PublishGit.clone(str(w.origin.path), dest), **over}
         out = publish.run(Publish(**args))
         check("backport-publish", out)
         assert json.loads(args["output"].read_text()) == out
@@ -105,13 +105,13 @@ def test_a_clean_bundle_plan_reads_everything_before_the_first_write(stand):
                          ("GET", "example/repo/git/ref/heads/release-1.2"), ("GET", f"example/repo/compare/{stand.doc['dev']['sha']}...{tip}"),
                          ("POST", "https://api.github.com/graphql")]
     assert stand.w.fake.tokens[stand.start + 4] == READ and calls[first] == ("POST", "example/repo/git/blobs")  # the repository query is a read of the read client
-    assert all(m == "GET" for m, _ in calls[5:first]) and ("GET", "example/repo/git/ref/heads/sca-backport/release-1.2") in calls[5:first]
+    assert all(m == "GET" for m, _ in calls[5:first]) and ("GET", "example/repo/git/ref/heads/sca-backport/deps/release-1.2") in calls[5:first]
 
 
 @pytest.mark.parametrize("what", ["another repo", "another line", "a branch of another line"])
 def test_the_identity_of_repo_and_line_is_the_calls_not_the_documents(stand, what):
     stand.edit(**{"another repo": {"repo": "example/other"}, "another line": {"line": "1.3"},
-                  "a branch of another line": {"branch": {**stand.doc["branch"], "name": "sca-backport/release-1.3"}}}[what])
+                  "a branch of another line": {"branch": {**stand.doc["branch"], "name": "sca-backport/deps/release-1.3"}}}[what])
     out = stand.publish()
     assert out["error"] is None, out["error"]
     refused(out, "identity-of-line")
@@ -122,7 +122,7 @@ def test_publish_given_a_line_refuses_another_documents_line(stand):
     refused(stand.publish(line="1.3"), "identity-of-line")
 
 
-@pytest.mark.parametrize("mutate", [lambda d: d.pop("planned_writes"), lambda d: d.update(schema=3), lambda d: d["base"].update(sha=1), lambda d: d.update(extra=1)])
+@pytest.mark.parametrize("mutate", [lambda d: d.pop("planned_writes"), lambda d: d.update(schema=2), lambda d: d["base"].update(sha=1), lambda d: d.update(extra=1)])
 def test_a_document_off_its_schema_is_failed_and_nothing_is_called(stand, mutate):
     mutate(doc := dict(stand.doc, base=dict(stand.doc["base"])))
     stand.path.write_text(json.dumps(doc))
@@ -302,7 +302,7 @@ def test_a_rerun_with_signing_on_writes_no_second_commit_branch_pr_or_label(stan
 
 def test_two_parallel_instances_leave_one_branch_write_and_one_pr(stand):
     fake, other = stand.w.fake, {}
-    second = lambda: other.update(publish.run(Publish(GitHub(READ, fake), GitHub(APP, fake), REPO, stand.w.out, APPID, stand.w.tmp / "other.json", "1.2",  # noqa: E731
+    second = lambda: other.update(publish.run(Publish(GitHub(READ, fake), GitHub(APP, fake), REPO, stand.w.out, APPID, stand.w.tmp / "other.json", "1.2", "deps",  # noqa: E731
                                                       registry=stand.w.registry, now=stand.w.now, clone=lambda dest: PublishGit.clone(str(stand.w.origin.path), dest), sleep=lambda s: None)))
     fake.before("git/refs", second)  # the other instance runs to its end between this one's commits and its ref call
     out = stand.publish()
@@ -355,7 +355,7 @@ def test_a_stale_lease_is_a_write_conflict_and_another_graphql_error_is_failed(s
     w = stand.w
     stand.publish()
     w.publish_real()  # the Sim's origin learns the published branch
-    w.dev("4.17.21", "bump other", other="1.1.0")
+    w.dev("4.17.22", "bump lodash again")
     stand.doc = w.run()
     assert stand.doc["branch"]["action"] in ("updated", "rebuilt")
     graphql = w.fake.graphql
@@ -500,7 +500,7 @@ def test_the_documents_of_the_sim_pass_the_stdlib_check(stand, closing):
 def test_the_pr_is_created_as_a_draft_into_the_release_branch_from_the_backport_branch(stand):
     stand.publish()
     (load,) = [x for (m, u), x in zip(stand.w.fake.calls, stand.w.fake.payloads) if m == "POST" and u.endswith("/pulls")]
-    assert load["draft"] is True and load["base"] == "release-1.2" and load["head"] == "sca-backport/release-1.2" and set(load) == {"title", "head", "base", "body", "draft"}
+    assert load["draft"] is True and load["base"] == "release-1.2" and load["head"] == "sca-backport/deps/release-1.2" and set(load) == {"title", "head", "base", "body", "draft"}
 
 
 def test_a_body_over_the_limit_is_failed_and_nothing_is_written(stand, monkeypatch):
@@ -556,8 +556,8 @@ def test_the_call_allow_list_rejects_what_publish_must_never_send(load):
 
 
 @pytest.mark.parametrize(("method", "path", "token", "load"), [
-    ("PUT", "pulls/1/merge", APP, {}), ("DELETE", "git/refs/heads/sca-backport/release-1.2", APP, None), ("POST", "git/refs", APP, {"ref": "refs/heads/release-1.2", "sha": "a"}),
-    ("POST", "pulls", APP, {"draft": False, "base": "release-1.2", "head": "sca-backport/release-1.2"}), ("POST", "issues/1/labels", APP, {"labels": ["sca-backport:hold"]}),
+    ("PUT", "pulls/1/merge", APP, {}), ("DELETE", "git/refs/heads/sca-backport/deps/release-1.2", APP, None), ("POST", "git/refs", APP, {"ref": "refs/heads/release-1.2", "sha": "a"}),
+    ("POST", "pulls", APP, {"draft": False, "base": "release-1.2", "head": "sca-backport/deps/release-1.2"}), ("POST", "issues/1/labels", APP, {"labels": ["sca-backport:hold"]}),
     ("DELETE", "issues/1/labels/sca-backport%3Ahold", APP, None), ("POST", "issues/1/labels", READ, {"labels": ["x"]}), ("GET", "pulls", APP, None),
     ("POST", "git/commits", APP, {"author": {"name": "dev", "email": "d@x"}}), ("POST", "rulesets", APP, {})])
 def test_the_call_allow_list_rejects_calls_outside_it(method, path, token, load):
@@ -577,7 +577,7 @@ def test_an_open_pr_labelled_hold_gets_no_branch_write_whatever_the_plan_says(tm
     w = Sim(tmp_path)
     w.dev("4.17.21")
     w.publish_real(w.run())
-    w.dev("4.17.21", "bump other", other="1.1.0")
+    w.dev("4.17.22", "bump lodash again")
     doc = w.run()
     assert {x["op"] for x in doc["planned_writes"]} == {"update-branch", "update-pr"}
     w.fake.set_labels(1, [*w.fake.issue_labels(1), state.HOLD])
@@ -649,13 +649,13 @@ def test_the_app_user_id_is_read_from_github_when_not_given_and_outputs_are_writ
     out = w.publish_real(app_user_id=None)
     assert ("GET", "https://api.github.com/users/app%5Bbot%5D") in w.fake.calls and out["branch"]["action"] == "created"
     outputs = json.loads((w.tmp / f"publish{w.runs}" / "outputs.json").read_text())["outputs"]
-    assert outputs == {"status": "ok", "pr-url": out["pr"]["url"] or ""}
+    assert outputs == {"status": "ok", "pr-urls": ",".join(r["pr"]["url"] for r in w.published.values() if r["pr"]["url"])}
 
 
 def test_an_unknown_app_user_fails_before_anything_is_written(stand, capsys):
     w = stand.w
     start = len(w.fake.calls)
-    args = argparse.Namespace(artifact_dir=w.out, repo=REPO, app_slug="ghost", app_user_id=None, dev_branch="development", dry_run=False, policy=None,
+    args = argparse.Namespace(artifact_dir=w.root, repo=REPO, app_slug="ghost", app_user_id=None, dev_branch="development", dry_run=False, policy=None,
                               output_dir=w.tmp / "o", line="1.2", min_release_age_days=3)
     assert cli.publish_job(args, GitHub(READ, w.fake), GitHub(APP, w.fake)) == 1 and "ghost[bot]" in capsys.readouterr().err
     assert written(w, start) == []

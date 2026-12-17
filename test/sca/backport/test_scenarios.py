@@ -7,13 +7,13 @@ import json
 from datetime import timedelta
 
 import pytest
-from sim import ID, NAME, READ, Npm, Sim
+from sim import ID, NAME, NAMES, READ, Npm, Sim, locked
 from worlds import vuln
 
 from sca.backport import state
-from sca.backport.publish import exit_code as publish_exit
 from sca.backport.ghapi import GitHub
 from sca.backport.locks.solver import Locks
+from sca.backport.publish import exit_code as publish_exit
 
 
 @pytest.fixture
@@ -37,6 +37,11 @@ def writes(sim, start):
     return [(m, u.split(f"/repos/{sim.fake.repo}/")[-1].removeprefix("https://api.github.com/")) for (m, u), t in list(zip(sim.fake.calls, sim.fake.tokens))[start:] if m != "GET" and t != READ]
 
 
+def sibling_free(body):
+    """A PR body without its sibling line (the other lane's PR number changes while the lanes are created one after the other)."""
+    return "\n".join(l for l in body.splitlines() if not l.startswith("- Other PR:"))
+
+
 def published(sim, doc, branch=None, pr=None):
     """The real publish of the run's artifact: no refusal, conflict or failure; the actions are the document's unless the content rule says
     otherwise (``branch``, ``pr``); the PR is a draft on the line with its body from ``publish``."""
@@ -48,7 +53,7 @@ def published(sim, doc, branch=None, pr=None):
         assert not any(u.startswith("git/") or u.endswith("graphql") for _, u in writes(sim, start))  # no blob, tree, commit or ref call
     if doc["pr"]["action"] in ("created", "updated"):
         pr = sim.pr()
-        assert pr["draft"] is True and pr["body"] == (sim.out / "pr-body.md").read_text() and pr["base"]["ref"] == "release-1.2"
+        assert pr["draft"] is True and sibling_free(pr["body"]) == sibling_free((sim.out / "pr-body.md").read_text()) and pr["base"]["ref"] == "release-1.2"
     if out["branch"]["action"] in ("created", "updated", "rebuilt"):
         commits = sim.fake.ancestors(sim.fake.refs[NAME])[: len(doc["stack"]) * 2]
         mine = [c for c in commits if sim.fake.commits[c].get("committer")]
@@ -59,7 +64,7 @@ def published(sim, doc, branch=None, pr=None):
 def test_1_merge_and_release_a_fresh_branch_only_on_a_new_trigger(sim):
     sim.dev("4.17.21")
     doc = sim.run()
-    assert doc["triggers"] == ["fixable", "dev-commit"] and actions(doc) == ("created", "created") and doc["level"] == 0
+    assert doc["triggers"] == ["fixable", "dev-commit"] and actions(doc) == ("created", "created")
     assert doc["lanes"]["deps"]["closed"][0]["id"] == ID and doc["leftovers"] == []
     assert [w["op"] for w in doc["planned_writes"]] == ["create-branch", "create-pr"]
     start = len(sim.fake.calls)
@@ -68,71 +73,132 @@ def test_1_merge_and_release_a_fresh_branch_only_on_a_new_trigger(sim):
     assert [m + " " + u for m, u in writes(sim, start)] == ["POST git/blobs", "POST git/blobs", "POST git/trees", "POST git/commits", "POST git/refs", "POST pulls", "POST issues/1/labels"]  # manifest and lock
     calls = len(sim.fake.calls)
     assert sim.marker().fixable_ids == [ID] and sim.run()["codes"] == ["skip: no-trigger"] and writes(sim, calls) == []
-    tip = sim.fake.refs["heads/sca-backport/release-1.2"]  # the owners merge: release-1.2 moves to the branch, the PR is merged, the release is not cut yet
+    tip = sim.fake.refs[NAME]  # the owners merge: release-1.2 moves to the branch, the PR is merged, the release is not cut yet
     sim.origin.git("branch", "-f", "release-1.2", tip)
     sim.fake.prs[0].update({"state": "closed", "merged_at": "2026-12-14T00:00:00Z", "merge_commit_sha": tip})
     sim.sync()
     doc = sim.run()  # the dev commit is already in Base: nothing to deliver, no new PR
     assert (doc["codes"], actions(doc)) == (["noop", "pending-release", "skip: already-present"], ("noop", "none"))  # fixed in Base, not yet released
-    assert state.newest_pr(GitHub("t", sim.fake), "example/repo", "1.2").merged
+    assert state.newest_pr(GitHub("t", sim.fake), "example/repo", "1.2", "deps").merged
     sim.fake.refs["tags/1.2.1"] = tip  # the release is cut and the next scan no longer has the id
     sim.set_findings([])
     assert sim.run()["codes"] == ["skip: no-trigger"]
 
 
-def test_2_red_at_tier_0_demotes_to_tier_2_and_green_keeps_it(imaged):
+def test_2_a_red_image_pr_is_recorded_and_not_rewritten_until_base_moves(imaged):
     imaged.dev("4.17.21")
+    deps = imaged.run()
+    image = imaged.docs["image"]
+    assert [e["id"] for e in image["lanes"]["image"]["expected"]] == ["CVE-OS"]
+    assert image["stack"][0].startswith("Dockerfile@sha256:") and len(image["stack"]) == 1 and len(deps["stack"]) == 1
+    published(imaged, deps)
+    out = imaged.published["image"]
+    assert out["pr"]["number"] == 2 and "- Other PR: " in imaged.pr("image")["body"] and "- Other PR: " in imaged.pr("deps")["body"]  # each names its sibling
+    imaged.ci("failure", lane="image")
+    tip = imaged.fake.refs[NAMES["image"]]
+    for _ in range(2):  # several runs: the red is recorded, nothing is rebuilt and nothing is written
+        calls = len(imaged.fake.calls)
+        deps = imaged.run()
+        image = imaged.docs["image"]
+        assert image["triggers"] == [] and image["codes"] == ["skip: no-trigger"] and deps["codes"] == ["skip: no-trigger"]
+        assert image["ci"] == {"state": "red", "head_sha": tip, "base_state": "green", "failed": [{"name": "ci"}]} and deps["ci"]["state"] == "green"
+        assert writes(imaged, calls) == [] and imaged.fake.refs[NAMES["image"]] == tip
+    assert imaged.marker("image").hash == image["need"]["hash"]
+    imaged.hotfix()  # Base moves: the image PR is rebuilt on ``base-moved`` only, the old red head is no reason
     doc = imaged.run()
-    assert doc["level"] == 0 and len(doc["lanes"]["image"]["commits"]) == 1 and [e["id"] for e in doc["lanes"]["image"]["expected"]] == ["CVE-OS"]
-    assert doc["stack"][-1].startswith("Dockerfile@sha256:") and len(doc["stack"]) == 2
+    image = imaged.docs["image"]
+    assert image["triggers"] == ["base-moved"] and actions(image) == ("rebuilt", "updated") and image["ci"]["state"] == "red"
     published(imaged, doc)
-    imaged.ci("failure")
-    doc = imaged.run()
-    assert doc["triggers"] == ["ci-red"] and doc["level"] == 2 and "demoted: T2" in doc["codes"] and actions(doc) == ("rebuilt", "updated")
-    assert doc["tier_transitions"] == [{"from": 0, "to": 2, "cause": "ci-red", "ci": "red", "key_parts": []}]  # the data of the later D2 count
-    assert {x["id"]: x["reason"] for x in doc["leftovers"]} == {"CVE-OS": "dropped-by-demotion"} and len(doc["stack"]) == 1
-    old = imaged.fake.refs[NAME]
-    published(imaged, doc)  # the branch has the tier 0 commits, the bundle one: no prefix match, all commits on Base under force with the lease
-    assert imaged.fake.ref_updates[-1] | {"afterOid": None} == {"name": f"refs/{NAME}", "beforeOid": old, "afterOid": None, "force": True}
-    new = imaged.fake.refs[NAME]
-    assert imaged.fake.commits[new]["parents"] == [doc["base"]["sha"]] and "Backport-lane: deps" in imaged.fake.commits[new]["message"]  # the tier 2 commit only
-    assert imaged.marker().level == 2
-    imaged.ci("success")
-    calls = len(imaged.fake.calls)
-    doc = imaged.run()
-    assert doc["codes"] == ["skip: no-trigger"] and imaged.marker().level == 2 and writes(imaged, calls) == []
+    tip = imaged.fake.refs[NAMES["image"]]
+    assert imaged.fake.ancestors(tip)[1] == image["base"]["sha"] and imaged.fake.ref_updates[-1]["force"]  # rebuilt on the new Base
 
 
-def test_3_red_down_to_tier_4_then_base_moves_and_the_key_change_wins_over_the_red(imaged):
-    imaged.dev("4.17.21")
-    published(imaged, imaged.run())
-    imaged.ci("failure")
-    published(imaged, imaged.run())  # tier 2
-    imaged.ci("failure")
-    doc = imaged.run()
-    assert doc["level"] == 3 and "demoted: T3" in doc["codes"] and [x["id"] for x in doc["lanes"]["image"]["expected"]] == ["CVE-OS"]
-    assert {x["id"]: x["reason"] for x in doc["leftovers"]} == {ID: "dropped-by-demotion"}
-    published(imaged, doc)
-    imaged.ci("failure")
-    doc = imaged.run()
-    assert doc["level"] == 4 and "ci: red-final" in doc["codes"] and actions(doc) == ("noop", "updated") and len(doc["stack"]) == 1 and doc["stack"][0].startswith("Dockerfile@")
-    old, tip = imaged.pr()["body"], imaged.fake.refs[NAME]
-    out = published(imaged, doc)
-    assert out["writes"] == [{"op": "update-pr", "number": 1}] and imaged.fake.refs[NAME] == tip  # no ref write, the body refreshed
-    assert imaged.marker().level == 4 and "### Image" in imaged.pr()["body"] and imaged.pr()["body"] != old  # Security fixes kept, Leftovers and marker refreshed
-    again = imaged.run()  # red is not a trigger at tier 4; the held-back dev commit is, and the hash says nothing changed
-    assert again["triggers"] == ["dev-commit"] and again["codes"] == ["skip: unchanged"]
-    imaged.hotfix()  # Base moves: the tier key changes, the run restarts at tier 0 although the old head is red
-    doc = imaged.run()
-    assert "base-moved" in doc["triggers"] and "ci-red" not in doc["triggers"] and doc["level"] == 0 and doc["branch"]["action"] == "rebuilt"
-    assert len(doc["stack"]) == 2
-    assert doc["tier_transitions"] == [{"from": 4, "to": 0, "cause": "key-changed", "ci": doc["ci"]["state"], "key_parts": ["base_sha"]}]
-    published(imaged, doc)
-    tip = imaged.fake.refs[NAME]
-    assert imaged.fake.ancestors(tip)[2] == doc["base"]["sha"] and imaged.fake.ref_updates[-1]["force"]  # rebuilt on the new Base
+def test_2b_an_on_demand_run_rebuilds_a_red_pr_and_a_red_pr_with_a_new_dev_commit_follows_the_trigger_only(sim):
+    sim.dev("4.17.21")
+    published(sim, sim.run())
+    sim.ci("failure")
+    assert sim.run()["codes"] == ["skip: no-trigger"]
+    sim.dev("4.17.22", message="more")  # a new candidate: ``dev-commit`` is a trigger, red or not
+    doc = sim.run()
+    assert doc["triggers"] == ["dev-commit"] and doc["ci"]["state"] == "red" and doc["ci"]["failed"] == [{"name": "ci"}]
+    published(sim, doc)
+    sim.ci("failure")
+    doc = sim.run(force=True)
+    assert "on-demand" in doc["triggers"] and doc["ci"]["state"] == "red"
 
 
-def test_4_an_owner_commit_blocks_the_branch_and_a_new_id_is_a_leftover_blocked_without_demotion(sim):
+def drop(sim, version="4.17.15", message="drop other"):
+    """A dev commit that no longer declares ``other`` (manifest and lock), as the admin-frontend commits did with gray-matter, polished and randomcolor."""
+    sim.origin.git("checkout", "-q", "development")
+    lock = locked(version)
+    packages = json.loads(lock["package-lock.json"])
+    del packages["packages"]["node_modules/other"]
+    sha = sim.origin.commit(message, {"package.json": json.dumps({"dependencies": {"lodash": version}}) + "\n", **lock, "package-lock.json": json.dumps(packages, indent=2) + "\n"})
+    sim.sync()
+    return sha
+
+
+def picks_of(doc):
+    return {p["sha"]: p for p in doc["lanes"]["deps"]["picks"]}
+
+
+def test_3_a_non_closing_candidate_is_not_delivered_and_a_removing_one_least_of_all(sim):
+    other = sim.dev("4.17.15", message="bump other", other="1.1.0")  # closes nothing
+    removing = drop(sim, message="drop other")  # closes nothing and removes a declaration the line still uses
+    doc = sim.run()
+    picks = picks_of(doc)
+    assert (picks[other]["code"], picks[removing]["code"]) == ("skip: no-closure", "skip: no-closure")
+    assert not [s for s in doc["stack"] if s.startswith((other, removing))] and "skip: no-closure" in doc["codes"]
+    assert doc["lanes"]["deps"]["closed"][0]["id"] == ID  # the in-major bump of section 6 closes the id
+    published(sim, doc)
+
+
+def test_3_a_closing_pick_that_conflicts_is_retried_once_with_the_non_closing_commit_before_it(sim):
+    other = sim.dev("4.17.15", message="bump other", other="1.1.0")
+    closing = sim.dev("4.17.21", message="bump lodash", other="1.1.0")  # on one manifest line with ``other``: conflicts on Base unless ``other`` came first
+    doc = sim.run()
+    picks = picks_of(doc)
+    assert (picks[other]["code"], picks[other]["detail"], picks[closing]["code"]) == ("picked: prerequisite", [f"prerequisite of {closing}"], "picked: full")
+    assert doc["stack"] == [f"{other}:full", f"{closing}:full"] and picks[other]["closes"] == [] and picks[closing]["closes"] == [ID]
+    assert doc["lanes"]["deps"]["closed"] == [{"id": ID, "stack": [f"{closing}:full"]}] and doc["leftovers"] == []
+    assert {"picked: prerequisite", "picked: full"} <= set(doc["codes"])
+    published(sim, doc)
+    assert "```" not in sim.pr()["body"] and sim.marker().fixable_ids == [ID]
+
+
+def test_3_the_stack_is_restored_when_the_closing_pick_still_fails(sim):
+    sim.origin.git("checkout", "-q", "release-1.2")
+    sim.origin.commit("hotfix lodash", {"package.json": json.dumps({"dependencies": {"lodash": "4.17.16", "other": "1.0.0"}}) + "\n"})
+    sim.sync()
+    other = sim.dev("4.17.15", message="bump other", other="1.1.0")
+    closing = sim.dev("4.17.21", message="bump lodash", other="1.1.0")  # still conflicts on the lodash line of Base after ``other``
+    doc = sim.run()
+    picks = picks_of(doc)
+    assert (picks[other]["code"], picks[closing]["code"]) == ("skip: conflict", "skip: conflict") and picks[other]["commit"] is None  # the prerequisite conflicts on Base too: it keeps its own outcome
+    assert not [s for s in doc["stack"] if s.startswith((other, closing))]
+
+
+def test_3_a_closing_pick_that_removes_a_declaration_is_held_whole(sim):
+    removing = drop(sim, "4.17.21", message="bump lodash and drop other")
+    doc = sim.run()
+    pick = picks_of(doc)[removing]
+    assert (pick["code"], pick["detail"], pick["commit"]) == ("hold: removes-dependency", ["other"], None)
+    assert "hold: removes-dependency" in doc["codes"] and not [s for s in doc["stack"] if s.startswith(removing)]
+    assert doc["lanes"]["deps"]["closed"][0]["id"] == ID  # the bump closes it, the declaration stays
+    published(sim, doc)
+
+
+def test_3_a_prerequisite_that_removes_a_declaration_is_not_applied(sim):
+    removing = drop(sim, message="drop other")
+    closing = sim.dev("4.17.21", message="bump lodash", other="1.0.0")  # re-declares ``other`` on the one line: conflicts with the drop, needs it first
+    doc = sim.run()
+    picks = picks_of(doc)
+    assert picks[removing]["code"] == "skip: no-closure" and picks[removing]["commit"] is None
+    assert picks[closing]["code"] in ("skip: conflict", "hold: new-direct-dep", "picked: full")  # never ``picked: prerequisite`` for the removing commit
+    assert picks[removing]["code"] != "picked: prerequisite"
+
+
+def test_4_an_owner_commit_blocks_the_branch_and_a_new_id_is_a_leftover_blocked(sim):
     sim.dev("4.17.21")
     published(sim, sim.run())
     before = sim.marker()
@@ -140,17 +206,17 @@ def test_4_an_owner_commit_blocks_the_branch_and_a_new_id_is_a_leftover_blocked_
     sim.ci("failure")
     sim.scan_ids = [ID, "CVE-2"]
     sim.set_findings([vuln(ID, fixed="4.17.21"), vuln("CVE-2", fixed="4.17.21")])
-    for _ in range(2):  # several runs: the same blocked result, no demotion
+    for _ in range(2):  # several runs: the same blocked result
         doc = sim.run()
-        assert "line: human-commit" in doc["codes"] and actions(doc) == ("blocked", "updated") and doc["level"] == 0
+        assert "line: human-commit" in doc["codes"] and actions(doc) == ("blocked", "updated")
         assert [(x["id"], x["reason"]) for x in doc["leftovers"]] == [("CVE-2", "blocked")] and doc["planned_writes"][0]["op"] == "update-pr"
         labels, tip = list(sim.pr()["labels"]), sim.fake.refs[NAME]
         published(sim, doc, pr="updated" if _ == 0 else "none")  # the second run renders the same body: nothing to write
         assert sim.pr()["labels"] == labels and sim.fake.refs[NAME] == tip  # label unchanged, the branch untouched
         kept = sim.marker()
-        assert (kept.hash, kept.level, kept.fixable_ids, kept.base_sha, kept.tier_key) == (before.hash, before.level, before.fixable_ids, before.base_sha, before.tier_key)
+        assert (kept.hash, kept.fixable_ids, kept.base_sha) == (before.hash, before.fixable_ids, before.base_sha)
         assert kept.leftovers == [{"id": "CVE-2", "reason": "blocked"}] and "line: human-commit" in kept.codes
-    assert "### Dependencies" in sim.pr()["body"]
+    assert "## Security fixes" in sim.pr()["body"] and "lodash" in sim.pr()["body"]
 
 
 def test_5_closed_pr_with_a_lost_marker_stays_closed_until_on_demand_and_a_new_id_recreates_the_branch(sim):
@@ -179,7 +245,7 @@ def test_6_a_young_version_is_held_with_its_day_and_the_hold_expiry_appends_the_
     sim.dev("4.17.21")
     published(sim, sim.run())
     sim.registry.released["npm", "other", "1.1.0"] = sim.now - timedelta(days=1)
-    held = sim.dev("4.17.21", "bump other", other="1.1.0")
+    held = sim.dev("4.17.22", "bump lodash and other", other="1.1.0")
     sim.fake.prs[0]["labels"] = []
     doc = sim.run(force=True)
     assert doc["held"] == [{"sha": held, "until": (sim.now + timedelta(days=3)).date().isoformat()}] and "hold: min-age" in doc["codes"] and actions(doc) == ("noop", "updated")
@@ -208,11 +274,11 @@ def test_6b_a_branch_whose_commits_are_not_the_bundle_prefix_is_rebuilt(sim):
     sim.dev("4.17.21")
     published(sim, sim.run())
     sim.registry.released["npm", "other", "1.1.0"] = sim.now - timedelta(days=30)
-    sim.dev("4.17.21", "bump other", other="1.1.0")
+    sim.dev("4.17.22", "bump lodash again")
     doc = sim.run()
     assert actions(doc) == ("updated", "updated")
     o = sim.origin  # the branch commit keeps its stack ids but not its tree: no prefix match
-    o.git("checkout", "-q", "sca-backport/release-1.2")
+    o.git("checkout", "-q", "sca-backport/deps/release-1.2")
     (o.path / "NOTES").write_text("x\n")
     o.git("add", "NOTES")
     o.git("commit", "-q", "--amend", "--no-edit")
@@ -230,7 +296,7 @@ def test_7_two_runs_from_one_state_plan_the_same_writes_and_the_next_run_sees_th
     sim.dev("4.17.21")
     first, second = sim.run(), sim.run()
     assert first["planned_writes"] == second["planned_writes"] and first["stack"] == second["stack"] and first["need"]["hash"] == second["need"]["hash"]
-    one = sim.out.parent / "out1"
+    one = sim.root.parent / "out1" / "deps"
     published(sim, second)
     start, tip, pr = len(sim.fake.calls), sim.fake.refs[NAME], dict(sim.pr())
     out = sim.publish_real(artifact=one)  # the same artifact again: the rerun rule (tip tree and stack ids), the PR updated in place, no write
@@ -243,7 +309,7 @@ def test_7_two_runs_from_one_state_plan_the_same_writes_and_the_next_run_sees_th
 def test_7_a_branch_moved_between_the_commits_and_the_ref_call_is_a_write_conflict_with_no_reachable_write(sim):
     sim.dev("4.17.21")
     published(sim, sim.run())
-    sim.dev("4.17.21", "bump other", other="1.1.0")
+    sim.dev("4.17.22", "bump lodash again")
     doc = sim.run()
     assert actions(doc) == ("updated", "updated")
     pr, moved = dict(sim.pr()), []
@@ -259,7 +325,7 @@ def test_8_base_moving_after_the_run_rebuilds_on_the_new_base_at_the_next_run(si
     sim.dev("4.17.21")
     first = sim.run()
     published(sim, first)
-    sim.dev("4.17.21", "bump other", other="1.1.0")
+    sim.dev("4.17.22", "bump lodash again")
     late = sim.run()
     start, tip = len(sim.fake.calls), sim.fake.refs[NAME]
     sim.fake.before("git/ref/heads/release-1.2", sim.hotfix)  # a hotfix lands between the run and its publish
@@ -269,7 +335,7 @@ def test_8_base_moving_after_the_run_rebuilds_on_the_new_base_at_the_next_run(si
     doc = sim.run()
     assert "base-moved" in doc["triggers"] and doc["base"]["sha"] == new and actions(doc) == ("rebuilt", "updated")
     assert f"-{new}" in (sim.out / "stack.bundle").read_bytes()[:400].decode("latin-1")  # the prerequisite of the bundle is the new Base
-    assert doc["branch"]["prev_sha"] == sim.fake.refs["heads/sca-backport/release-1.2"]
+    assert doc["branch"]["prev_sha"] == sim.fake.refs[NAME]
     published(sim, doc)
     assert sim.fake.ancestors(sim.fake.refs[NAME])[len(doc["stack"])] == new and len(doc["stack"]) == 2
     assert sim.marker().base_sha == new and sim.run()["codes"] == ["skip: no-trigger"]
@@ -291,22 +357,23 @@ def test_9_a_line_that_leaves_the_window_gets_its_pr_closed_once_and_keeps_its_b
     assert again["codes"] == ["line: outside-window"] and again["pr"]["action"] == "none" and again["planned_writes"] == []
 
 
-def test_10_a_stale_artifact_gives_the_own_scan_and_the_switch_alone_does_not_change_the_hashes(tmp_path):
-    sim = Sim(tmp_path, image_lane=True, pinned=True)  # the FROM is pinned to an old digest: the digest trigger
+def test_10_a_stale_artifact_gives_the_own_scan_and_the_switch_keeps_the_digest_trigger(tmp_path):
+    sim = Sim(tmp_path, image_lane=True, pinned=True)  # the FROM is pinned to an old digest: the digest trigger of the image lane
     sim.set_findings([sim.os_vuln(), vuln(ID, fixed="4.17.21")])
     sim.dev("4.17.21")
-    first = sim.run()
+    sim.run()
+    first, first_deps = sim.docs["image"], sim.docs["deps"]
     assert "digest" in first["triggers"] and [e["id"] for e in first["lanes"]["image"]["expected"]] == ["CVE-OS"] and first["need"]["base_digests"]
-    published(sim, first)
-    key = sim.marker().tier_key
+    published(sim, first_deps)
     sim.set_findings([sim.os_vuln(), vuln(ID, fixed="4.17.21")], age=timedelta(days=3))
-    doc = sim.run()  # the Dockerfiles of the Base tree are the release images: the digest trigger still fires
-    assert doc["findings_source"] == "own-scan" and "digest" in doc["triggers"] and doc["need"]["tier_key"] == key
+    sim.run()  # the Dockerfiles of the Base tree are the release images: the digest trigger still fires
+    doc, deps = sim.docs["image"], sim.docs["deps"]
+    assert doc["findings_source"] == "own-scan" and "digest" in doc["triggers"] 
     assert doc["need"]["base_digests"] == first["need"]["base_digests"] and doc["need"]["base_sha"] == first["need"]["base_sha"]
     assert len(doc["lanes"]["image"]["commits"]) == 1 and doc["lanes"]["image"]["expected"] == [] and doc["stack"] == first["stack"]  # digest only, nothing expected
-    assert actions(doc) == ("noop", "updated") and [c["id"] for c in doc["lanes"]["deps"]["closed"]] == [ID]
-    published(sim, doc)
-    assert sim.marker().findings_source == "own-scan" and sim.marker().tier_key == key
+    assert actions(doc) == ("noop", "updated") and deps["codes"] == ["skip: no-trigger"]  # the deps lane has nothing new
+    sim.publish_real()
+    assert sim.marker("image").findings_source == "own-scan"
 
 
 def test_10b_a_stale_artifact_with_nothing_pinned_skips_cleanly(sim):
@@ -327,8 +394,8 @@ def test_11_the_hold_label_refreshes_the_body_and_the_marker_without_a_push(sim)
     published(sim, doc)
     assert sim.pr()["labels"] == [{"name": state.HOLD}] and sim.fake.refs[NAME] == tip  # the hold label stays, nothing pushed
     kept = sim.marker()
-    assert "line: held" in kept.codes and (kept.hash, kept.level, kept.held, kept.fixable_ids) == (before.hash, before.level, before.held, before.fixable_ids)
-    assert "### Dependencies" in sim.pr()["body"]
+    assert "line: held" in kept.codes and (kept.hash, kept.held, kept.fixable_ids) == (before.hash, before.held, before.fixable_ids)
+    assert "## Security fixes" in sim.pr()["body"] and "lodash" in sim.pr()["body"]
 
 
 def test_a_dry_run_plans_the_writes_and_writes_nothing(sim):
@@ -336,7 +403,7 @@ def test_a_dry_run_plans_the_writes_and_writes_nothing(sim):
     doc = sim.run(dry=True)
     assert doc["dry_run"] and "dry-run" in doc["codes"] and actions(doc) == ("created", "created")
     assert [w["op"] for w in doc["planned_writes"]] == ["create-branch", "create-pr"]
-    assert not sim.fake.prs and "heads/sca-backport/release-1.2" not in sim.fake.refs and not sim.origin.git("branch", "--list", "sca-backport/*")
+    assert not sim.fake.prs and NAME not in sim.fake.refs and not sim.origin.git("branch", "--list", "sca-backport/*")
     sim.fake.contents[".github/sca-backport.toml"] += "dry_run = true\n"  # the policy makes every run a dry run
     assert sim.run()["dry_run"]
 
@@ -351,11 +418,11 @@ def test_a_failing_line_writes_a_failed_document_and_exits_1(sim):
     def run(runner=sim.trivy, clone=clone, **over):
         args = sim.args(**over)
         code = cli.run_job(args, GitHub("t", sim.fake), sim.now, sim.registry, clone, runner, scan)
-        return code, json.loads((args.output_dir / "backport.json").read_text()), args
+        return code, json.loads((args.output_dir / "deps" / "backport.json").read_text()), args
 
     sim.fake.inject("git/ref/heads/sca-backport", 500)
     code, doc, args = run()
-    assert code == 1 and doc["codes"] == ["failed"] and "HTTP 500" in doc["error"] and not (args.output_dir / "pr-body.md").exists()
+    assert code == 1 and doc["codes"] == ["failed"] and "HTTP 500" in doc["error"] and not (args.output_dir / "deps" / "pr-body.md").exists()
 
     def no_trivy(tree):
         raise FileNotFoundError("trivy")
@@ -378,28 +445,4 @@ def test_a_relative_output_dir_works(sim, monkeypatch):
     args = sim.args(output_dir=Path("rel-out"))
     assert cli.run_job(args, GitHub("t", sim.fake), sim.now, sim.registry, lambda dest: gitrepo.clone(str(sim.origin.path), dest), sim.trivy,
                        lambda ref, platform: image.Scanned(frozenset(), frozenset()), Locks(Npm(), env={})) == 0
-    assert (sim.tmp / "rel-out" / "stack.bundle").exists() and json.loads((sim.tmp / "rel-out" / "backport.json").read_text())["pr"]["action"] == "created"
-
-
-def test_a_new_dev_commit_alone_keeps_the_tier_key_and_starts_no_transition(sim):
-    sim.dev("4.17.21")
-    published(sim, sim.run())
-    key = sim.marker().tier_key
-    assert sim.marker().key_parts and set(sim.marker().key_parts) == {"base_sha", "base_digests", "fixable_ids"}
-    sim.dev("4.17.22", message="more")  # a new candidate: the need hash changes, the tier key does not
-    doc = sim.run()
-    assert doc["need"]["tier_key"] == key and doc["tier_transitions"] == [] and doc["level"] == 0
-
-
-def test_only_the_digests_changing_names_base_digests_and_an_old_marker_names_unknown(tmp_path):
-    from types import SimpleNamespace
-
-    from sca.backport import job
-
-    marker = SimpleNamespace(level=0, tier_key="a" * 64, base_sha="b" * 40, key_parts={"base_sha": "1" * 12, "base_digests": "2" * 12, "fixable_ids": "3" * 12})
-    ev = SimpleNamespace(tier_key="c" * 64, tier_parts={"base_sha": "1" * 12, "base_digests": "9" * 12, "fixable_ids": "3" * 12}, ci=None, triggers=[])
-    assert job.transitions(ev, marker, 0) == [{"from": 0, "to": 0, "cause": "key-changed", "ci": None, "key_parts": ["base_digests"]}]
-    old = SimpleNamespace(**{**vars(marker), "key_parts": None})
-    assert job.transitions(ev, old, 0)[0]["key_parts"] == ["unknown"]
-    same = SimpleNamespace(**{**vars(ev), "tier_key": "a" * 64})
-    assert job.transitions(same, marker, 0) == []  # only image or OS ids changed: the key, hence the tier, stays
+    assert (sim.tmp / "rel-out" / "deps" / "stack.bundle").exists() and json.loads((sim.tmp / "rel-out" / "deps" / "backport.json").read_text())["pr"]["action"] == "created"

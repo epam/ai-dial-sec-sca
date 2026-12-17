@@ -5,7 +5,7 @@ import json
 import pytest
 from fakes import FakeRegistry
 from test_locks_solver import Runner
-from test_picks import Line
+from test_picks import ANY, Line
 from worlds import NOW
 
 from sca.backport import picks
@@ -16,7 +16,8 @@ from sca.backport.locks.solver import Locks
 from sca.backport.policy import DEFAULT_REGISTRIES
 
 LOCK = "package-lock.json"
-RECORDS = [Record("CVE-1", "lodash", "lang", "HIGH", False, True, "1.2.0"), Record("CVE-2", "lodash", "lang", "HIGH", False, True, "1.1.0")]
+OTHERS = [Record(f"CVE-{n}", n, "lang", "HIGH", False, True, "0") for n in ("a", "b", "c", "d", "e", "p0", "p1", "p2")]  # every change of these packages closes an id
+RECORDS = [Record("CVE-1", "lodash", "lang", "HIGH", False, True, "1.2.0"), Record("CVE-2", "lodash", "lang", "HIGH", False, True, "1.1.0"), *OTHERS]
 
 
 def manifest(version="1.0.0", **extra):
@@ -34,7 +35,7 @@ def line(git_repo):
     return Line(git_repo, {"package.json": manifest(), LOCK: npm_lock(), "src/a.js": "a\n"})
 
 
-def run(line, runner, records=(), **kw):
+def run(line, runner, records=(*ANY, *OTHERS), **kw):
     return picks.run(Git(line.repo.path), "release", "main", Poms(FakeRegistry(NOW)), list(records), locks=Locks(runner, env={}), **kw)
 
 
@@ -71,7 +72,7 @@ def test_a_lock_conflict_keeps_the_base_side_and_regenerates_the_lock_into_the_p
     assert [i["path"] for i in stack.lockfiles] == [LOCK] and stack.lockfiles[0]["entries_without_integrity"] == 0
 
 
-def test_a_failed_regeneration_is_skip_lock_with_the_ids_not_applied_and_is_retried_once(line):
+def test_a_failed_regeneration_is_skip_lock_with_the_ids_not_applied_and_is_not_retried(line):
     line.base("base lock", {LOCK: npm_lock("1.0.5")})
     line.dev("bump lodash", {"package.json": manifest("1.2.0"), LOCK: npm_lock("1.2.0")})
     r = runner(regen=lambda cwd: cwd == line.repo.path)
@@ -79,16 +80,41 @@ def test_a_failed_regeneration_is_skip_lock_with_the_ids_not_applied_and_is_retr
     pick = stack.picks[0]
     assert (pick.code, pick.detail[0], pick.new_sha, pick.not_applied) == ("skip: lock", LOCK, None, ["CVE-1", "CVE-2"])
     assert "npm install --package-lock-only" in pick.detail[1]  # the reason of the regeneration is kept
-    assert len(r.commands()) == 2  # the retry
-    assert Git(line.repo.path)("rev-parse", "HEAD") == stack.base and stack.demote == {}
+    assert len(r.commands()) == 1  # no retry of a regeneration: the only retry of a pick is the prerequisite one (5.2 rule 6)
+    assert Git(line.repo.path)("rev-parse", "HEAD") == stack.base and stack.unsolved == {}
 
 
-def test_the_retry_of_skip_lock_can_succeed(line):
-    line.base("base lock", {LOCK: npm_lock("1.0.5")})
-    line.dev("bump lodash", {"package.json": manifest("1.1.0"), LOCK: npm_lock("1.1.0")})
+def test_a_failed_prerequisite_retry_on_the_skip_lock_path_restores_the_tree_the_lock_and_the_index(git_repo):
+    line = Line(git_repo, {"package.json": manifest(m="1.0.0", q="1.0.0"), LOCK: npm_lock(q="1")})
+    line.base("base lock", {LOCK: npm_lock("1.0.5", q="1")})
+    line.dev("bump q", {"package.json": manifest(m="1.0.0", q="1.0.1"), LOCK: npm_lock(q="2")})  # closes nothing, shares the files of the closing pick
+    line.dev("bump lodash", {"package.json": manifest("1.2.0", m="1.0.0", q="1.0.1"), LOCK: npm_lock("1.2.0", q="2")})
+    r = runner(regen=lambda cwd: '"^1.2.0"' in (cwd / "package.json").read_text("utf-8"))  # the regeneration fails for the closing pick only
+    stack = run(line, r, RECORDS)
+    g = Git(line.repo.path)
+    assert [p.code for p in stack.picks] == ["skip: no-closure", "skip: lock"] and stack.picks[1].not_applied == ["CVE-1", "CVE-2"]
+    assert len(r.commands()) >= 2  # the closing pick and the prerequisite regenerated the lock before the stack was restored
+    assert g("rev-parse", "HEAD") == stack.base and g("status", "--porcelain") == "" and g("diff", "--cached", "--name-only") == ""
+    assert lf(g.show("HEAD", LOCK)) == npm_lock("1.0.5", q="1") and lf((line.repo.path / LOCK).read_text("utf-8")) == npm_lock("1.0.5", q="1")
+
+
+def test_a_final_build_that_fails_under_the_lock_regeneration_restores_everything(git_repo):
+    line = Line(git_repo, {"package.json": manifest(m="1.0.0", q="1.0.0"), LOCK: npm_lock(q="1")})
+    line.base("base lock", {LOCK: npm_lock("1.0.5", q="1")})
+    line.dev("bump q", {"package.json": manifest(m="1.0.0", q="1.0.1"), LOCK: npm_lock(q="2")})
+    line.dev("bump lodash", {"package.json": manifest("1.2.0", m="1.0.0", q="1.0.1"), LOCK: npm_lock("1.2.0", q="2")})
     calls = []
-    stack = run(line, runner(regen=lambda cwd: cwd == line.repo.path and (calls.append(1) or len(calls) == 1)))
-    assert [p.code for p in stack.picks] == ["picked: full"] and len(calls) == 2
+
+    def regen(cwd):  # the regeneration of the closing pick fails on Base and again in the final build; the trial builds run none
+        if cwd == line.repo.path:
+            calls.append(cwd)
+            return True
+    r = runner(regen=regen)
+    stack = run(line, r, RECORDS)
+    g = Git(line.repo.path)
+    assert len(calls) == 2 and [p.code for p in stack.picks] == ["skip: no-closure", "skip: lock"] and stack.picks[1].retry_trials == 1
+    assert all(p.new_sha is None and p.locks == [] for p in stack.picks) and stack.picks[1].not_applied == ["CVE-1", "CVE-2"]
+    assert g("rev-parse", "HEAD") == stack.base and g("status", "--porcelain") == "" and lf(g.show("HEAD", LOCK)) == npm_lock("1.0.5", q="1")
 
 
 def test_the_solver_check_reverts_the_newest_lock_only_pick_and_repeats(line):
@@ -97,7 +123,7 @@ def test_the_solver_check_reverts_the_newest_lock_only_pick_and_repeats(line):
     bad2 = line.dev("lock c", {LOCK: npm_lock("1.1.0", a="1", b="1", c="1", note="bad")})
     stack = run(line, runner(ci=lambda text: '"bad"' in text), RECORDS)
     assert [(p.sha, p.code) for p in stack.picks] == [(good, "picked: full"), (bad1, "revert: solver"), (bad2, "revert: solver")]
-    assert stack.demote == {} and stack.lockfiles[0]["entries"] == 2
+    assert stack.unsolved == {} and stack.lockfiles[0]["entries"] == 2
     assert json.loads(Git(line.repo.path).show("HEAD", LOCK))["packages"].keys() == {"", "node_modules/lodash", "node_modules/a"}
 
 
@@ -105,14 +131,14 @@ def test_no_lock_only_pick_left_demotes_the_tier_and_keeps_the_stack(line):
     mixed = line.dev("bump lodash", {"package.json": manifest("1.1.0"), LOCK: npm_lock("1.1.0", note="bad")})
     stack = run(line, runner(ci=lambda text: '"bad"' in text))
     assert [(p.sha, p.code) for p in stack.picks] == [(mixed, "picked: full")]
-    assert list(stack.demote) == [LOCK] and "npm ci --dry-run" in stack.demote[LOCK]
+    assert list(stack.unsolved) == [LOCK] and "npm ci --dry-run" in stack.unsolved[LOCK]
 
 
 def test_a_stack_without_picks_runs_no_tool(line):
     line.dev("src only", {"src/a.js": "b\n"})
     r = runner()
     stack = run(line, r)
-    assert stack.picks == [] and r.calls == [] and stack.lockfiles == [] and stack.demote == {}
+    assert stack.picks == [] and r.calls == [] and stack.lockfiles == [] and stack.unsolved == {}
 
 
 @pytest.fixture
@@ -125,39 +151,39 @@ def test_an_unrelated_drifted_lock_at_base_does_not_demote(two_locks):
     two_locks.dev("bump lodash", {"package.json": manifest("1.1.0"), LOCK: npm_lock("1.1.0")})
     r = runner(ci=lambda text: '"drift"' in text)
     stack = run(two_locks, r)
-    assert [p.code for p in stack.picks] == ["picked: full"] and stack.demote == {}
+    assert [p.code for p in stack.picks] == ["picked: full"] and stack.unsolved == {}
     assert [i["path"] for i in stack.lockfiles] == [LOCK]  # only the changed lockfile is listed and counted
 
 
 def test_a_lock_whose_directory_manifest_changed_is_checked_even_when_the_lock_is_not(two_locks):
     two_locks.dev("bump in svc", {"svc/package.json": manifest("1.1.0")})
     stack = run(two_locks, runner(ci=lambda text: '"drift"' in text))
-    assert list(stack.demote) == ["svc/" + LOCK] and stack.lockfiles == []
+    assert list(stack.unsolved) == ["svc/" + LOCK] and stack.lockfiles == []
 
 
 BROKEN = json.dumps({"lockfileVersion": 3, "packages": []})  # version 3 but no packages table
 
 
-def test_a_changed_lock_that_does_not_parse_is_reverted_with_its_lock_only_pick(line):
+def test_a_lock_only_commit_whose_lock_does_not_parse_closes_nothing(line):
     bad = line.dev("broken lock", {LOCK: BROKEN})
     stack = run(line, runner())
-    assert [(p.sha, p.code) for p in stack.picks] == [(bad, "revert: solver")] and stack.demote == {}
+    assert [(p.sha, p.code) for p in stack.picks] == [(bad, "skip: no-closure")] and stack.unsolved == {}  # no version can be read from it
 
 
 def test_a_changed_lock_that_does_not_parse_demotes_when_no_lock_only_pick_is_left_with_or_without_locks(line):
     line.dev("bump with a broken lock", {"package.json": manifest("1.1.0"), LOCK: BROKEN})
-    for stack in (run(line, runner()), picks.run(Git(line.repo.path), "release", "main", Poms(FakeRegistry(NOW)), [])):  # allowed is None, no locks
+    for stack in (run(line, runner()), picks.run(Git(line.repo.path), "release", "main", Poms(FakeRegistry(NOW)), list(ANY))):  # allowed is None, no locks
         assert [p.code for p in stack.picks] == ["picked: full"]
-        assert list(stack.demote) == [LOCK] and "packages table" in stack.demote[LOCK]
+        assert list(stack.unsolved) == [LOCK] and "packages table" in stack.unsolved[LOCK]
 
 
 def test_the_revert_loop_is_capped_and_demotes_with_solver_budget(line):
     for n in range(3):
         line.dev(f"lock {n}", {LOCK: npm_lock("1.1.0", note=f"bad{n}", **{f"p{n}": "1"})})
     stack = run(line, runner(ci=lambda text: "bad" in text), rounds=1)
-    assert stack.demote == {LOCK: "solver-budget"}
+    assert stack.unsolved == {LOCK: "solver-budget"}
     stack = run(line, runner(ci=lambda text: "bad" in text), seconds=-1)
-    assert stack.demote == {LOCK: "solver-budget"}
+    assert stack.unsolved == {LOCK: "solver-budget"}
 
 
 def test_entries_without_integrity_are_counted_for_changed_lockfiles(line):
@@ -179,11 +205,11 @@ def test_an_entry_the_dev_lockfile_still_has_is_not_a_new_source(line):
     first = line.dev("custom host", {LOCK: npm_lock("1.0.9", host="evil.example.com")})
     stack = run(line, runner(), allowed=DEFAULT_REGISTRIES)
     assert [(p.sha, p.code) for p in stack.picks] == [(first, "picked: full")]
-    assert [p.code for p in picks.run(Git(line.repo.path), "release", "main", Poms(FakeRegistry(NOW)), []).picks] == ["picked: full"]  # off without ``allowed``
+    assert [p.code for p in picks.run(Git(line.repo.path), "release", "main", Poms(FakeRegistry(NOW)), list(ANY)).picks] == ["picked: full"]  # off without ``allowed``
 
 
 def test_an_unparsable_lock_is_a_hold_unsupported_lock(line):
-    line.dev("broken", {LOCK: "{not json"})
+    line.dev("broken", {LOCK: "{not json", "package.json": manifest("1.1.0")})
     stack = run(line, runner(), allowed=DEFAULT_REGISTRIES)
     assert [p.code for p in stack.picks] == ["hold: unsupported-lock"]
 

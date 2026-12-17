@@ -90,13 +90,15 @@ def lowest(spec: str) -> str | None:
     return min(floors, key=cmp_to_key(compare))
 
 
-def manifest_diff(before: dict[str, str], after: dict[str, str]) -> Diff:
-    """Changes between two trees' manifests (``path -> text``): a spec present on both sides that differs, a new direct package."""
+def manifest_diff(before: dict[str, str], after: dict[str, str], base: dict[str, str] | None = None) -> Diff:
+    """Changes between two trees' manifests (``path -> text``): a spec present on both sides that differs, a new direct package, a direct package
+    the manifest no longer declares (``removed``; with ``base``, the manifests at Base, only a package Base declares in that manifest)."""
     diff = Diff()
     names_before = {n for path, text in before.items() for n in specs(path, text)}
     for path in sorted(after):
         old, new = specs(path, before.get(path, "")), specs(path, after[path])
         diff.added += sorted(new.keys() - names_before)
+        diff.removed += sorted(old.keys() - new.keys() if base is None else (old.keys() - new.keys()) & specs(path, base.get(path, "")).keys())
         for name in sorted(old.keys() & new.keys()):
             if old[name] == new[name]:
                 continue
@@ -105,7 +107,7 @@ def manifest_diff(before: dict[str, str], after: dict[str, str]) -> Diff:
                 diff.changes.append(Change(name, (old[name],), (new[name],), True, "unparsable"))
             else:
                 diff.changes.append(changed(name, {low_old}, {low_new}))
-    diff.added = sorted(set(diff.added))
+    diff.added, diff.removed = sorted(set(diff.added)), sorted(set(diff.removed))
     return diff
 
 
@@ -113,13 +115,15 @@ def jvm_files(g: Git, rev: str) -> dict[str, str]:
     return {p: g.show(rev, p) for p in g.lines("ls-tree", "-r", "--name-only", rev) if JVM_FILE.search(p)}
 
 
-def diff(g: Git, sha: str, paths: list[str], poms: Poms) -> Diff:
-    """The direct-dependency changes of commit ``sha`` against its first parent; ``paths`` are its changed dependency files."""
+def diff(g: Git, sha: str, paths: list[str], poms: Poms, base: str | None = None) -> Diff:
+    """The direct-dependency changes of commit ``sha`` against its first parent; ``paths`` are its changed dependency files. ``base``: the tree
+    whose declarations decide ``removed`` (the Base of the line, 5.5 rule 7); without it every removed declaration counts."""
     parent = f"{sha}^1"
     manifests = [p for p in paths if matches(p, MANIFESTS)]
-    result = manifest_diff({p: g.show(parent, p) for p in manifests}, {p: g.show(sha, p) for p in manifests})
+    result = manifest_diff({p: g.show(parent, p) for p in manifests}, {p: g.show(sha, p) for p in manifests}, {p: g.show(base, p) for p in manifests} if base else None)
     if any(JVM_FILE.search(p) for p in paths):
-        jvm = jvm_diff(jvm_files(g, parent), jvm_files(g, sha), poms)
+        jvm = jvm_diff(jvm_files(g, parent), jvm_files(g, sha), poms, jvm_files(g, base) if base else None)
         result.changes += jvm.changes
         result.added += jvm.added
+        result.removed += jvm.removed
     return result

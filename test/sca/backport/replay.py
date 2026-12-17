@@ -35,7 +35,7 @@ import zlib
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -391,7 +391,7 @@ def run(case: Path, cassette: Cassette, transport_gh: Callable, transport_reg: C
     meta = json.loads((case / "case.json").read_text("utf-8"))
     now = cassette.now
     args = argparse.Namespace(repo=meta["repo"], lines=None, force=False, dev_branch=meta["dev_branch"], scan_workflow="sca-scan.yml", scan_artifact="sca-report",
-                              scan_max_age_hours=48, ci_stale_hours=24, app_slug=APP, policy=case / "policy.toml", line=meta["line"])
+                              scan_max_age_hours=48, app_slug=APP, policy=case / "policy.toml", line=meta["line"])
     gh = GitHub(token, transport_gh, sleep=lambda _s: None)
     registry = Registry(transport_reg, sleep=lambda _s: None, now=lambda: now)
     pol, state, gh, registry = cli.prepare(args, gh, now, registry)

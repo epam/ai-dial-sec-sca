@@ -239,16 +239,17 @@ def test_a_cap_leaves_the_dev_commit_trigger_open(monkeypatch):
 
 def test_base_digests_are_per_line():
     w = World(lines=("1.3", "1.2"))
-    results = w.run(ON_DAY, base_digests={"1.2": {"img": "sha256:a"}})
+    results = w.run(ON_DAY, lane="image", base_digests={"1.2": {"img": "sha256:a"}})
     assert results["1.2"].need["base_digests"] == {"img": "sha256:a"} and results["1.3"].need["base_digests"] == {}
-    assert results["1.2"].tier_key != results["1.3"].tier_key
+    assert results["1.2"].need["hash"] != results["1.3"].need["hash"]
+    assert "base_digests" not in w.run(ON_DAY, base_digests={"1.2": {"img": "sha256:a"}})["1.2"].need  # the deps lane does not hash it
 
 
 def test_only_backport_heads_of_a_line_count_as_open_lines():
     w = World()
-    for ref in ("sca-backport/release-1.1", "sca-backport/release-abc", "sca-backport/release-1.2.3", "other/release-1.0"):
+    for ref in ("sca-backport/deps/release-1.1", "sca-backport/image/release-1.0", "sca-backport/release-1.4", "sca-backport/deps/release-abc", "sca-backport/deps/release-1.2.3", "other/deps/release-1.0"):
         w.fake.prs.append({"number": len(w.fake.prs) + 1, "state": "open", "head": {"ref": ref}})
-    assert state.open_lines(GitHub("t", w.fake), "example/repo") == ["1.1"]
+    assert state.open_lines(GitHub("t", w.fake), "example/repo") == ["1.0", "1.1"]
 
 
 STALE = {"age": timedelta(hours=60)}
@@ -294,6 +295,77 @@ def test_a_merged_pr_without_a_tag_of_the_line_is_not_released():
 def test_the_digest_trigger_fires_for_a_pin_that_differs_from_the_registry_only():
     w = World(vulns=[vuln("CVE-1", fixed="")])  # nothing fixable: the digest alone is the trigger
     key = "docker.io/library/node:20"
-    assert w.run(ON_DAY, pinned={"1.2": {f"Dockerfile:0={key}": "sha256:a"}}, base_digests={"1.2": {key: "sha256:b"}})["1.2"].triggers == ["digest"]
-    assert w.run(ON_DAY, pinned={"1.2": {f"Dockerfile:0={key}": "sha256:a"}}, base_digests={"1.2": {key: "sha256:a"}})["1.2"].triggers == []
-    assert w.run(ON_DAY, pinned={}, base_digests={"1.2": {key: "sha256:b"}})["1.2"].triggers == []  # tag-only: no digest trigger
+    assert w.run(ON_DAY, lane="image", pinned={"1.2": {f"Dockerfile:0={key}": "sha256:a"}}, base_digests={"1.2": {key: "sha256:b"}})["1.2"].triggers == ["digest"]
+    assert w.run(ON_DAY, lane="image", pinned={"1.2": {f"Dockerfile:0={key}": "sha256:a"}}, base_digests={"1.2": {key: "sha256:a"}})["1.2"].triggers == []
+    assert w.run(ON_DAY, lane="image", pinned={}, base_digests={"1.2": {key: "sha256:b"}})["1.2"].triggers == []  # tag-only: no digest trigger
+
+
+def test_a_line_has_two_lanes_each_with_its_own_pr_and_a_line_end_closes_both():
+    w = World(lines=("1.3", "1.2", "1.1"), vulns=(vuln("CVE-1"), vuln("CVE-2", cls="os", pkg="libc")))
+    for lane in ("deps", "image"):
+        w.branch("1.1", lane=lane)
+        w.pr("1.1", lane=lane)
+    results = w.runs(ON_DAY)
+    assert [(k, r.code, r.effect) for k, r in results.items() if k[0] == "1.1"] == [(("1.1", "deps"), "line: outside-window", CLOSE_PR), (("1.1", "image"), "line: outside-window", CLOSE_PR)]
+    assert results["1.2", "deps"].triggers == ["fixable"] and results["1.2", "image"].triggers == ["fixable"]
+
+
+def test_the_lanes_answer_for_their_own_class_of_fixable_ids():
+    w = World(vulns=(vuln("CVE-1"), vuln("CVE-2", cls="os", pkg="libc")))
+    deps, image = w.run(ON_DAY)["1.2"], w.run(ON_DAY, lane="image")["1.2"]
+    assert deps.need["fixable_ids"] == ["CVE-1"] and image.need["fixable_ids"] == ["CVE-2"]
+    assert "candidates" in deps.need and "base_digests" in image.need and deps.need["hash"] != image.need["hash"]
+
+
+def test_a_lane_with_nothing_fixable_of_its_class_skips_while_the_other_runs():
+    w = World(vulns=(vuln("CVE-1"),))
+    assert w.run(ON_DAY)["1.2"].effect == RUN
+    assert w.run(ON_DAY, lane="image")["1.2"].code == "skip: no-trigger"
+
+
+def test_a_hold_label_on_one_lane_refreshes_that_lane_only():
+    w = World(vulns=(vuln("CVE-1"), vuln("CVE-2", cls="os", pkg="libc")))
+    for lane in ("deps", "image"):
+        w.branch("1.2", lane=lane)
+    w.pr("1.2", lane="deps", labels=("sca-backport:hold",))
+    w.pr("1.2", lane="image", body=w.marker("1.2", ids=("CVE-2",), lane="image"))
+    results = w.runs(ON_DAY)
+    assert (results["1.2", "deps"].code, results["1.2", "deps"].effect) == ("line: held", REFRESH_BODY)
+    assert results["1.2", "image"].code == "skip: no-trigger"  # nothing changed since its marker
+
+
+def test_a_closed_pr_of_one_lane_does_not_stop_the_other_lane():
+    w = World(vulns=(vuln("CVE-1"), vuln("CVE-2", cls="os", pkg="libc")))
+    w.pr("1.2", state="closed", body="gone", lane="deps")
+    results = w.runs(ON_DAY)
+    assert results["1.2", "deps"].code == "pr: closed" and results["1.2", "image"].code is None
+
+
+def test_a_v3_marker_on_an_open_pr_is_marker_lost_for_the_lane():
+    w = World()
+    w.branch("1.2")
+    w.pr("1.2", body=w.marker("1.2", v=3, level="full"))
+    assert w.run(ON_DAY)["1.2"].code == "pr: marker-lost"
+
+
+def test_a_failure_of_one_lane_does_not_fail_the_other(monkeypatch):
+    from sca.backport import ci
+    from sca.backport.ghapi import GitHubError
+
+    w = World(vulns=(vuln("CVE-1"), vuln("CVE-2", cls="os", pkg="libc")))
+    for lane in ("deps", "image"):
+        w.branch("1.2", lane=lane)
+        w.pr("1.2", lane=lane, body=w.marker("1.2", ids=("CVE-1",) if lane == "deps" else ("CVE-2",), lane=lane))
+    real = ci.read
+    calls = []
+
+    def read(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise GitHubError(500, "boom", "x")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ci, "read", read)
+    results = w.runs(ON_DAY)
+    assert (results["1.2", "deps"].code, results["1.2", "deps"].error is not None) == ("failed", True)
+    assert results["1.2", "image"].code != "failed" and results["1.2", "image"].error is None

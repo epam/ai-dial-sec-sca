@@ -19,8 +19,10 @@ CONFIGURATION = (r"(?:implementation|api|compileOnly|runtimeOnly|testImplementat
                  r"testAnnotationProcessor|classpath|developmentOnly|compile|runtime|testCompile|[a-zA-Z]+Implementation|[a-zA-Z]+Api)")
 RE_COORD = re.compile(r"\b" + CONFIGURATION + r"""\s*\(?\s*(?P<bom>(?:enforcedPlatform|platform)\s*\(\s*)?['"]([\w.\-]+):([\w.\-]+)(?::((?:[\w.+\-]|\$\{[^}'\"]+\}|\$\w+)+))?(?::[\w\-.]+)?['"]""")
 RE_VCOORD = re.compile(r"""['"]([\w.\-]+):([\w.\-]+):((?:[\w.+\-]|\$\{[^}'\"]+\}|\$\w+)+)(?::[\w\-.]+)?['"]""")  # a versioned coordinate anywhere: force, strictly, constraints
+RE_SUBSTITUTED = re.compile(r"""\bsubstitute\s*\(?\s*module\s*\(\s*['"][^'"]*['"]\s*\)\s*\)?""")  # dependencySubstitution: the replaced coordinate is no declaration
 RE_MAVEN_BOM = re.compile(r"""\bmavenBom\s*\(?\s*['"]([\w.\-]+):([\w.\-]+):""")  # io.spring.dependency-management
 RE_CATALOG_BOM = re.compile(r"\b(?:enforcedPlatform|platform)\s*\(\s*([A-Za-z]\w*(?:\.\w+)+)")  # platform(libs.some.bom)
+RE_ALIAS = re.compile(r"\b[A-Za-z]\w*(?:\.\w+)+")  # libs.foo, libs.bundles.x, libs.plugins.y
 RE_PLUGIN = re.compile(r"""\bid\s*\(?\s*['"]([\w.\-]+)['"]\s*\)?\s*version\s*\(?\s*['"]([^'"]+)['"]""")
 RE_TOOL = re.compile(r"""^\s*(toolVersion|version)\s*=\s*['"]([^'"]+)['"]""")
 RE_BLOCK = re.compile(r"^(\w+)\s*\{")
@@ -32,13 +34,14 @@ RE_SUB = re.compile(r"\$\{([\w.\-]+)\}|\$(\w+)")
 class Declared(NamedTuple):
     versions: dict[str, set[str | None]]  # key -> versions; None = declared without a version (BOM-managed)
     boms: set[str]  # keys that are BOMs: platform(), the Spring Boot plugin, a Maven parent, an import-scope pom
+    files: dict[str, set[str]]  # file -> the keys it declares or uses (a catalog alias in a build file uses its entry)
 
 
 def subst(text: str | None, props: dict[str, str]) -> str | None:
     return RE_SUB.sub(lambda m: props.get(m.group(1) or m.group(2), m.group(0)), text) if text else text
 
 
-def parse_gradle(files: dict[str, str], out: Declared, aliases: dict[str, str]) -> None:
+def parse_gradle(files: dict[str, str], out: Declared, aliases: dict[str, tuple[str, ...]]) -> None:
     props = {}
     for path, text in files.items():
         if path.endswith("gradle.properties"):
@@ -47,10 +50,10 @@ def parse_gradle(files: dict[str, str], out: Declared, aliases: dict[str, str]) 
             for line in text.splitlines():
                 if (m := RE_PROP.match(line)) and not line.startswith(" " * 8):
                     props.setdefault(m.group(1), m.group(2))
-    add = lambda key, version: out.versions.setdefault(key, set()).add(version)
     for path, text in files.items():
         if not path.endswith((".gradle", ".gradle.kts")):
             continue
+        add = lambda key, version: (out.versions.setdefault(key, set()).add(version), out.files.setdefault(path, set()).add(key))  # noqa: E731, B023
         block = ""
         for line in text.splitlines():
             if m := RE_BLOCK.match(line):
@@ -69,8 +72,13 @@ def parse_gradle(files: dict[str, str], out: Declared, aliases: dict[str, str]) 
                 out.boms.add(f"{m.group(1)}:{m.group(2)}")
             for m in RE_CATALOG_BOM.finditer(line):
                 if m.group(1) in aliases:
-                    out.boms.add(aliases[m.group(1)])
+                    out.boms.update(aliases[m.group(1)])
+            for m in RE_ALIAS.finditer(line):
+                parts = m.group().split(".")
+                if used := next((aliases[a] for n in range(len(parts), 1, -1) if (a := ".".join(parts[:n])) in aliases), ()):
+                    out.files.setdefault(path, set()).update(used)
             seen = set()
+            line = RE_SUBSTITUTED.sub("", line)  # what a substitution uses instead is a declaration, what it replaces is not
             for m in RE_COORD.finditer(line):
                 group, artifact, version = m.group(2, 3, 4)
                 seen.add((group, artifact))
@@ -82,8 +90,8 @@ def parse_gradle(files: dict[str, str], out: Declared, aliases: dict[str, str]) 
                     add(f"{m.group(1)}:{m.group(2)}", subst(m.group(3), props))
 
 
-def parse_catalog(name: str, text: str, out: Declared, aliases: dict[str, str]) -> None:
-    """Versions of a catalog ``name`` (``libs`` for ``libs.versions.toml``); ``aliases`` maps ``libs.some.alias`` to the key."""
+def parse_catalog(path: str, name: str, text: str, out: Declared, aliases: dict[str, tuple[str, ...]]) -> None:
+    """Versions of a catalog ``name`` (``libs`` for ``libs.versions.toml``); ``aliases`` maps ``libs.some.alias``, ``libs.bundles.x`` and ``libs.plugins.y`` to the keys."""
     table = tomllib.loads(text)
     versions = table.get("versions", {})
 
@@ -93,16 +101,22 @@ def parse_catalog(name: str, text: str, out: Declared, aliases: dict[str, str]) 
         return value if isinstance(value, str) else None
 
     dotted = lambda alias: re.sub(r"[-_]", ".", alias)
+    keys = out.files.setdefault(path, set())
     for alias, lib in (table.get("libraries") or {}).items():
         if isinstance(lib, dict):
             key = lib.get("module") or f"{lib.get('group')}:{lib.get('name')}"
             out.versions.setdefault(key, set()).add(resolve(lib.get("version")) if "version" in lib else None)
-            aliases[f"{name}.{dotted(alias)}"] = key
+            aliases[f"{name}.{dotted(alias)}"] = (key,)
+            keys.add(key)
     for alias, plugin in (table.get("plugins") or {}).items():
         if isinstance(plugin, dict) and "id" in plugin:
             out.versions.setdefault(f"plugin:{plugin['id']}", set()).add(resolve(plugin.get("version")))
+            aliases[f"{name}.plugins.{dotted(alias)}"] = (f"plugin:{plugin['id']}",)
+            keys.add(f"plugin:{plugin['id']}")
             if plugin["id"] in BOM_PLUGINS:
                 out.boms.add(f"plugin:{plugin['id']}")
+    for alias, members in (table.get("bundles") or {}).items():
+        aliases[f"{name}.bundles.{dotted(alias)}"] = tuple(k for m in members for k in aliases.get(f"{name}.{dotted(m)}", ()))
 
 
 def parse_xml(text: str) -> ET.Element:
@@ -116,28 +130,30 @@ def pom_properties(root: ET.Element) -> dict[str, str]:
     return props
 
 
-def parse_pom(text: str, out: Declared) -> None:
+def parse_pom(path: str, text: str, out: Declared) -> None:
     root = parse_xml(text)
     props = pom_properties(root)
     if (parent := root.find("parent")) is not None:
         key = f"parent:{parent.findtext('groupId')}:{parent.findtext('artifactId')}"
         out.versions.setdefault(key, set()).add(parent.findtext("version"))
+        out.files.setdefault(path, set()).add(key)
         out.boms.add(key)
     for dep in root.iter("dependency"):
         key = f"{dep.findtext('groupId')}:{dep.findtext('artifactId')}"
         out.versions.setdefault(key, set()).add(subst(dep.findtext("version"), props))
+        out.files.setdefault(path, set()).add(key)
         if dep.findtext("scope") == "import" and dep.findtext("type") == "pom":
             out.boms.add(key)
 
 
 def declared(files: dict[str, str]) -> Declared:
-    out, aliases = Declared({}, set()), {}
+    out, aliases = Declared({}, set(), {}), {}
     for path, text in files.items():
         try:
             if path.endswith(".versions.toml"):
-                parse_catalog(path.rsplit("/", 1)[-1].removesuffix(".versions.toml"), text, out, aliases)
+                parse_catalog(path, path.rsplit("/", 1)[-1].removesuffix(".versions.toml"), text, out, aliases)
             elif path.endswith("pom.xml"):
-                parse_pom(text, out)
+                parse_pom(path, text, out)
         except (*SHAPE_ERRORS, ET.ParseError):
             continue
     parse_gradle(files, out, aliases)
@@ -224,8 +240,10 @@ def bom_changes(before: Declared, after: Declared, poms: Poms) -> list[Change]:
     return out
 
 
-def diff(before_files: dict[str, str], after_files: dict[str, str], poms: Poms) -> Diff:
-    """Declaration changes between two trees; ``*_files`` hold every Gradle and Maven declaration file of a tree."""
+def diff(before_files: dict[str, str], after_files: dict[str, str], poms: Poms, base_files: dict[str, str] | None = None) -> Diff:
+    """Declaration changes between two trees; ``*_files`` hold every Gradle and Maven declaration file of a tree. ``removed``: the keys a file
+    no longer declares or uses while the file declared them at ``base_files`` (without it, in ``before_files``); per file, so a declaration
+    another module keeps is still removed from this one."""
     before, after = declared(before_files), declared(after_files)
     changes = []
     for key in sorted(before.versions.keys() & after.versions.keys()):
@@ -233,4 +251,6 @@ def diff(before_files: dict[str, str], after_files: dict[str, str], poms: Poms) 
         if old != new and old and new:
             changes.append(changed(key, old, new))
     added = sorted(k for k in after.versions.keys() - before.versions.keys() if not k.startswith("tool:"))
-    return Diff(changes + bom_changes(before, after, poms), added)
+    start = declared(base_files).files if base_files is not None else before.files
+    removed = sorted({k for path, keys in before.files.items() for k in keys - after.files.get(path, set()) if k in start.get(path, set()) and not k.startswith("tool:")})
+    return Diff(changes + bom_changes(before, after, poms), added, removed)

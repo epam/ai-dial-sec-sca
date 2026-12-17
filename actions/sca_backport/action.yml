@@ -1,5 +1,5 @@
 name: Security backport (read side)
-description: Evaluate the release lines of a repo (evaluate), build the backport of one line without writing to GitHub (run), or print the table of all lines (summary). Holds no write credential; the write side is sca_backport_publish
+description: Evaluate the release lines of a repo (evaluate), build the backport of one line, both lanes, without writing to GitHub (run), or print the table of all lines (summary). Holds no write credential; the write side is sca_backport_publish
 
 inputs:
   command:
@@ -29,9 +29,6 @@ inputs:
   scan-max-age-hours:
     description: Age of the scan artifact after which the own scan is used
     default: "48"
-  ci-stale-hours:
-    description: Age after which a CI result counts as stale
-    default: "24"
   min-release-age-days:
     description: Minimum age of a released version for a bump (run)
     default: "3"
@@ -60,10 +57,10 @@ inputs:
     description: Whitespace separated files or directories with evaluate.json, backport.json and publish.json files (summary)
     default: ""
   gpr-username:
-    description: User for GitHub Packages Maven repositories (run only)
+    description: User for GitHub Packages Maven repositories (run only); empty means the workflow actor
     default: ""
   gpr-password:
-    description: Token for GitHub Packages Maven repositories (run only)
+    description: Token for GitHub Packages Maven repositories (run only); empty means the job token, which needs the caller permission packages read
     default: ""
   base-registry-user:
     description: User of the private base image registry of the policy (evaluate, run)
@@ -77,10 +74,10 @@ inputs:
 
 outputs:
   matrix:
-    description: "evaluate: JSON list of {line, toolchain} of the lines that go on to run"
+    description: "evaluate: JSON list of {line, toolchain} of the lines where a lane goes on to run"
     value: ${{ steps.evaluate.outputs.matrix }}
   codes:
-    description: "evaluate: JSON object line -> code or effect"
+    description: "evaluate: JSON object line -> lane (deps, image) -> code or effect"
     value: ${{ steps.evaluate.outputs.codes }}
   go:
     description: "run: true when publish has work"
@@ -258,14 +255,13 @@ runs:
         SCAN_WORKFLOW: ${{ inputs.scan-workflow }}
         SCAN_ARTIFACT: ${{ inputs.scan-artifact }}
         SCAN_MAX_AGE_HOURS: ${{ inputs.scan-max-age-hours }}
-        CI_STALE_HOURS: ${{ inputs.ci-stale-hours }}
         APP_SLUG: ${{ inputs.app-slug }}
         OUT: ${{ inputs.output-dir }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         # -P keeps the checked-out workspace off sys.path: it must not shadow the engine
         args=(--output-dir "$OUT" --dev-branch "$DEV_BRANCH" --scan-workflow "$SCAN_WORKFLOW" --scan-artifact "$SCAN_ARTIFACT"
-              --scan-max-age-hours "$SCAN_MAX_AGE_HOURS" --ci-stale-hours "$CI_STALE_HOURS")
+              --scan-max-age-hours "$SCAN_MAX_AGE_HOURS")
         if [ "$FORCE" = true ]; then
           args+=(--force)
         fi
@@ -287,8 +283,8 @@ runs:
         PYTHONPATH: ${{ github.action_path }}/../../src
         PYTHON: ${{ steps.engine-python.outputs.python-path }}
         GH_TOKEN: ${{ inputs.token }}
-        GPR_USERNAME: ${{ inputs.gpr-username }}
-        GPR_PASSWORD: ${{ inputs.gpr-password }}
+        GPR_USERNAME: ${{ inputs.gpr-username || github.actor }}
+        GPR_PASSWORD: ${{ inputs.gpr-password || github.token }}
         BASE_REGISTRY_USER: ${{ inputs.base-registry-user }}
         BASE_REGISTRY_PASSWORD: ${{ inputs.base-registry-password }}
         CACHE_DIR: ${{ runner.temp }}/trivy-cache
@@ -300,7 +296,6 @@ runs:
         SCAN_WORKFLOW: ${{ inputs.scan-workflow }}
         SCAN_ARTIFACT: ${{ inputs.scan-artifact }}
         SCAN_MAX_AGE_HOURS: ${{ inputs.scan-max-age-hours }}
-        CI_STALE_HOURS: ${{ inputs.ci-stale-hours }}
         MIN_RELEASE_AGE_DAYS: ${{ inputs.min-release-age-days }}
         TRIVY_VERSION: ${{ inputs.trivy-version }}
         APP_SLUG: ${{ inputs.app-slug }}
@@ -308,7 +303,7 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: |
         args=(--line "$LINE" --cache-dir "$CACHE_DIR" --output-dir "$OUT" --dev-branch "$DEV_BRANCH" --scan-workflow "$SCAN_WORKFLOW" --scan-artifact "$SCAN_ARTIFACT"
-              --scan-max-age-hours "$SCAN_MAX_AGE_HOURS" --ci-stale-hours "$CI_STALE_HOURS" --min-release-age-days "$MIN_RELEASE_AGE_DAYS")
+              --scan-max-age-hours "$SCAN_MAX_AGE_HOURS" --min-release-age-days "$MIN_RELEASE_AGE_DAYS")
         if [ "$DRY_RUN" = true ]; then
           args+=(--dry-run)
         fi

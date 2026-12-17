@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from fakes import FakeRegistry
-from test_picks import Line
+from test_picks import ANY, Line
 from test_picks_locks import LOCK, manifest, npm_lock
 from worlds import NOW
 
@@ -36,7 +36,7 @@ def test_a_pick_that_introduces_a_young_version_is_held_with_the_day_and_one_tha
     old = line.dev("bump requests", {"requirements.txt": "requests==2.5\n"})
     fake = FakeRegistry(NOW)
     fake.released.update({("npm", "lodash", "1.2.0"): NOW - timedelta(days=1), ("pypi", "requests", "2.5"): NOW - timedelta(days=10)})
-    records = [Record("CVE-1", "lodash", "lang", "HIGH", False, True, "1.2.0")]
+    records = [Record("CVE-1", "lodash", "lang", "HIGH", False, True, "1.2.0"), Record("CVE-2", "requests", "lang", "HIGH", False, True, "2.5")]
     stack = line.run(records, fake, age=hygiene.Age(fake, 3, NOW))
     first, second = stack.picks
     assert (first.sha, first.code, first.detail, first.until, first.held_ids, first.new_sha) == (young, "hold: min-age", ("lodash@1.2.0",), "2026-12-17", ["CVE-1"], None)
@@ -78,7 +78,7 @@ def lane(line, fake):
     poms = Poms(fake)
 
     def build(held):
-        stack = picks.run(g, "release", "main", poms, [], held=held)
+        stack = picks.run(g, "release", "main", poms, list(ANY), held=held)
         return SimpleNamespace(stack=stack, packages={p.sha: hygiene.commit_packages(g, p.new_sha, poms) for p in stack.picks if p.new_sha})
 
     return build
@@ -105,7 +105,7 @@ def test_a_lock_entry_from_another_host_is_not_judged_for_its_age_and_a_default_
     other = line.dev("bump lodash", {"package.json": manifest("1.2.0"), LOCK: npm_lock("1.2.0", host="download.pytorch.org")})
     nothing = line.dev("bump again", {"package.json": manifest("1.3.0"), LOCK: npm_lock("1.3.0")})
     fake = FakeRegistry(NOW)  # knows no release time
-    stack = line.run([], fake, age=hygiene.Age(fake, 3, NOW), allowed=("registry.npmjs.org", "download.pytorch.org"))
+    stack = line.run(list(ANY), fake, age=hygiene.Age(fake, 3, NOW), allowed=("registry.npmjs.org", "download.pytorch.org"))
     first, second = stack.picks
     assert (first.sha, first.code) == (other, "picked: full")
     assert (second.sha, second.code, second.until, second.detail) == (nothing, "hold: min-age", "", ("lodash@1.3.0?",))

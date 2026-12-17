@@ -33,7 +33,7 @@ def test_publish_documents_its_inputs_and_needs_both_tokens(capsys, monkeypatch,
     monkeypatch.setenv("GITHUB_TOKEN", "read")
     assert main(["backport", "publish", "--artifact-dir", str(tmp_path), "--repo", REPO, "--line", "1.2", "--app-slug", "app", "--app-user-id", "1", "--output-dir", str(tmp_path / "o")]) == 2
     assert "SCA_APP_TOKEN" in capsys.readouterr().err
-    assert json.loads((tmp_path / "o" / "outputs.json").read_text())["outputs"] == {"status": "failed", "pr-url": ""}
+    assert json.loads((tmp_path / "o" / "outputs.json").read_text())["outputs"] == {"status": "failed", "pr-urls": ""}
 
 
 def test_a_job_is_required(capsys):
@@ -57,26 +57,32 @@ def test_schemas_are_valid_drafts():
         assert "findings_source" in schema(name)["properties"]
 
 
-def test_marker_schema_accepts_the_marker_shape():
-    marker = {"v": 2, "hash": "a" * 64, "tier_key": "b" * 64, "base_sha": "c" * 40, "findings_source": "artifact",
-              "level": 0, "codes": [], "leftovers": [{"id": "CVE-1", "reason": "hold: major"}], "leftovers_more": 0,
+def test_marker_schema_accepts_the_marker_shape_of_each_lane():
+    marker = {"v": 4, "lane": "deps", "hash": "a" * 64, "base_sha": "c" * 40, "findings_source": "artifact",
+              "codes": ["picked: prerequisite", "skip: no-closure", "hold: removes-dependency"], "leftovers": [{"id": "CVE-1", "reason": "hold: major"}], "leftovers_more": 0,
               "fixable_ids": ["CVE-1"], "held": [{"sha": "d" * 40, "until": "2026-12-20"}]}
+    image = {**{k: v for k, v in marker.items() if k != "held"}, "lane": "image"}
     validator = jsonschema.Draft202012Validator(schema("backport-marker.schema.json"))
-    assert not list(validator.iter_errors(marker))
-    assert list(validator.iter_errors({**marker, "level": 1}))
+    assert not list(validator.iter_errors(marker)) and not list(validator.iter_errors(image))
+    assert list(validator.iter_errors({**marker, "level": "full"})) and list(validator.iter_errors({**marker, "v": 3}))
+    assert list(validator.iter_errors({k: v for k, v in marker.items() if k != "held"})) and list(validator.iter_errors({**image, "held": []}))
+    assert list(validator.iter_errors({**marker, "lane": "both"})) and list(validator.iter_errors({**marker, "codes": ["ci: red-final"]}))
 
 
 def test_backport_schema_requires_the_top_level_fields_and_nothing_else():
-    sample = {"schema": 2, "repo": "o/r", "line": "1.0", "base": {"ref": "release-1.0", "sha": "a"}, "dev": {"ref": "development", "sha": "b"}, "triggers": ["fixable"],
-              "priority": "routine", "need": {"fixable_ids": [], "hash": "a" * 64, "tier_key": "b" * 64}, "stack": [], "level": 0, "findings_source": "artifact:7",
-              "lanes": {"image": {"commits": [], "expected": []}, "deps": {"picks": [], "bumps": [], "closed": []}}, "leftovers": [], "held": [], "lockfiles": [],
-              "prediction": {"scanner": "trivy v0", "before_ids": [], "after_ids": []}, "closure": [], "resolution": [], "tier_transitions": [], "ci": {"state": None, "head_sha": None, "base_state": None}, "codes": [],
-              "branch": {"name": "b", "action": "noop", "prev_sha": None, "head_sha": None}, "pr": {"number": None, "url": None, "action": "none", "label": None},
+    sample = {"schema": 4, "lane": "deps", "repo": "o/r", "line": "1.0", "base": {"ref": "release-1.0", "sha": "a"}, "dev": {"ref": "development", "sha": "b"}, "triggers": ["fixable"],
+              "priority": "routine", "need": {"fixable_ids": [], "hash": "a" * 64},
+              "stack": [], "findings_source": "artifact:7",
+              "lanes": {"deps": {"picks": [], "bumps": [], "closed": []}}, "leftovers": [], "held": [], "lockfiles": [],
+              "prediction": {"scanner": "trivy v0", "before_ids": [], "after_ids": []}, "closure": [], "resolution": [], "ci": {"state": "red", "head_sha": "a" * 40, "base_state": "green", "failed": [{"name": "build", "step": "Test"}]}, "codes": [],
+              "branch": {"name": "b", "action": "noop", "prev_sha": None, "head_sha": None}, "pr": {"number": None, "url": None, "action": "none", "label": None, "sibling": None},
               "skipped_inputs": [], "dry_run": False, "planned_writes": []}
     validator = jsonschema.Draft202012Validator(schema("backport.schema.json"))
     assert not list(validator.iter_errors(sample))
     assert list(validator.iter_errors({k: v for k, v in sample.items() if k != "need"}))
-    assert list(validator.iter_errors({**sample, "extra": 1})) and list(validator.iter_errors({**sample, "level": 1}))
+    assert list(validator.iter_errors({**sample, "extra": 1})) and list(validator.iter_errors({**sample, "level": "full"}))
+    assert list(validator.iter_errors({**sample, "lane": "image"})) and list(validator.iter_errors({**sample, "lanes": {"deps": {"picks": [], "bumps": [], "closed": []}, "image": {"commits": [], "expected": []}}}))  # one lane per document
+    assert list(validator.iter_errors({k: v for k, v in sample.items() if k != "held"}))  # the deps lane has its deps fields
 
 
 def test_git_fixture(git_repo):
@@ -87,15 +93,16 @@ def test_git_fixture(git_repo):
     assert git_repo.git("rev-parse", "main") == first
 
 
-def test_evaluate_writes_one_entry_per_line_and_nothing_to_github(tmp_path, capsys):
+def test_evaluate_writes_one_entry_per_line_and_lane_and_nothing_to_github(tmp_path, capsys):
     w = World(lines=("1.3", "1.2"))
     w.fake.contents[".github/sca-backport.toml"] = f'enabled = true\nschedule = "{TODAY}"\n'
     args = argparse.Namespace(repo=REPO, lines=None, force=False, dev_branch="development", scan_workflow="sca-scan.yml",
-                              scan_artifact="sca-report", scan_max_age_hours=48, ci_stale_hours=24, policy=None, app_slug=None, output=tmp_path / "e.json", output_dir=tmp_path)
+                              scan_artifact="sca-report", scan_max_age_hours=48, policy=None, app_slug=None, output=tmp_path / "e.json", output_dir=tmp_path)
     assert run_evaluate(args, GitHub("t", w.fake), NOW) == 0
     document = json.loads((tmp_path / "e.json").read_text())
-    assert [(e["line"], e["effect"], e["triggers"]) for e in document["lines"]] == [("1.3", "run", ["fixable"]), ("1.2", "run", ["fixable"])]
-    assert document["findings"] == {"state": "ok", "run_id": 7} and capsys.readouterr().out == "1.3\trun\n1.2\trun\n"
+    assert [(e["line"], e["lane"], e["effect"], e["triggers"]) for e in document["lines"]] == [
+        ("1.3", "deps", "run", ["fixable"]), ("1.3", "image", "none", []), ("1.2", "deps", "run", ["fixable"]), ("1.2", "image", "none", [])]
+    assert document["findings"] == {"state": "ok", "run_id": 7} and capsys.readouterr().out == "1.3\tdeps\trun\n1.3\timage\tskip: no-trigger\n1.2\tdeps\trun\n1.2\timage\tskip: no-trigger\n"
     assert {m for m, _ in w.fake.calls} == {"GET"}
     del w.fake.contents[".github/sca-backport.toml"]  # no policy file: not opted in
     assert run_evaluate(args, GitHub("t", w.fake), NOW) == 0 and json.loads((tmp_path / "e.json").read_text())["lines"] == []
@@ -105,7 +112,7 @@ def test_evaluate_writes_one_entry_per_line_and_nothing_to_github(tmp_path, caps
 
 def args_for(tmp_path, **over):
     base = {"repo": REPO, "lines": None, "force": False, "dev_branch": "development", "scan_workflow": "sca-scan.yml",
-            "scan_artifact": "sca-report", "scan_max_age_hours": 48, "ci_stale_hours": 24, "policy": None, "app_slug": None,
+            "scan_artifact": "sca-report", "scan_max_age_hours": 48, "policy": None, "app_slug": None,
             "output": tmp_path / "e.json", "output_dir": tmp_path}
     return argparse.Namespace(**{**base, **over})
 
@@ -134,7 +141,7 @@ def test_run_gives_the_solvers_only_the_gpr_variables_and_the_registry_the_base_
     for name, value in {"GPR_USERNAME": "u", "GPR_PASSWORD": "p", "NPM_TOKEN": "x", "BASE_REGISTRY_USER": "b", "BASE_REGISTRY_PASSWORD": "s", "GITHUB_TOKEN": "t"}.items():
         monkeypatch.setenv(name, value)
     seen = []
-    monkeypatch.setattr(cli.job, "execute", lambda j: seen.append(j) or {"triggers": [], "codes": ["noop"], "pr": {"action": "none"}, "branch": {"action": "noop"}, "lanes": {"deps": {"closed": []}}, "leftovers": [], "planned_writes": []})
+    monkeypatch.setattr(cli.job, "execute", lambda j: seen.append(j) or [{"lane": "deps", "triggers": [], "codes": ["noop"], "pr": {"action": "none"}, "branch": {"action": "noop"}, "lanes": {"deps": {"closed": []}}, "leftovers": [], "planned_writes": []}])
     args = args_for(tmp_path, line="1.2", output_dir=tmp_path / "out", dry_run=False, min_release_age_days=3, trivy_version="v1", clone_url=None, cache_dir=None)
     assert cli.run_job(args, GitHub("t", w.fake), NOW) == 0
     job = seen[0]
@@ -146,8 +153,8 @@ def test_run_gives_the_solvers_only_the_gpr_variables_and_the_registry_the_base_
 def test_a_backport_json_wins_over_an_evaluate_entry_whatever_the_order_of_the_files(tmp_path):
     from sca.backport import cli
 
-    doc = {"schema": 2, "repo": "o/r", "line": "1.2"}
-    (tmp_path / "a-evaluate.json").write_text(json.dumps({"repo": "o/r", "lines": [{"line": "1.2", "code": "skip: no-trigger", "effect": "none", "triggers": [], "codes": []}]}))
+    doc = {"schema": 4, "repo": "o/r", "line": "1.2", "lane": "deps"}
+    (tmp_path / "a-evaluate.json").write_text(json.dumps({"repo": "o/r", "lines": [{"line": "1.2", "lane": "deps", "code": "skip: no-trigger", "effect": "none", "triggers": [], "codes": []}]}))
     (tmp_path / "z-backport.json").write_text(json.dumps(doc))
     assert cli.summary_rows([tmp_path]) == [doc]
 
@@ -164,7 +171,8 @@ def test_evaluate_writes_outputs_json_with_the_matrix_and_the_codes(tmp_path):
     out = tmp_path / "out"
     assert run_evaluate(args_for(tmp_path, output=None, output_dir=out), GitHub("t", w.fake), NOW) == 0
     outputs = outputs_of(out)
-    assert outputs["matrix"] == [{"line": "1.3", "toolchain": {"node": "20"}}, {"line": "1.2", "toolchain": {}}] and outputs["codes"] == {"1.3": "run", "1.2": "run"}
+    assert outputs["matrix"] == [{"line": "1.3", "toolchain": {"node": "20"}}, {"line": "1.2", "toolchain": {}}]
+    assert outputs["codes"] == {"1.3": {"deps": "run", "image": "skip: no-trigger"}, "1.2": {"deps": "run", "image": "skip: no-trigger"}}
     assert json.loads((out / "evaluate.json").read_text())["lines"][0]["toolchain"] == {"node": "20"}
     w.fake.contents[".github/sca-backport.toml"] = "enabled = false"  # the kill switch: an empty matrix
     run_evaluate(args_for(tmp_path, output=None, output_dir=out), GitHub("t", w.fake), NOW)
@@ -227,8 +235,8 @@ def test_a_tree_or_read_github_cannot_give_leaves_the_detected_toolchain_empty(k
 def test_summary_reads_publish_json_and_is_red_on_a_failed_line(tmp_path, capsys):
     from sca.backport import cli
 
-    (tmp_path / "evaluate.json").write_text(json.dumps({"repo": "o/r", "lines": [{"line": "1.2", "code": None, "effect": "run", "triggers": ["fixable"], "codes": []}]}))
-    publish_doc = {"schema": 1, "repo": "o/r", "line": "1.2", "codes": ["dry-run"], "writes": []}
+    (tmp_path / "evaluate.json").write_text(json.dumps({"repo": "o/r", "lines": [{"line": "1.2", "lane": "deps", "code": None, "effect": "run", "triggers": ["fixable"], "codes": []}]}))
+    publish_doc = {"schema": 2, "repo": "o/r", "line": "1.2", "lane": "deps", "codes": ["dry-run"], "writes": []}
     (tmp_path / "publish.json").write_text(json.dumps(publish_doc))
     (tmp_path / "annotations.json").write_text("[]")
     args = argparse.Namespace(paths=[tmp_path], output_dir=tmp_path / "s")
@@ -242,11 +250,11 @@ def test_run_writes_go_and_status(tmp_path, monkeypatch):
 
     w = World()
     w.fake.contents[".github/sca-backport.toml"] = "enabled = true"
-    done = {"triggers": [], "codes": ["noop"], "pr": {"action": "none"}, "branch": {"action": "noop"}, "lanes": {"deps": {"closed": []}}, "leftovers": [], "planned_writes": []}
+    done = [{"lane": "deps", "triggers": [], "codes": ["noop"], "pr": {"action": "none"}, "branch": {"action": "noop"}, "lanes": {"deps": {"closed": []}}, "leftovers": [], "planned_writes": []}]
     out = tmp_path / "out"
     args = args_for(tmp_path, line="1.2", output_dir=out, dry_run=False, min_release_age_days=3, trivy_version="v1", clone_url=None, cache_dir=None)
-    for doc, code, want in ((done, 0, {"go": "false", "status": "ok"}), ({**done, "planned_writes": [{"op": "close-pr"}]}, 0, {"go": "true", "status": "ok"}),
-                            ({**done, "codes": ["failed"]}, 1, {"go": "false", "status": "failed"})):
+    for doc, code, want in ((done, 0, {"go": "false", "status": "ok"}), ([{**done[0], "planned_writes": [{"op": "close-pr"}]}], 0, {"go": "true", "status": "ok"}),
+                            ([{**done[0], "codes": ["failed"]}], 1, {"go": "false", "status": "failed"})):
         monkeypatch.setattr(cli.job, "execute", lambda j, doc=doc: doc)
         assert cli.run_job(args, GitHub("t", w.fake), NOW) == code and outputs_of(out) == want
     w.fake.contents[".github/sca-backport.toml"] = ""  # not opted in
@@ -261,8 +269,8 @@ def test_run_passes_the_cache_dir_to_every_trivy_call(tmp_path, monkeypatch):
     w = World()
     w.fake.contents[".github/sca-backport.toml"] = "enabled = true"
     seen, envs = [], []
-    monkeypatch.setattr(cli.job, "execute", lambda j: seen.append(j) or {"triggers": [], "codes": ["noop"], "pr": {"action": "none"}, "branch": {"action": "noop"},
-                                                                         "lanes": {"deps": {"closed": []}}, "leftovers": [], "planned_writes": []})
+    monkeypatch.setattr(cli.job, "execute", lambda j: seen.append(j) or [{"lane": "deps", "triggers": [], "codes": ["noop"], "pr": {"action": "none"}, "branch": {"action": "noop"},
+                                                                         "lanes": {"deps": {"closed": []}}, "leftovers": [], "planned_writes": []}])
     cache = tmp_path / "cache"
     args = args_for(tmp_path, line="1.2", output_dir=tmp_path / "out", dry_run=False, min_release_age_days=3, trivy_version="v1", clone_url=None, cache_dir=cache)
     assert cli.run_job(args, GitHub("t", w.fake), NOW) == 0

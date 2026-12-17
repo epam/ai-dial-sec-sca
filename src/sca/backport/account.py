@@ -19,6 +19,7 @@ class Accounting:
     leftovers: dict[str, str]  # id -> its one reason code
     until: dict[str, str] = field(default_factory=dict)  # id -> the day a ``hold: min-age`` ends (when known)
     details: dict[str, str] = field(default_factory=dict)  # id -> why, for the leftovers of a bump that have a text
+    where: dict[str, list[dict]] = field(default_factory=dict)  # id -> the places that still resolve an unsafe version (``partial: still-resolved``)
 
 
 def ordered(ids) -> list[str]:
@@ -30,13 +31,15 @@ def pick_reason(pick: Pick) -> str:
     return "not-applied" if pick.code in NOT_APPLIED else "major-only" if pick.code == "hold: major" else pick.code
 
 
-def account(records: Collection[Record], closed: Collection[str] = (), picks: Collection[Pick] = (), bumps: Bumps | None = None,
-            expected: Mapping[str, tuple[str, ...]] | None = None, image: Mapping[str, str] | None = None, dropped: Collection[str] = (),
-            blocked: Collection[str] = (), details: Mapping[str, str] | None = None, unpredicted: Mapping[str, str] | None = None) -> Accounting:
-    """``records``: the in-scope records of the line; ``closed``: the ids closed by resolved versions; ``unpredicted``: id -> its ``unpredicted: ...``
-    reason, for the deps ids whose versions could not be resolved (instead of a reason guessed from the picks); ``picks``, ``bumps``: the deps lane (their holds and
-    codes explain the leftovers); ``expected``, ``image``: the image lane's expected ids and its reasons per id (``image-unfixed``,
-    ``image: ...``); ``dropped``: the lanes a demotion dropped; ``blocked``: ids new since a ``blocked`` branch."""
+def account(lane: str, records: Collection[Record], closed: Collection[str] = (), picks: Collection[Pick] = (), bumps: Bumps | None = None,
+            expected: Mapping[str, tuple[str, ...]] | None = None, image: Mapping[str, str] | None = None, blocked: Collection[str] = (),
+            details: Mapping[str, str] | None = None, unpredicted: Mapping[str, str] | None = None, remaining: Mapping[str, list[dict]] | None = None) -> Accounting:
+    """The accounting of one lane (9). ``records``: the in-scope records of the line; the deps lane answers for the language ids found in a manifest, the image lane for the
+    OS ids and the library ids found in images only. ``closed``: the ids closed by resolved versions;
+    ``unpredicted``: id -> its ``unpredicted: ...`` reason, for the deps ids whose versions could not be resolved (instead of a reason guessed from the
+    picks); ``remaining``: id -> where an unsafe version is still resolved, for the open deps ids; ``picks``, ``bumps``: the deps lane (their holds and
+    codes explain the leftovers); ``expected``, ``image``: the image lane's expected ids and its reasons per id (``image-unfixed``, ``image: ...``);
+    ``blocked``: ids new since a ``blocked`` branch."""
     bumps = bumps or Bumps()
     by_id: dict[str, list[Record]] = {}
     for r in records:
@@ -54,11 +57,13 @@ def account(records: Collection[Record], closed: Collection[str] = (), picks: Co
     for vid, recs in by_id.items():
         lang = any(r.cls == "lang" for r in recs)  # an id with both classes is a language id
         recs = [r for r in recs if (r.cls == "lang") == lang]
-        deps = lang and any(r.in_source for r in recs)  # a library id found only in images belongs to the image lane (7.5)
+        if (lane == "image") != (not lang or not any(r.in_source for r in recs)):  # the image lane answers for the OS ids and the library ids found in images only
+            continue
+        lang = lang and lane == "deps"  # an image lane id takes the image branches below
         if vid in closed and lang and any(r.fixable for r in recs):
             linked = tuple(p.stack_id for p in landed if vid in p.closes) + tuple(b.stack_id for b in bumps.bumps if b.new_sha and vid in b.ids)
             out.closed[vid] = linked or every
-        elif expected and vid in expected and not deps and any(r.fixable for r in recs):
+        elif expected and vid in expected and any(r.fixable for r in recs):
             out.expected[vid] = tuple(expected[vid])
         elif all(r.accepted for r in recs):
             out.leftovers[vid] = "accepted"
@@ -66,9 +71,7 @@ def account(records: Collection[Record], closed: Collection[str] = (), picks: Co
             out.leftovers[vid] = "blocked"
         elif not any(r.fixable for r in recs):
             out.leftovers[vid] = target([r for r in recs if r.cls == "lang"])[1] or "no-fix" if lang else "no-fix"
-        elif ("deps" if deps else "image") in dropped:
-            out.leftovers[vid] = "dropped-by-demotion"
-        elif deps:
+        elif lang:
             held = explained.get(vid)
             if vid in attempted or held is None:  # a bump was tried: its result is the last word; else the held pick's code with its day
                 out.leftovers[vid] = bumps.leftovers.get(vid) or (pick_reason(held) if held else "no-direct-path")
@@ -84,6 +87,8 @@ def account(records: Collection[Record], closed: Collection[str] = (), picks: Co
                 out.leftovers[vid] = unpredicted[vid]  # only the default guess and a package the stack changed give way: a hold or a skip stays the reason
                 out.details.pop(vid, None)
                 out.until.pop(vid, None)
+            elif vid in (remaining or {}) and vid in touched and out.leftovers[vid] == "no-direct-path":
+                out.leftovers[vid], out.where[vid] = "partial: still-resolved", remaining[vid]  # the package moved, another path still resolves an unsafe version
         else:
             out.leftovers[vid] = (image or {}).get(vid, "image-unfixed")
             if vid in (details or {}):

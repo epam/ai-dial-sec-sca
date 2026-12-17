@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import subprocess
 from datetime import timedelta
 from pathlib import Path
@@ -35,7 +36,9 @@ D1, D2 = "sha256:" + "1" * 64, "sha256:" + "2" * 64
 ALPINE = "docker.io/library/alpine"
 ID = "CVE-1"
 READ, APP = "read-token", "app-token"  # the workflow token (reads) and the App token (writes) of ``publish``
-NAME = "heads/sca-backport/release-1.2"
+LANES = ("deps", "image")
+NAMES = {lane: f"heads/sca-backport/{lane}/release-1.2" for lane in LANES}
+NAME = NAMES["deps"]  # the default lane of the helpers
 ALLOWED = r"^(?:POST git/(?:blobs|trees|commits|refs)|POST pulls|PATCH pulls/\d+|POST issues/\d+/labels|DELETE issues/\d+/labels/[^/]+|POST issues/\d+/comments)$"  # the REST writes of publish
 READ_QUERY = r"^query\(\$owner:String!,\$name:String!\)\{repository\(owner:\$owner,name:\$name\)\{id\}\}$"
 
@@ -124,8 +127,8 @@ class Sim:
         self.origin.git("branch", "release-1.2")
         self.fake, self.registry, self.image_lane = FakeGitHub(REPO), FakeRegistry(NOW), image_lane
         self.fake.logins[APP] = BOT
-        self.registry.available["npm", "lodash"] = ["4.17.15", "4.17.21"]
-        self.registry.released["npm", "lodash", "4.17.21"] = NOW - timedelta(days=30)
+        self.registry.available["npm", "lodash"] = ["4.17.15", "4.17.21", "4.17.22"]
+        self.registry.released["npm", "lodash", "4.17.21"] = self.registry.released["npm", "lodash", "4.17.22"] = NOW - timedelta(days=30)
         self.registry.available["npm", "other"] = ["1.0.0", "1.1.0"]
         self.registry.released["npm", "other", "1.1.0"] = NOW - timedelta(days=30)
         self.registry.digests[ALPINE, "3.21"] = D1
@@ -158,8 +161,8 @@ class Sim:
         self.sync()
         return sha
 
-    def human(self) -> str:
-        self.origin.git("checkout", "-q", "sca-backport/release-1.2")
+    def human(self, lane: str = "deps") -> str:
+        self.origin.git("checkout", "-q", f"sca-backport/{lane}/release-1.2")
         sha = self.origin.commit("owner fix", {"NOTES": "owner\n"}, author="Owner")
         self.origin.git("checkout", "-q", "development")
         self.sync()
@@ -168,7 +171,7 @@ class Sim:
     def sync(self) -> None:
         """Mirror every commit and branch of the local repo into the fake with the same shas (the bot commits above Base carry the bot login)."""
         base = self.origin.git("rev-parse", "release-1.2")
-        mine = set(self.origin.git("rev-list", f"{base}..sca-backport/release-1.2").split()) if self.branch_tip() else set()
+        mine = {c for lane in LANES if self.branch_tip(lane) for c in self.origin.git("rev-list", f"{base}..sca-backport/{lane}/release-1.2").split()}
         self.objects()
         for sha in self.origin.git("rev-list", "--all").split():
             parents, tree = self.origin.git("show", "-s", "--format=%P", sha).split(), self.origin.git("rev-parse", f"{sha}^{{tree}}")
@@ -205,24 +208,27 @@ class Sim:
     def git_bytes(self, *args: str, input: bytes | None = None) -> bytes:
         return subprocess.run(["git", *args], cwd=self.origin.path, input=input, capture_output=True, check=True).stdout
 
-    def branch_tip(self) -> str | None:
-        tip = self.origin.git("rev-parse", "--verify", "-q", "refs/heads/sca-backport/release-1.2") if self.origin.git("branch", "--list", "sca-backport/release-1.2") else ""
+    def branch_tip(self, lane: str = "deps") -> str | None:
+        name = f"sca-backport/{lane}/release-1.2"
+        tip = self.origin.git("rev-parse", "--verify", "-q", f"refs/heads/{name}") if self.origin.git("branch", "--list", name) else ""
         return tip or None
 
     # the CI of the PR head ---------------------------------------------------------------------
-    def ci(self, conclusion: str | None) -> None:
-        """A required check ``ci`` with this conclusion on the PR head (None: on Base only, green)."""
+    def ci(self, conclusion: str | None, lane: str | None = None) -> None:
+        """A required check ``ci`` with this conclusion on the head of the PRs of ``lane`` (None: of both lanes; the other lane is green), the
+        conclusion None: green on Base and on every head."""
         self.fake.protection["release-1.2"] = ["ci"]
         green = {"name": "ci", "status": "completed", "conclusion": "success"}
         self.fake.check_runs[self.origin.git("rev-parse", "release-1.2")] = [green]
         for pr in self.fake.prs:
-            self.fake.check_runs[pr["head"]["sha"]] = [{**green, "conclusion": conclusion}] if conclusion else [green]
+            mine = lane is None or pr["head"]["ref"].split("/")[1] == lane
+            self.fake.check_runs[pr["head"]["sha"]] = [{**green, "conclusion": conclusion}] if conclusion and mine else [green]
 
     # a run and the publish boundary ------------------------------------------------------------
     def args(self, **over) -> argparse.Namespace:
         out = self.tmp / f"out{self.runs}"
         base = {"repo": REPO, "lines": None, "force": False, "dev_branch": "development", "scan_workflow": "sca-scan.yml", "scan_artifact": "sca-report",
-                "scan_max_age_hours": 48, "ci_stale_hours": 24, "app_slug": "app", "policy": None, "line": "1.2", "output_dir": out, "dry_run": False,
+                "scan_max_age_hours": 48, "app_slug": "app", "policy": None, "line": "1.2", "output_dir": out, "dry_run": False,
                 "min_release_age_days": 3, "trivy_version": "v0.0.0", "clone_url": None, "cache_dir": None}
         return argparse.Namespace(**{**base, **over})
 
@@ -233,49 +239,68 @@ class Sim:
         return {"Results": [{"Target": "package.json", "Class": "lang-pkgs", "Type": "npm", "Vulnerabilities": [
             {"VulnerabilityID": i, "PkgName": "lodash", "InstalledVersion": version, "FixedVersion": "4.17.21", "Severity": "HIGH"} for i in self.scan_ids] if bad else []}]}
 
-    def run(self, dry: bool = False, **over) -> dict:
+    def run(self, dry: bool = False, lane: str = "deps", failed: bool = False, **over) -> dict:
+        """One run of the line (both lanes); returns the ``backport.json`` of ``lane``, ``self.docs`` has both, ``self.out`` is the directory of the
+        deps lane and ``self.root`` the output directory."""
         self.runs += 1
         self.registry.now = self.now
         calls = len(self.fake.calls)
         args = self.args(dry_run=dry, **over)
         code = cli.run_job(args, GitHub("t", self.fake), self.now, self.registry, lambda dest: gitrepo.clone(str(self.origin.path), dest), self.trivy,
                            lambda ref, platform: image.Scanned(frozenset(), frozenset({"musl"})), Locks(Npm(), env={}), self.gradle or Generator())
-        assert code == 0
+        assert code == int(failed), [(d.parent.name, json.loads(d.read_text()).get("error")) for d in args.output_dir.glob("*/backport.json")]  # why a lane failed
         assert {m for m, _ in self.fake.calls[calls:]} == {"GET"}  # a run writes nothing to GitHub
-        self.out = args.output_dir
-        doc = json.loads((self.out / "backport.json").read_text())
-        check("backport", doc)
-        if (self.out / "pr-body.md").exists():
-            body = (self.out / "pr-body.md").read_text()
-            assert len(body) < 60000
-            marker = state.parse_marker(body)
-            assert marker is not None
-            check("backport-marker", json.loads(body.rstrip().splitlines()[-1].removeprefix("<!-- sca-backport: ").removesuffix(" -->")))
-        return doc
+        self.root, self.out = args.output_dir, args.output_dir / "deps"
+        self.docs = {}
+        for name in LANES:
+            path = args.output_dir / name
+            if not (path / "backport.json").exists():
+                continue
+            self.docs[name] = json.loads((path / "backport.json").read_text())
+            assert self.docs[name]["lane"] == name
+            check("backport", self.docs[name])
+            if (path / "pr-body.md").exists():
+                body = (path / "pr-body.md").read_text()
+                assert len(body) < 60000
+                marker = state.parse_marker(body)
+                assert marker is not None and marker.lane == name
+                check("backport-marker", json.loads(body.rstrip().splitlines()[-1].removeprefix("<!-- sca-backport: ").removesuffix(" -->")))
+        return self.docs[lane]
 
-    def publish_real(self, doc: dict | None = None, artifact: Path | None = None, **over) -> dict:
-        """The real ``publish`` (``cli.publish_job``) of the last run's artifact (or ``artifact``) against the fake; its commits and refs are
-        mirrored back into the local repo with the same ids, the PR head follows the branch. Returns ``publish.json``."""
-        artifact = artifact or self.out
-        assert doc is None or doc == json.loads((artifact / "backport.json").read_text())
+    def publish_real(self, doc: dict | None = None, artifact: Path | None = None, lane: str = "deps", **over) -> dict:
+        """The real ``publish`` (``cli.publish_job``) of the last run's artifact against the fake, both lanes, deps then image; ``artifact`` replaces
+        the directory of ``lane`` (a changed copy of it). Its commits and refs are mirrored back into the local repo with the same ids, the PR heads
+        follow the branches. Returns the ``publish.json`` of ``lane``; ``self.published`` has both."""
+        root = self.root
+        if artifact is not None:
+            root = self.tmp / f"artifact{self.runs}"
+            shutil.rmtree(root, ignore_errors=True)
+            shutil.copytree(self.root, root)
+            shutil.rmtree(root / lane)
+            shutil.copytree(artifact, root / lane)
+        assert doc is None or doc == json.loads((root / lane / "backport.json").read_text())
         out = self.tmp / f"publish{self.runs}"
-        args = argparse.Namespace(**{"artifact_dir": artifact, "repo": REPO, "app_slug": "app", "app_user_id": 42, "dev_branch": "development", "dry_run": False,
+        args = argparse.Namespace(**{"artifact_dir": root, "repo": REPO, "app_slug": "app", "app_user_id": 42, "dev_branch": "development", "dry_run": False,
                                      "policy": None, "output_dir": out, "line": "1.2", "min_release_age_days": 3, **over})
         calls = len(self.fake.calls)
         code = cli.publish_job(args, GitHub(READ, self.fake, sleep=lambda s: None), GitHub(APP, self.fake, sleep=lambda s: None),
                                lambda dest: PublishGit.clone(str(self.origin.path), dest), sleep=lambda s: None, registry=self.registry, now=self.now)
-        result = json.loads((out / "publish.json").read_text())
-        check("backport-publish", result)
-        assert code == (1 if "failed" in result["codes"] else 0)
+        self.published = {name: json.loads((out / name / "publish.json").read_text()) for name in LANES if (out / name / "publish.json").exists()}
+        for result in self.published.values():
+            check("backport-publish", result)
+            assert ("line: write-conflict" in result["codes"]) == ("note" in result and "policy" not in result["note"])
+        assert code == (1 if any("failed" in r["codes"] for r in self.published.values()) else 0)
         allowed(self.fake, calls)
-        assert ("line: write-conflict" in result["codes"]) == ("note" in result and "policy" not in result["note"])
-        self.mirror(artifact)
-        return result
+        tips = {name: self.fake.refs.get(NAMES[name]) for name in LANES}  # before the first sync resets the refs of the other lane to the local ones
+        for name in LANES:
+            self.mirror(root / name, name, tips[name])
+        return self.published[lane]
 
-    def mirror(self, artifact: Path) -> None:
+    def mirror(self, artifact: Path, lane: str = "deps", tip: str | None = None) -> None:
         """The commits ``publish`` made through the API, recreated in the local repo as identical objects (the fake's ids are git's: signing
         off), then the branch ref and the PR head."""
-        tip = self.fake.refs.get(NAME)
+        name = NAMES[lane]
+        tip = tip or self.fake.refs.get(name)
         if tip:
             new, cur = [], tip
             while subprocess.run(["git", "cat-file", "-e", f"{cur}^{{commit}}"], cwd=self.origin.path, capture_output=True).returncode:
@@ -289,15 +314,16 @@ class Sim:
                 text = "\n".join([f"tree {c['tree']}", *(f"parent {p}" for p in c["parents"]), f"author {who(c['author'])}", f"committer {who(c['committer'])}"])
                 made = self.git_bytes("hash-object", "-t", "commit", "-w", "--stdin", input=(text + "\n\n" + c["message"]).encode()).decode().strip()
                 assert made == sha, (made, sha)
-            self.origin.git("update-ref", f"refs/{NAME}", tip)
+            self.origin.git("update-ref", f"refs/{name}", tip)
         for pr in self.fake.prs:
-            if pr["state"] == "open" and pr["head"]["ref"] == NAME.removeprefix("heads/") and tip:
+            if pr["state"] == "open" and pr["head"]["ref"] == name.removeprefix("heads/") and tip:
                 pr["head"]["sha"] = tip
         self.sync()
         self.ci(None) if self.fake.protection else None
 
-    def pr(self) -> dict:
-        return self.fake.prs[-1]
+    def pr(self, lane: str = "deps") -> dict:
+        """The newest PR of ``lane``."""
+        return [p for p in self.fake.prs if p["head"]["ref"].split("/")[1] == lane][-1]
 
-    def marker(self) -> state.Marker | None:
-        return state.parse_marker(self.pr()["body"])
+    def marker(self, lane: str = "deps") -> state.Marker | None:
+        return state.parse_marker(self.pr(lane)["body"])

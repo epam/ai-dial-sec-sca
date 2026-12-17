@@ -6,26 +6,26 @@
   "additionalProperties": false,
   "required": [
     "v",
+    "lane",
     "hash",
-    "tier_key",
     "base_sha",
     "findings_source",
-    "level",
     "codes",
     "leftovers",
     "leftovers_more",
-    "fixable_ids",
-    "held"
+    "fixable_ids"
   ],
   "properties": {
     "v": {
-      "const": 2
+      "const": 4
+    },
+    "lane": {
+      "enum": [
+        "deps",
+        "image"
+      ]
     },
     "hash": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{64}$(?!\\n)"
-    },
-    "tier_key": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$(?!\\n)"
     },
@@ -36,14 +36,6 @@
     "findings_source": {
       "type": "string",
       "pattern": "^(artifact(:[0-9]+)?|own-scan)$(?!\\n)"
-    },
-    "level": {
-      "enum": [
-        0,
-        2,
-        3,
-        4
-      ]
     },
     "codes": {
       "type": "array",
@@ -61,6 +53,7 @@
               "hold: new-source",
               "hold: unsupported-lock",
               "hold: pm-config",
+              "hold: removes-dependency",
               "skip: lock",
               "skip: conflict",
               "revert: solver",
@@ -78,7 +71,7 @@
               "image: no-dockerfile",
               "image: private-registry",
               "image: not-predicted",
-              "dropped-by-demotion",
+              "partial: still-resolved",
               "unpredicted: gradle-resolution",
               "unpredicted: lock-unparsable",
               "unpredicted: no-version",
@@ -88,13 +81,10 @@
               "unpredicted: time-budget",
               "picked: full",
               "picked: part",
+              "picked: prerequisite",
               "skip: already-present",
               "skip: empty",
-              "demoted: T2",
-              "demoted: T3",
-              "ci: stale",
-              "ci: red-final",
-              "line: base-red",
+              "skip: no-closure",
               "line: base-moved",
               "line: no-branch",
               "line: outside-window",
@@ -107,6 +97,7 @@
               "line: verify-failed",
               "pr: closed",
               "pr: marker-lost",
+              "pr: sibling-refresh-failed",
               "pr: stale",
               "skip: no-trigger",
               "skip: not-scheduled",
@@ -148,6 +139,7 @@
               "hold: new-source",
               "hold: unsupported-lock",
               "hold: pm-config",
+              "hold: removes-dependency",
               "skip: lock",
               "skip: conflict",
               "revert: solver",
@@ -165,7 +157,7 @@
               "image: no-dockerfile",
               "image: private-registry",
               "image: not-predicted",
-              "dropped-by-demotion",
+              "partial: still-resolved",
               "unpredicted: gradle-resolution",
               "unpredicted: lock-unparsable",
               "unpredicted: no-version",
@@ -211,20 +203,30 @@
         "additionalProperties": false
       },
       "maxItems": 200
-    },
-    "key_parts": {
-      "type": "object",
-      "propertyNames": {
-        "enum": [
-          "base_sha",
-          "base_digests",
-          "fixable_ids"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "lane": {
+            "const": "deps"
+          }
+        },
+        "required": [
+          "lane"
         ]
       },
-      "additionalProperties": {
-        "type": "string",
-        "pattern": "^[0-9a-f]{12}$(?!\\n)"
+      "then": {
+        "required": [
+          "held"
+        ]
+      },
+      "else": {
+        "properties": {
+          "held": false
+        }
       }
     }
-  }
+  ]
 }

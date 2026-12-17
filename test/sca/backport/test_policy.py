@@ -108,3 +108,9 @@ def test_base_registry_is_a_validated_host_with_no_default():
     for bad in ("https://reg.corp.example.com", "reg.corp.example.com:5000", "reg.corp.example.com/x", "Reg.Corp.example", "localhost", "a b.example", 5):
         with pytest.raises(PolicyError):
             parse(f"base_registry = {bad!r}" if isinstance(bad, int) else f'base_registry = "{bad}"')
+
+
+@pytest.mark.parametrize("text", ["[demotion.deps]\ngrace_hours = 12\n", "[demotion.image]\nrestart_after_days = 3\n", 'demotion = 1\n'])
+def test_the_demotion_table_is_gone_and_an_unknown_key_is_a_policy_error(text):
+    with pytest.raises(PolicyError, match="demotion"):
+        parse(text)

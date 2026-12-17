@@ -1,6 +1,6 @@
-"""The pick loop (5.2): dev commits of the first-parent chain applied to a Base checkout, whole or as their
-dependency part, with the holds of ``hygiene``, one retry of conflicts, closes-linking and the ``skip:`` codes; with a ``Locks`` the
-regeneration of conflicted lockfiles (5.4 rule 2) and the solver check with its revert loop (rule 3)."""
+"""The pick loop (5.2): the closing dev commits of the first-parent chain applied to a Base checkout, whole or as their dependency part, with the
+holds of ``hygiene``, the prerequisite retry, closes-linking and the ``skip:`` codes; with a ``Locks`` the regeneration of conflicted lockfiles
+(5.4 rule 2) and the solver check with its revert loop (rule 3)."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from .majors import diff
 
 BRANCH = "sca-backport-work"
 LANE = "Backport-lane: deps"
-RETRY = ("skip: conflict", "skip: lock")
+RETRY = ("skip: conflict", "skip: lock")  # the codes of a closing pick that get the prerequisite retry (5.2 rule 6)
 NOT_APPLIED = (*RETRY, "revert: solver")  # the codes whose closed ids are ``not-applied`` (11)
 
 
@@ -35,7 +35,8 @@ class Pick:
     sha: str
     subject: str
     files: list[str]
-    code: str = ""  # ``picked: full``, ``picked: part``, ``skip: ...``, ``hold: ...`` (section 11, shown as is)
+    code: str = ""  # ``picked: full``, ``picked: part``, ``picked: prerequisite``, ``skip: ...``, ``hold: ...`` (section 11, shown as is)
+    how: str = ""  # ``full`` or ``part``: how a landed pick was applied (the trailer, the stack id)
     new_sha: str | None = None
     detail: tuple = ()  # conflict files, or the held changes, or the held files
     locks: list[str] = field(default_factory=list)  # lockfiles that conflicted and kept the Base side: to regenerate
@@ -44,10 +45,12 @@ class Pick:
     not_applied: list[str] = field(default_factory=list)  # the ids the pick would close, when it ended in a code of NOT_APPLIED
     held_ids: list[str] = field(default_factory=list)  # the ids the pick would close, when it was held (``hold: ...``)
     until: str = ""  # ``hold: min-age``: the day it is old enough
+    closing: list[str] = field(default_factory=list)  # the ids the commit closes by version math (5.2 rule 5); empty: a non-closing candidate
+    retry_trials: int = 0  # the stacks the prerequisite retry built for this closing pick (prune trials and the final one)
 
     @property
     def stack_id(self) -> str:
-        return f"{self.sha}:{self.code.split(': ')[1]}"
+        return f"{self.sha}:{self.how}"
 
 
 @dataclass
@@ -59,7 +62,7 @@ class Stack:
     picks: list[Pick]
     line_codes: list[str] = field(default_factory=list)  # ``line: unsupported-lock``, once per ecosystem: ``line: unsupported-lock (npm)``
     lockfiles: list[dict] = field(default_factory=list)  # per changed supported lockfile: path, format, version, entries, entries_without_integrity
-    demote: dict[str, str] = field(default_factory=dict)  # lockfile -> reason where the solver check fails with no lock-only pick left: demote the tier (8)
+    unsolved: dict[str, str] = field(default_factory=dict)  # lockfile -> reason where the solver check fails with no lock-only pick left: the lane is not delivered: ``skip: lock`` (5.4)
 
 
 def closes(changes: list[Change], records: list[Record]) -> list[str]:
@@ -81,7 +84,7 @@ def closes(changes: list[Change], records: list[Record]) -> list[str]:
 def would_close(g: Git, sha: str, changes: list[Change], records: list[Record], poms: Poms) -> list[str]:
     """The ids a commit would close: by its manifest changes, and by the lock entries it introduces (a lock-only pick of a transitive package)."""
     ids = set(closes(changes, records))
-    for name, version in hygiene.commit_packages(g, sha, poms):
+    for name, version in hygiene.commit_packages(g, sha, poms, any_host=True):
         for record in records:
             try:
                 if record.cls == "lang" and record.fixable and record.fixed and record.pkg == name and safe_for(version, {"fixed": record.fixed}):
@@ -100,7 +103,7 @@ def apply(g: Git, pick: Pick, changes: list[Change], records: list[Record], live
     def skip(code: str, detail: tuple = ()) -> None:
         g.raw("cherry-pick", "--quit", check=False)
         g("reset", "-q", "--hard", prev)
-        pick.code, pick.detail, pick.locks = code, detail, []
+        pick.code, pick.detail, pick.locks, pick.new_sha = code, detail, [], None
 
     merge = ("-m", "1") if len(g("show", "-s", "--format=%P", sha).split()) > 1 else ()
     done = g.raw("cherry-pick", "-n", *merge, sha, check=False)
@@ -131,7 +134,7 @@ def apply(g: Git, pick: Pick, changes: list[Change], records: list[Record], live
         return skip("skip: empty")
     changed = g.lines("diff", "--cached", "--name-only", "--no-renames", prev)
     g("commit", "-q", "--allow-empty-message", "--author", g("show", "-s", "--format=%an <%ae>", sha), "-m", message(g, sha, full))
-    pick.code, pick.new_sha, pick.locks = f"picked: {'full' if full else 'part'}", g("rev-parse", "HEAD"), unmerged
+    pick.code, pick.how, pick.new_sha, pick.locks = f"picked: {'full' if full else 'part'}", "full" if full else "part", g("rev-parse", "HEAD"), unmerged
     pick.lock_only = all(is_lock(f) for f in changed)
     pick.closes = closes(changes, records)
 
@@ -173,11 +176,11 @@ def lockfiles(g: Git, base: str) -> tuple[list[dict], list[str], dict[str, str]]
 def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), branch: str = BRANCH, locks: Locks | None = None,
         allowed: tuple[str, ...] | None = None, rounds: int = ROUNDS, seconds: float = SECONDS, age: hygiene.Age | None = None,
         held: Mapping[str, tuple] | None = None) -> Stack:
-    """The stack of Dev's dependency commits on Base, oldest first, in the checkout ``g`` (left on ``branch``). ``locks`` turns on
-    lock regeneration and the solver check (at most ``rounds`` reverts and ``seconds`` in all, then the tier is demoted with
-    ``solver-budget``), ``allowed`` (``allowed_registries``) the lockfile entries of ``hold: new-source``, ``age`` the ``hold: min-age``
+    """The stack of Dev's closing dependency commits and their prerequisites on Base, oldest first, in the checkout ``g`` (left on ``branch``). ``locks`` turns on
+    lock regeneration and the solver check (at most ``rounds`` reverts and ``seconds`` in all, then the PR is stopped with
+    ``solver-budget``: the lane is then not delivered), ``allowed`` (``allowed_registries``) the lockfile entries of ``hold: new-source``, ``age`` the ``hold: min-age``
     check, ``held`` the commits ``hold: new-id`` keeps out (key = dev sha, ``*`` = all). A covered lockfile that
-    does not parse is never dropped: it is reverted with its pick, or demoted."""
+    does not parse is never dropped: it is reverted with its pick, or the lane is not delivered."""
     base_sha, dev_sha = g("rev-parse", f"{base}^{{commit}}"), g("rev-parse", f"{dev}^{{commit}}")
     merge_base = g("merge-base", base_sha, dev_sha)
     dead = unsupported_lines((p, g.show(base_sha, p)) for p in g.lines("ls-tree", "-r", "--name-only", base_sha) if is_lock(p))
@@ -193,21 +196,78 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
         present_ids, named = base_history(g, merge_base, base_sha)
         picks, diffs = [], {}
 
-        def attempt(pick: Pick) -> None:
+        def clear(pick: Pick) -> bool:
+            """The checks every pick passes before it is applied, a prerequisite included: not reverted by the solver check, not in Base, no hold of 5.3 to 5.5."""
             if pick.sha in reverted:
                 pick.code, pick.not_applied = "revert: solver", reverted[pick.sha]
             elif pick.sha in named or patch_id(g, f"{pick.sha}^1", pick.sha) in present_ids:
                 pick.code = "skip: already-present"
             elif held and (pick.sha in held or "*" in held):
                 pick.code, pick.detail = "hold: new-id", held.get(pick.sha) or held["*"]
-                pick.held_ids = would_close(g, pick.sha, diffs[pick.sha].changes, list(records), poms)
+                pick.held_ids = pick.closing
             elif hold := hygiene.judge(g, pick.sha, [f for f in pick.files if live(f) or not is_dep(f)], diffs[pick.sha], sources, age):
                 pick.code, pick.detail, pick.until = f"hold: {hold.code}", hold.detail, hold.until
-                pick.held_ids = would_close(g, pick.sha, diffs[pick.sha].changes, list(records), poms)
+                pick.held_ids = pick.closing
             else:
-                apply(g, pick, diffs[pick.sha].changes, list(records), live, regen)
-                if pick.code in NOT_APPLIED:
-                    pick.not_applied = would_close(g, pick.sha, diffs[pick.sha].changes, list(records), poms)
+                return True
+            return False
+
+        def prerequisites(pick: Pick) -> list[Pick]:
+            """The non-closing candidates before ``pick`` on Dev that touch one of its dependency files (5.2 rule 6), oldest first: not picked,
+            held or reverted, not in Base; one that failed an earlier retry (``skip: conflict``, ``skip: empty``) is a candidate again."""
+            mine = {f for f in pick.files if live(f)}
+            return [q for q in picks if not q.closing and q.code.startswith("skip:") and q.code != "skip: already-present" and mine & {f for f in q.files if live(f)}]
+
+        def undo(q: Pick) -> None:
+            q.code, q.detail, q.new_sha, q.locks, q.how, q.until, q.held_ids, q.not_applied = "skip: no-closure", (), None, [], "", "", [], []
+
+        def attempt(pick: Pick) -> None:
+            """A closing pick: applied, and when it conflicts or its lock fails, once more after prerequisites (5.2 rule 6). The candidates are the
+            earlier non-closing commits on its dependency files, oldest first; one under a hold or that does not apply keeps its own outcome and is
+            left out. When the pick then applies, the set is pruned to a minimal one with git alone (no solver, no lock regeneration): newest
+            first, a prerequisite goes when the pick still applies without it. The kept set is applied once more with the lock regeneration."""
+            if not clear(pick):
+                return
+            mark = g("rev-parse", "HEAD")
+            apply(g, pick, diffs[pick.sha].changes, list(records), live, regen)
+            if pick.code in RETRY and (before := prerequisites(pick)):
+                first = (pick.code, pick.detail)
+
+                def stack(pre: list[Pick], lock) -> bool:
+                    pick.retry_trials += 1  # no cap: at most one trial per prerequisite plus the final one, each applying the set, so quadratic in the candidates
+                    g("reset", "-q", "--hard", mark)
+                    for q in pre:
+                        apply(g, q, diffs[q.sha].changes, list(records), live, lock)
+                        if not q.new_sha:
+                            return False
+                    apply(g, pick, diffs[pick.sha].changes, list(records), live, lock)
+                    return bool(pick.new_sha)
+
+                pre = []
+                for q in before:
+                    if not clear(q):
+                        continue
+                    apply(g, q, diffs[q.sha].changes, list(records), live)
+                    if q.new_sha:  # a prerequisite that is empty (5.2 rule 4) or does not apply keeps its code and the retry goes on
+                        pre.append(q)
+                apply(g, pick, diffs[pick.sha].changes, list(records), live)  # on the tree the prerequisites left
+                ready = bool(pick.new_sha)
+                for q in reversed(pre) if ready else ():
+                    if len(pre) > 1 and stack(rest := [x for x in pre if x is not q], None):
+                        pre = rest
+                        undo(q)
+                if ready:  # a failed trial leaves the tree of the trial: the kept set is always built once more, with the lock regeneration
+                    ready = stack(pre, regen)
+                if ready:
+                    for q in pre:
+                        q.code, q.detail = "picked: prerequisite", (f"prerequisite of {pick.sha}",)
+                else:  # the stack is restored; the closing pick keeps its code, a prerequisite its own hold, revert or failure, the others are non-closing again
+                    g("reset", "-q", "--hard", mark)
+                    for q in pre:
+                        undo(q)
+                    pick.code, pick.detail, pick.new_sha, pick.locks, pick.how = *first, None, [], ""
+            if pick.code in NOT_APPLIED:
+                pick.not_applied = pick.closing
 
         for sha in g.lines("rev-list", "--first-parent", "--reverse", f"{merge_base}..{dev_sha}"):
             if not g("show", "-s", "--format=%P", sha):
@@ -216,12 +276,15 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
             if not any(live(f) for f in files):
                 continue
             pick = Pick(sha, g("show", "-s", "--format=%s", sha), files)
-            diffs[sha] = diff(g, sha, [f for f in files if live(f)], poms)
-            attempt(pick)
-            picks.append(pick)
-        for pick in picks:  # one more pass on top of the result
-            if pick.code in RETRY:
+            diffs[sha] = diff(g, sha, [f for f in files if live(f)], poms, base_sha)
+            pick.closing = would_close(g, sha, diffs[sha].changes, list(records), poms)
+            if pick.closing:
                 attempt(pick)
+            elif sha in named or patch_id(g, f"{sha}^1", sha) in present_ids:
+                pick.code = "skip: already-present"
+            else:
+                pick.code = "skip: no-closure"
+            picks.append(pick)
         order = g.lines("rev-list", "--reverse", f"{base_sha}..HEAD")  # the picks are listed in the order of their commits (the trailers)
         slots = [i for i, p in enumerate(picks) if p.new_sha]
         for slot, pick in zip(slots, sorted((picks[i] for i in slots), key=lambda p: order.index(p.new_sha))):
@@ -233,7 +296,7 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
         stack = build()
         stack.lockfiles, covered, failing = lockfiles(g, base_sha) if any(p.new_sha for p in stack.picks) else ([], [], {})
         if not locks:
-            stack.demote = failing
+            stack.unsolved = failing
             return stack
         for path in covered:
             if path not in failing and (why := locks.check(g.path, path, show)):
@@ -242,10 +305,10 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
             return stack
         newest = next((p for p in reversed(stack.picks) if p.lock_only and p.new_sha and failing.keys() & set(p.files)), None)
         if newest is None:
-            stack.demote = failing
+            stack.unsolved = failing
             return stack
         if time.monotonic() - started > seconds:
             break
         reverted[newest.sha] = newest.closes
-    stack.demote = dict.fromkeys(failing, "solver-budget")
+    stack.unsolved = dict.fromkeys(failing, "solver-budget")
     return stack

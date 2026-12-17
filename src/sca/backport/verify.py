@@ -204,13 +204,13 @@ def check_caps(g: Git, commits: Sequence[Commit]) -> None:
 
 
 def check_stack_ids(doc: Mapping, commits: Sequence[Commit]) -> None:
-    """Check 1: each commit names the ids of one lane (exactly one for a pick or a bump), and the ids of all commits, in order and each once,
-    are ``doc.stack``."""
+    """Check 1: each commit names the ids of one kind (exactly one for a pick or a bump) that belongs to the lane of the document (the lane of its
+    bundle), and the ids of all commits, in order and each once, are ``doc.stack``."""
     ids: list[str] = []
     for c in commits:
         lanes, named = marks(c.message), state.stack_ids(c.message)
-        if len(lanes) != 1 or (lanes != {"image"} and len(named) != 1):
-            raise Refusal("stack-ids", f"{c.sha}: trailers of {sorted(lanes) or 'no'} lane(s), {len(named)} id(s)")
+        if len(lanes) != 1 or (lanes != {"image"} and len(named) != 1) or {"image" if k == "image" else "deps" for k in lanes} != {doc["lane"]}:
+            raise Refusal("stack-ids", f"{c.sha}: trailers of {sorted(lanes) or 'no'} kind(s), {len(named)} id(s), the bundle is of the {doc['lane']} lane")
         ids += named
     if not ids or ids != list(doc["stack"]) or len(set(ids)) != len(ids):
         raise Refusal("stack-ids", f"stack ids {ids} of the commits, {list(doc['stack'])} in the document")
@@ -480,9 +480,14 @@ def check_messages(g: Git, doc: Mapping, commits: Sequence[Commit]) -> None:
             text = image.message(c.entries[0].path, ids)
         elif (named := closes.get(ids[0])) is None or not all(isinstance(i, str) and ID.fullmatch(i) for i in named):
             raise Refusal("message", f"{c.sha}: the document lists no bump {ids[0]!r} with the finding ids it closes")
-        else:
+        else:  # the message names the ids the bump targeted, the document those of them the closure closed (a subset)
+            targeted = re.search(r"(?m)^Closes: (.+)$", c.message)
+            wanted = targeted[1].split(", ") if targeted else []
+            open_ids = {x["id"] for x in doc.get("leftovers", ())}  # the targeted ids the closure left open are leftovers of the document
+            if not all(ID.fullmatch(i) for i in wanted) or not set(named) <= set(wanted) <= set(named) | open_ids:
+                raise Refusal("message", f"{c.sha}: the ids of the message are not the closed and the leftover ids of the document")
             pkg, _, change = ids[0].rpartition("@")
-            text = bumps.message(pkg, *change.partition(">")[::2], named)
+            text = bumps.message(pkg, *change.partition(">")[::2], wanted)
         if c.message != g.raw("stripspace", input=text.encode("utf-8", "surrogateescape")).stdout.decode("utf-8", "surrogateescape"):
             raise Refusal("message", f"{c.sha}: the message is not the one the {k} producer writes")
 
@@ -519,7 +524,7 @@ def check_holds(g: Git, commits: Sequence[Commit], dev_sha: str, policy: Policy,
         paths = list(between(g, parse(sha, objects(g, [sha])[sha]).parents[0], sha)) if k == "pick" else [e.path for e in c.entries]
         deps = [p for p in paths if (live(p) if k == "pick" else files.is_dep(p))]
         judged = [p for p in paths if live(p) or not files.is_dep(p)] if k == "pick" else paths
-        if hold := hygiene.judge(g, sha, judged, majors.diff(g, sha, deps, poms), sources, age):
+        if hold := hygiene.judge(g, sha, judged, majors.diff(g, sha, deps, poms, base), sources, age):
             raise Refusal(k, f"{c.sha}: the producer holds {sha} (hold: {hold.code} {list(hold.detail)})")
 
 

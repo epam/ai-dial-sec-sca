@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from functools import cmp_to_key
 
 from sca.rules import VersionError, compare, norm, release_part
-from sca.rules.target import NEEDS_MAJOR, NO_FIXED_VERSION, VERSION_UNPARSABLE, safe_for, upgrade_target
+from sca.rules.target import NEEDS_MAJOR, NO_FIXED_VERSION, VERSION_UNPARSABLE, fixed_versions, safe_for, upgrade_target
 
 from . import hygiene, majors
 from .change import major_of
@@ -241,13 +241,28 @@ def valid(version: str) -> bool:
     return VERSION.fullmatch(version) is not None
 
 
-def target(recs: list[Record]) -> tuple[str | None, str]:
+PLAIN_WORDS = {"final", "release", "ga", "m", "rc", "cr", "alpha", "beta", "snapshot"}  # release and pre-release qualifiers (Maven ordering): no family of their own
+
+
+def family(version: str) -> str:
+    """The qualifier family of a version: its flavour words with the digits that follow them (``33.4.8-jre`` is ``jre``, ``12.10.2.jre11`` is
+    ``jre11``, ``32-android`` is ``android``). The release qualifiers (``.Final``, ``.RELEASE``, ``-GA``) and the pre-release ones (``-M1``, ``-RC2``,
+    ``-alpha``, ``-beta``, ``-CR1``, ``-SNAPSHOT``) belong to the empty family, as a plain release does: a bump from them to a later release is in family."""
+    return "".join(w for w in (x.lower() for x in re.findall(r"[A-Za-z]+\d*", version)) if re.sub(r"\d+$", "", w) not in PLAIN_WORDS)
+
+
+def target(recs: list[Record], java: bool = False) -> tuple[str | None, str]:
     """The highest engine target of the records of one package, else the code of the reason (shared rules, as leftover codes). The
-    ``upgrades`` of the report are used; without them (own scan) the rule of the shared rules runs on the records."""
-    entries = [u for r in recs for u in r.upgrades]
-    if not entries:
-        rows = [{"fixed": r.fixed, "installed": list(r.installed)} for r in recs]
-        entries = [(v, found[0], found[2]) for v in sorted({v for r in recs for v in r.installed}) for found in [upgrade_target(v, rows)]]
+    ``upgrades`` of the report are used; without them (own scan) the rule of the shared rules runs on the records. ``java`` (a Gradle or
+    Maven package, 6): a target keeps the family of the installed version, else the rule runs again on the fixed versions of that family."""
+    def rule(installed: str) -> tuple[str, str | None, str | None]:
+        rows = [{"fixed": ",".join(f for f in fixed_versions({"fixed": r.fixed}) if not java or family(f) == family(installed)), "installed": list(r.installed)} for r in recs]
+        found = upgrade_target(installed, rows)
+        return installed, found[0], found[2]
+
+    entries = [u for r in recs for u in r.upgrades] or [rule(v) for v in sorted({v for r in recs for v in r.installed})]
+    if java:
+        entries = [u if not u[1] or not valid(u[1]) or family(u[1]) == family(u[0]) else rule(u[0]) for u in entries]
     targets = [t for _, t, _ in entries if t]
     if any(not valid(t) for t in targets):
         return None, "version-unparsable"
@@ -328,12 +343,12 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
 
     for key in sorted(groups):
         ids = sorted({r.id for r in groups[key]})
-        to, reason = target(groups[key])
+        jvm, decls = majors.jvm_files(g, "HEAD"), declarations(g, tree, key)
+        gradle = java_version(jvm, key)
+        to, reason = target(groups[key], java=gradle is not None and not decls)
         if to is None:
             leave(ids, reason)
             continue
-        jvm, decls = majors.jvm_files(g, "HEAD"), declarations(g, tree, key)
-        gradle = java_version(jvm, key)
         if not decls and gradle is None:
             pom = any(norm(k) == key for k in declared({p: t for p, t in jvm.items() if p.endswith("pom.xml")}).versions)
             leave(ids, "bump: unsupported-ecosystem" if pom else "no-direct-path", "declared in a pom.xml" if pom else "")
@@ -363,7 +378,8 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
                 kind = REGISTRY[eco]
                 try:
                     if to not in registry.versions(kind, name):
-                        safe = [v for v in registry.fix_versions(kind, name, to, old_head or to) if all(safe_for(v, {"fixed": r.fixed}) for r in groups[key] if r.fixed)]
+                        safe = [v for v in registry.fix_versions(kind, name, to, old_head or to) if all(safe_for(v, {"fixed": r.fixed}) for r in groups[key] if r.fixed)
+                                and (eco != "java" or family(v) == family(to))]
                         if not safe:
                             leave(ids, "no-fix")
                             continue

@@ -50,30 +50,35 @@ class World:
         self.fake.refs["heads/development"] = self.dev
         return self.dev
 
-    def branch(self, line, message="pick\n\n(cherry picked from commit " + "a" * 40 + ")", author=BOT):
+    def branch(self, line, message="pick\n\n(cherry picked from commit " + "a" * 40 + ")", author=BOT, lane="deps"):
         head = self.fake.add_commit(message, [self.base[line]], author=author, date=(NOW - timedelta(hours=1)).isoformat())
-        self.fake.refs[f"heads/sca-backport/release-{line}"] = head
+        self.fake.refs[f"heads/sca-backport/{lane}/release-{line}"] = head
         return head
 
-    def pr(self, line, body="no marker", state="open", labels=(), merged=False, head=None, merge_sha=None):
+    def pr(self, line, body="no marker", state="open", labels=(), merged=False, head=None, merge_sha=None, lane="deps"):
         number = len(self.fake.prs) + 1
         self.fake.prs.append({"number": number, "state": state, "body": body, "labels": [{"name": n} for n in labels],
                               "merged_at": "2026-12-01T00:00:00Z" if merged else None, "merge_commit_sha": merge_sha,
-                              "head": {"ref": f"sca-backport/release-{line}", "sha": head or self.fake.refs.get(f"heads/sca-backport/release-{line}"),
+                              "head": {"ref": f"sca-backport/{lane}/release-{line}", "sha": head or self.fake.refs.get(f"heads/sca-backport/{lane}/release-{line}"),
                                        "repo": {"full_name": self.fake.repo}},
                               "base": {"ref": f"release-{line}"}})
 
-    def run(self, policy="", **kwargs):
+    def runs(self, policy="", **kwargs):
+        """Every result of a run: ``{(line, lane): Result}``."""
         gh = GitHub("t", self.fake)
         params = {"gh": gh, "repo": REPO, "policy": parse("enabled = true\n" + policy),
                   "findings": findings.fetch(gh, REPO, "sca-scan.yml", "sca-report", "development", timedelta(hours=48), NOW),
-                  "app_slug": "app", "dev_branch": "development", "dev_sha": self.dev, "now": NOW, "ci_stale": timedelta(hours=24)}
-        return {r.line: r for r in evaluate.evaluate(evaluate.Run(**{**params, **kwargs}))}
+                  "app_slug": "app", "dev_branch": "development", "dev_sha": self.dev, "now": NOW}
+        return {(r.line, r.lane): r for r in evaluate.evaluate(evaluate.Run(**{**params, **kwargs}))}
 
-    def marker(self, line, ids=("CVE-1",), level=0, held=(), **over):
-        """A marker body that matches the current need of ``line`` (as written by the previous run)."""
-        first = self.run(f'schedule = "{TODAY}"')[line]
-        m = {"v": 2, "hash": first.need["hash"], "tier_key": first.tier_key, "base_sha": self.base[line],
-             "findings_source": "artifact", "level": level, "codes": [], "leftovers": [], "leftovers_more": 0,
-             "fixable_ids": list(ids), "held": list(held), **over}
+    def run(self, policy="", lane="deps", **kwargs):
+        """The results of one lane (the deps lane by default): ``{line: Result}``."""
+        return {line: r for (line, ln), r in self.runs(policy, **kwargs).items() if ln == lane}
+
+    def marker(self, line, ids=("CVE-1",), held=(), lane="deps", **over):
+        """A marker body that matches the current need of ``line`` and ``lane`` (as written by the previous run)."""
+        first = self.run(f'schedule = "{TODAY}"', lane=lane)[line]
+        m = {"v": 4, "lane": lane, "hash": first.need["hash"], "base_sha": self.base[line],
+             "findings_source": "artifact", "codes": [], "leftovers": [], "leftovers_more": 0,
+             "fixable_ids": list(ids), **({"held": list(held)} if lane == "deps" else {}), **over}
         return f"body\n\n<!-- sca-backport: {json.dumps(m)} -->"

@@ -156,7 +156,7 @@ def test_expected_ids_are_those_the_new_base_no_longer_has_and_the_rest_is_image
                      lambda ref, platform=None: seen.append(ref) or scanned({"CVE-2"}))
     assert seen == [f"docker.io/library/node@{D1}"]
     assert lane.expected == {"CVE-1": (f"Dockerfile@{D1}",)} and lane.reasons == {"CVE-2": "image-unfixed"}
-    out = account([os_rec("CVE-1"), os_rec("CVE-2"), os_rec("CVE-5", fixed="")], expected=lane.expected, image=lane.reasons)
+    out = account("image", [os_rec("CVE-1"), os_rec("CVE-2"), os_rec("CVE-5", fixed="")], expected=lane.expected, image=lane.reasons)
     assert out.expected == lane.expected and out.leftovers == {"CVE-2": "image-unfixed", "CVE-5": "no-fix"}
 
 
@@ -194,7 +194,7 @@ def test_images_without_a_dockerfile_jib_or_ambiguous_are_leftovers(git_repo):
         lane = image.run(git, base, {"org/app": D3}, [os_rec("CVE-1")], _reg(), no_scan)
         assert lane.reasons.get("CVE-1") == reason, n
         assert bool(lane.commits) == (reason is None)
-    assert account([os_rec("CVE-1")], image={"CVE-1": "image: unsupported-build"}).leftovers == {"CVE-1": "image: unsupported-build"}
+    assert account("image", [os_rec("CVE-1")], image={"CVE-1": "image: unsupported-build"}).leftovers == {"CVE-1": "image: unsupported-build"}
 
 
 def test_the_dockerfile_of_an_image_is_found_by_its_name(git_repo):
@@ -206,8 +206,8 @@ def test_the_dockerfile_of_an_image_is_found_by_its_name(git_repo):
     assert image.discover("other", paths, read) == (None, "image: no-dockerfile")
 
 
-def test_a_demoted_image_lane_drops_the_ids_and_unknown_images_keep_the_images_of_a_record_open():
-    assert account([os_rec("CVE-1")], dropped=["image"]).leftovers == {"CVE-1": "dropped-by-demotion"}
+def test_the_deps_lane_does_not_answer_for_an_os_id():
+    assert account("deps", [os_rec("CVE-1")]).leftovers == {} and account("image", [os_rec("CVE-1")]).leftovers == {"CVE-1": "image-unfixed"}
 
 
 def test_the_digest_trigger_is_for_digest_pins_that_differ_from_the_registry_and_tag_only_has_none(git_repo):
@@ -433,10 +433,11 @@ def test_library_ids_found_only_in_images_are_image_lane_ids_and_every_id_gets_o
     lodash = Record("CVE-9", "lodash", "lang", "HIGH", False, True, "4.17.21")  # in a manifest: deps lane
     lane = image.run(git, base, {"app": D3}, [npm, lodash, os_rec("CVE-1")], _reg(), lambda ref, platform=None: scanned((), ("libssl", "npm")))
     assert set(lane.expected) == {"GHSA-1", "CVE-1"}
-    out = account([npm, lodash, os_rec("CVE-1")], expected=lane.expected, image=lane.reasons)
-    assert set(out.expected) == {"GHSA-1", "CVE-1"} and out.leftovers == {"CVE-9": "no-direct-path"} and not out.closed
-    assert account([npm], dropped=["image"]).leftovers == {"GHSA-1": "dropped-by-demotion"}
-    assert account([npm], image={"GHSA-1": "image: not-predicted"}).leftovers == {"GHSA-1": "image: not-predicted"}
+    records = [npm, lodash, os_rec("CVE-1")]
+    out = account("image", records, expected=lane.expected, image=lane.reasons)
+    assert set(out.expected) == {"GHSA-1", "CVE-1"} and not out.leftovers and not out.closed
+    assert account("deps", records).leftovers == {"CVE-9": "no-direct-path"}  # the library id found in an image only is not the deps lane's
+    assert account("image", [npm], image={"GHSA-1": "image: not-predicted"}).leftovers == {"GHSA-1": "image: not-predicted"}
 
 
 def test_a_failed_scan_keeps_the_commit_and_gives_not_predicted_and_so_does_an_own_scan_run(git_repo):

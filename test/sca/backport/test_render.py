@@ -17,13 +17,11 @@ SHA = "a" * 40
 
 def document(**over):
     doc = {
-        "schema": 2, "repo": "example/repo", "line": "1.2", "base": {"ref": "release-1.2", "sha": "b" * 40}, "dev": {"ref": "development", "sha": "c" * 40},
+        "schema": 4, "lane": "deps", "repo": "example/repo", "line": "1.2", "base": {"ref": "release-1.2", "sha": "b" * 40}, "dev": {"ref": "development", "sha": "c" * 40},
         "triggers": ["fixable", "dev-commit"], "priority": "critical",
-        "need": {"base_sha": "b" * 40, "base_digests": {}, "fixable_ids": ["CVE-2020-1", "CVE-2020-2", "GHSA-x"], "candidates": [SHA], "policy": {}, "hash": "1" * 64, "tier_key": "2" * 64},
-        "stack": [f"{SHA}:part", "lodash@4.17.15>4.17.21", f"Dockerfile@sha256:{'3' * 64}"], "level": 0, "findings_source": "artifact:7",
-        "lanes": {"image": {"commits": [{"path": "Dockerfile", "stack": [f"Dockerfile@sha256:{'3' * 64}"], "commit": None}],
-                            "expected": [{"id": "CVE-2020-2", "stack": [f"Dockerfile@sha256:{'3' * 64}"]}]},
-                  "deps": {"picks": [{"sha": SHA, "patch_id": "p", "subject": "chore: bump deps | with a pipe", "status": "picked", "code": "picked: part", "files": ["package.json"],
+        "need": {"base_sha": "b" * 40, "fixable_ids": ["CVE-2020-1", "CVE-2020-2", "GHSA-x"], "candidates": [SHA], "policy": {}, "hash": "1" * 64},
+        "stack": [f"{SHA}:part", "lodash@4.17.15>4.17.21"], "findings_source": "artifact:7",
+        "lanes": {"deps": {"picks": [{"sha": SHA, "patch_id": "p", "subject": "chore: bump deps | with a pipe", "status": "picked", "code": "picked: part", "files": ["package.json"],
                                       "pick": "part", "closes": ["CVE-2020-1"], "commit": "d" * 40, "detail": []},
                                      {"sha": "e" * 40, "patch_id": "q", "subject": "bump other", "status": "picked", "code": "picked: full", "files": ["package.json"],
                                       "pick": "full", "closes": [], "commit": "f" * 40, "detail": []}],
@@ -33,10 +31,10 @@ def document(**over):
         "held": [{"sha": "e" * 40, "until": "2026-12-20"}], "lockfiles": [],
         "prediction": {"scanner": "trivy v0.76.2", "before_ids": ["CVE-2020-1", "GHSA-x"], "after_ids": []},
         "closure": [{"id": "CVE-2020-1", "crosscheck": "agree"}, {"id": "GHSA-x", "crosscheck": "trivy-open"}, {"id": "CVE-2020-5", "crosscheck": "n/a", "unpredicted": "unpredicted: rate-limit"}],
-        "resolution": [{"sha": "a" * 40, "seconds": 3.0, "lockfiles": 0, "failure": "unpredicted: rate-limit", "detail": "log\nHTTP status code 429", "reused": False, "used_for_scans": False}], "tier_transitions": [],
-        "ci": {"state": "green", "head_sha": "d" * 40, "base_state": "green"}, "codes": ["demoted: T2", "picked: part"],
-        "branch": {"name": "sca-backport/release-1.2", "action": "created", "prev_sha": None, "head_sha": "d" * 40},
-        "pr": {"number": None, "url": None, "action": "created", "label": "sca-backport:critical"}, "skipped_inputs": [], "dry_run": False, "planned_writes": [],
+        "resolution": [{"sha": "a" * 40, "seconds": 3.0, "lockfiles": 0, "failure": "unpredicted: rate-limit", "detail": "log\nHTTP status code 429", "reused": False, "used_for_scans": False}],
+        "ci": {"state": "red", "head_sha": "d" * 40, "base_state": "green", "failed": [{"name": "build", "step": "Test"}, {"name": "lint"}]}, "codes": ["picked: prerequisite", "picked: part"],
+        "branch": {"name": "sca-backport/deps/release-1.2", "action": "created", "prev_sha": None, "head_sha": "d" * 40},
+        "pr": {"number": None, "url": None, "action": "created", "label": "sca-backport:critical", "sibling": 8}, "skipped_inputs": [], "dry_run": False, "planned_writes": [],
     }
     return doc | over
 
@@ -53,7 +51,7 @@ def test_the_marker_is_the_last_line_and_round_trips_through_the_parser_and_the_
     doc = document()
     line = render.body(doc).rstrip().splitlines()[-1]
     marker = parse_marker(render.body(doc))
-    assert marker and (marker.hash, marker.tier_key, marker.level, marker.fixable_ids) == ("1" * 64, "2" * 64, 0, ["CVE-2020-1", "CVE-2020-2", "GHSA-x"])
+    assert marker and (marker.hash, marker.fixable_ids) == ("1" * 64, ["CVE-2020-1", "CVE-2020-2", "GHSA-x"])
     assert marker.held == [{"sha": "e" * 40, "until": "2026-12-20"}] and [x["id"] for x in marker.leftovers] == ["CVE-2020-3", "CVE-2020-4"]
     check("backport-marker", json.loads(line.removeprefix("<!-- sca-backport: ").removesuffix(" -->")))
 
@@ -84,29 +82,57 @@ def test_the_fix_tables_are_cut_too_when_they_alone_would_pass_the_limit():
 
 def test_a_body_whose_branch_is_not_rewritten_keeps_the_fixes_and_gets_new_leftovers_and_marker():
     old = render.body(document())
-    new = document(leftovers=[{"id": "CVE-9", "package": "p", "reason": "blocked"}], level=4, codes=["ci: red-final"])
+    new = document(leftovers=[{"id": "CVE-9", "package": "p", "reason": "blocked"}], codes=["line: human-commit"])
     body = render.patch(old, new, None)
     assert body.count("## Leftovers") == 1 and "| `CVE-9` | `p` | blocked |" in body and "CVE-2020-3" not in body
-    assert "### Dependencies" in body and "- Tier: 4 (stopped (ci: red-final))" in body
-    assert state.parse_marker(body).level == 4 and body.count("<!-- sca-backport:") == 1
-    kept = render.patch(old, new, parse_marker(old))  # blocked: the marker keeps hash, level, fixable_ids, base_sha, held
-    assert parse_marker(kept).level == 0 and parse_marker(kept).leftovers == [{"id": "CVE-9", "reason": "blocked"}]
+    assert "## Security fixes" in body and "lodash" in body and "- Level" not in body and body.count("<!-- sca-backport:") == 1
+    kept = render.patch(old, new, parse_marker(old))  # blocked: the marker keeps hash, fixable_ids, base_sha, held
+    assert parse_marker(kept).hash == "1" * 64 and parse_marker(kept).leftovers == [{"id": "CVE-9", "reason": "blocked"}]
 
 
-def test_the_summary_has_one_row_per_line():
-    text = render.summary([document(), document(line="1.3", triggers=[], codes=["skip: unchanged"], stack=[], lanes={"image": {"commits": [], "expected": []}, "deps": {"picks": [], "bumps": [], "closed": []}})])
+def image(**over):
+    """The document of the image lane of the same line."""
+    stack = f"Dockerfile@sha256:{'3' * 64}"
+    doc = document(lane="image", triggers=["fixable", "digest"], stack=[stack], held=[], prediction=None, closure=[], resolution=[], lockfiles=[],
+                   lanes={"image": {"commits": [{"path": "Dockerfile", "stack": [stack], "commit": None}], "expected": [{"id": "CVE-2020-2", "stack": [stack]}]}},
+                   branch={"name": "sca-backport/image/release-1.2", "action": "created", "prev_sha": None, "head_sha": "d" * 40},
+                   pr={"number": None, "url": None, "action": "created", "label": "sca-backport:critical", "sibling": 7},
+                   need={"base_sha": "b" * 40, "base_digests": {}, "fixable_ids": ["CVE-2020-2"], "policy": {}, "hash": "6" * 64})
+    return doc | over
+
+
+def test_the_image_lane_body_and_marker_have_no_held_list_and_name_the_sibling():
+    doc = image()
+    body = render.body(doc)
+    assert "- Lane: image" in body and "No image ids expected." not in body and "- Other PR: " in body
+    marker = parse_marker(body)
+    assert marker and marker.lane == "image" and marker.held == [] and "held" not in body.splitlines()[-1]
+    check("backport-marker", json.loads(body.rstrip().splitlines()[-1].removeprefix("<!-- sca-backport: ").removesuffix(" -->")))
+
+
+def test_the_sibling_line_is_relinked_without_touching_the_rest():
+    body = render.body(document())
+    assert "- Other PR: " in body and "#8" in body
+    moved = render.relink(body, "example/repo", 9)
+    assert "pull/9" in moved and "pull/8" not in moved and moved.replace("pull/9", "pull/8").replace("#9", "#8") == body
+    assert "pull/" not in render.relink(body, "example/repo", None).split("Other PR")[1].splitlines()[0]
+
+
+def test_the_summary_has_one_row_per_line_and_lane():
+    text = render.summary([document(), document(line="1.3", triggers=[], codes=["skip: unchanged"], stack=[], lanes={"deps": {"picks": [], "bumps": [], "closed": []}}), image()])
     rows = [r for r in text.splitlines() if r.startswith("| 1.")]
-    assert len(rows) == 2 and "fixable, dev-commit" in rows[0] and "skip: unchanged" in rows[1]
+    assert len(rows) == 3 and "| 1.2 | deps |" in rows[0] and "| 1.2 | image |" in rows[1] and "| 1.3 | deps |" in rows[2]
+    assert "fixable, dev-commit" in rows[0] and "fixable, digest" in rows[1] and "skip: unchanged" in rows[2]
 
 
 def test_the_summary_command_reads_backport_files_and_the_evaluate_entries_of_lines_that_ended_there(tmp_path, capsys):
     from sca.cli import main
 
     (tmp_path / "a").mkdir()
-    (tmp_path / "a" / "backport.json").write_text(json.dumps(document()))
+    (tmp_path / "a" / "backport.json").write_text(json.dumps(document()))  # one file per lane directory; this is the deps lane of 1.2
     (tmp_path / "evaluate.json").write_text(json.dumps({"repo": "example/repo", "lines": [
-        {"line": "1.2", "code": None, "effect": "run", "triggers": ["fixable"], "codes": []},
-        {"line": "1.3", "code": "skip: not-scheduled", "effect": "none", "triggers": [], "codes": ["skip: not-scheduled"]}]}))
+        {"line": "1.2", "lane": "deps", "code": None, "effect": "run", "triggers": ["fixable"], "codes": []},
+        {"line": "1.3", "lane": "image", "code": "skip: not-scheduled", "effect": "none", "triggers": [], "codes": ["skip: not-scheduled"]}]}))
     assert main(["backport", "summary", str(tmp_path)]) == 0
     rows = [r for r in capsys.readouterr().out.splitlines() if r.startswith("| 1.")]
     assert len(rows) == 2 and "created / created" in rows[0] and "skip: not-scheduled" in rows[1]
@@ -152,6 +178,10 @@ TAMPER = [
     ("held date 2", lambda m: m["held"].append({"sha": "a" * 40, "until": "2026-13-40"})),
     ("source", lambda m: m.update(findings_source="elsewhere")),
     ("extra key", lambda m: m.update(extra=1)),
+    ("old version", lambda m: m.update(v=3)),
+    ("level", lambda m: m.update(level="full")),
+    ("unknown lane", lambda m: m.update(lane="both")),
+    ("key parts", lambda m: m.update(key_parts={"base_sha": "a" * 64})),
     ("extra leftover key", lambda m: m["leftovers"].append({"id": "CVE-1", "reason": "no-fix", "x": 1})),
     ("too many leftovers", lambda m: m.update(leftovers=[{"id": f"CVE-{i}", "reason": "no-fix"} for i in range(21)])),
 ]
@@ -182,3 +212,16 @@ def test_the_cap_includes_the_marker_and_a_body_with_no_room_fails():
     big = document(need={**document()["need"], "fixable_ids": ids * 2})
     with pytest.raises(ValueError):
         render.body(big)
+
+
+def test_a_bump_links_only_the_ids_the_closure_closed_and_the_others_stay_leftovers_with_where():
+    from sca.backport import result
+    from sca.backport.account import Accounting
+    from sca.backport.bumps import Bump, Bumps
+
+    bump = Bump("lodash", "npm", "4.17.15", "4.17.21", ["CVE-1", "CVE-2"], new_sha="b" * 40)
+    acct = Accounting({"CVE-1": ("lodash@4.17.15>4.17.21",)}, {}, {"CVE-2": "partial: still-resolved"}, where={"CVE-2": [{"path": "b/package-lock.json", "module": "b", "version": "4.17.15"}]})
+    lane = result.deps_lane(None, None, Bumps([bump]), acct)
+    assert lane["bumps"][0]["closes"] == ["CVE-1"]
+    left = result.leftovers(acct, [])
+    assert left == [{"id": "CVE-2", "package": "", "reason": "partial: still-resolved", "where": [{"path": "b/package-lock.json", "module": "b", "version": "4.17.15"}]}]

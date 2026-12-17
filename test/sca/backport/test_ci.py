@@ -1,12 +1,9 @@
-"""CI state (N.8) and the CI-driven triggers of the evaluation."""
-
-from datetime import timedelta
+"""The CI record (N.8, RD18): the state of the PR head and of Base with the failed checks, recorded and never acted on."""
 
 import pytest
 from worlds import BOT, NOW, REPO, TODAY, World
 
 from sca.backport import ci
-from sca.backport.evaluate import RUN
 from sca.backport.ghapi import GitHub
 
 ON_DAY = f'schedule = "{TODAY}"'
@@ -16,8 +13,12 @@ def run(status="completed", conclusion="success", name="build"):
     return {"name": name, "status": status, "conclusion": conclusion}
 
 
-def state(world, sha, names=("build",), hours=1):
-    return ci.read(GitHub("t", world.fake), REPO, set(names), sha, NOW, timedelta(hours=hours)).state
+def record(world, sha, names=("build",)):
+    return ci.read(GitHub("t", world.fake), REPO, set(names), sha)
+
+
+def state(world, sha, names=("build",)):
+    return record(world, sha, names).state
 
 
 @pytest.mark.parametrize(("runs", "expected"), [
@@ -35,7 +36,7 @@ def test_check_run_states(runs, expected):
     w = World()
     sha = w.fake.add_commit("head", [w.root], date=NOW.isoformat())
     w.fake.check_runs[sha] = runs
-    assert state(w, sha, hours=48) == expected
+    assert state(w, sha) == expected
 
 
 def test_a_red_check_wins_over_a_pending_one():
@@ -49,14 +50,19 @@ def test_commit_statuses_count_for_required_contexts(status, expected):
     w = World()
     sha = w.fake.add_commit("head", [w.root], date=NOW.isoformat())
     w.fake.statuses[sha] = [{"context": "ci/x", "state": status}, {"context": "ci/x", "state": "failure"}]  # newest first
-    assert state(w, sha, names=("ci/x",), hours=48) == expected
+    assert state(w, sha, names=("ci/x",)) == expected
 
 
-def test_pending_longer_than_the_limit_is_stale_and_no_required_check_is_green():
+def test_with_no_required_check_every_check_run_and_status_on_the_head_counts():
     w = World()
-    old = w.fake.add_commit("old", [w.root], date=(NOW - timedelta(hours=30)).isoformat())
-    assert state(w, old, hours=24) == "stale" and state(w, old, hours=48) == "pending"
-    assert state(w, old, names=()) == "green"
+    sha = w.fake.add_commit("head", [w.root])
+    assert state(w, sha, names=()) == "green"  # nothing reported at all
+    w.fake.check_runs[sha] = [run(name="build"), run(name="lint", conclusion="failure")]
+    assert state(w, sha, names=()) == "red" and state(w, sha, names=("build",)) == "green"
+    w.fake.check_runs[sha] = [run(name="build"), run(name="lint", status="in_progress", conclusion=None)]
+    assert state(w, sha, names=()) == "pending"
+    w.fake.check_runs[sha] = [run(name="build"), run(name="lint")]
+    assert state(w, sha, names=()) == "green"
 
 
 def test_required_checks_are_the_union_of_rulesets_and_classic_protection():
@@ -78,31 +84,46 @@ def open_pr_world(head_runs, base_runs=(), **marker):
     return w
 
 
-def test_a_red_head_triggers_ci_red_even_off_schedule():
+def test_a_red_head_is_recorded_and_triggers_nothing():
     w = open_pr_world([run(conclusion="failure")], [run()])
-    result = w.run('schedule = "' + ("tue" if TODAY != "tue" else "wed") + '"')["1.2"]
-    assert (result.effect, result.triggers, result.ci["state"], result.ci["base_state"]) == (RUN, ["ci-red"], "red", "green")
+    result = w.run(ON_DAY)["1.2"]
+    assert (result.triggers, result.codes) == ([], ["skip: no-trigger"])
+    assert result.ci == {"state": "red", "head_sha": w.fake.refs["heads/sca-backport/deps/release-1.2"], "base_state": "green", "failed": [{"name": "build"}]}
 
 
-@pytest.mark.parametrize(("marker", "why"), [
-    ({"level": 4}, "tier 4"),
-    ({"tier_key": "e" * 64}, "the tier_key changed: the change wins over the red"),
-])
-def test_ci_red_is_ignored(marker, why):
-    w = open_pr_world([run(conclusion="failure")], [run()], **marker)
-    assert "ci-red" not in w.run(ON_DAY)["1.2"].triggers, why
+def test_a_red_head_does_not_make_a_trigger_off_schedule_or_with_a_changed_key():
+    w = open_pr_world([run(conclusion="failure")], [run()])
+    off = "tue" if TODAY != "tue" else "wed"
+    assert w.run(f'schedule = "{off}"')["1.2"].triggers == []
+    w.dev_commit()  # a new candidate: the need changes, the red alone never did
+    assert w.run(ON_DAY)["1.2"].triggers == ["dev-commit"]
 
 
-def test_a_red_base_is_not_a_ci_red_trigger():
+def test_a_red_base_is_recorded_too():
     w = open_pr_world([run(conclusion="failure")], [run(conclusion="failure")])
     result = w.run(ON_DAY)["1.2"]
-    assert result.triggers == [] and result.codes == ["line: base-red", "skip: no-trigger"]
+    assert result.triggers == [] and result.codes == ["skip: no-trigger"] and (result.ci["state"], result.ci["base_state"]) == ("red", "red")
 
 
-def test_a_human_commit_blocks_ci_red():
+def test_the_failed_checks_are_named_with_the_first_failed_step_of_a_github_actions_job():
+    w = World()
+    sha = w.fake.add_commit("head", [w.root])
+    actions = {"slug": "github-actions"}
+    w.fake.check_runs[sha] = [
+        {**run(name="build", conclusion="failure"), "id": 7, "app": actions},
+        {**run(name="gone", conclusion="failure"), "id": 8, "app": actions},  # the jobs API has no such job: no step, no error
+        {**run(name="gate", conclusion="failure"), "id": 9, "app": {"slug": "other"}},  # not an Actions job: the API is not asked
+        run(name="lint")]
+    w.fake.jobs[7] = {"steps": [{"name": "Set up", "conclusion": "success"}, {"name": "Test", "conclusion": "failure"}, {"name": "Later", "conclusion": "failure"}]}
+    w.fake.jobs[9] = {"steps": [{"name": "Not asked", "conclusion": "failure"}]}
+    got = record(w, sha, names=("build", "gone", "gate", "lint"))
+    assert got.state == "red" and got.failed == ({"name": "build", "step": "Test"}, {"name": "gate"}, {"name": "gone"})
+
+
+def test_a_human_commit_is_recorded_as_a_code_and_the_trigger_list_stays_empty():
     w = open_pr_world([run(conclusion="failure")], [run()])
-    human = w.fake.add_commit("fix by hand", [w.fake.refs["heads/sca-backport/release-1.2"]], author="alice")
-    w.fake.refs["heads/sca-backport/release-1.2"] = human
+    human = w.fake.add_commit("fix by hand", [w.fake.refs["heads/sca-backport/deps/release-1.2"]], author="alice")
+    w.fake.refs["heads/sca-backport/deps/release-1.2"] = human
     result = w.run(ON_DAY)["1.2"]
     assert result.triggers == [] and result.codes == ["line: human-commit", "skip: no-trigger"]
 
@@ -114,20 +135,13 @@ def test_a_human_commit_blocks_ci_red():
 ])
 def test_only_the_apps_own_commits_with_a_trailer_are_the_fixers(author, message):
     w = open_pr_world([run(conclusion="failure")], [run()])
-    other = w.fake.add_commit(message, [w.fake.refs["heads/sca-backport/release-1.2"]], author=author)
-    w.fake.refs["heads/sca-backport/release-1.2"] = other
+    other = w.fake.add_commit(message, [w.fake.refs["heads/sca-backport/deps/release-1.2"]], author=author)
+    w.fake.refs["heads/sca-backport/deps/release-1.2"] = other
     result = w.run(ON_DAY)["1.2"]
-    assert result.triggers == [] and "line: human-commit" in result.codes
+    assert "line: human-commit" in result.codes
 
 
 def test_the_fixers_own_commits_are_not_a_human_commit_and_the_slug_is_required():
     w = open_pr_world([run(conclusion="failure")], [run()])
-    result = w.run(ON_DAY)["1.2"]
-    assert result.triggers == ["ci-red"] and "line: human-commit" not in result.codes
-    assert w.run(ON_DAY, app_slug=None)["1.2"].triggers == []  # no App identity: nothing is the fixer's own
-
-
-def test_pending_too_long_adds_ci_stale_without_a_trigger():
-    w = open_pr_world([run(status="in_progress", conclusion=None)], [run()])
-    result = w.run(ON_DAY, ci_stale=timedelta(minutes=30))["1.2"]
-    assert result.codes == ["ci: stale", "skip: no-trigger"] and result.ci["state"] == "stale"
+    assert "line: human-commit" not in w.run(ON_DAY)["1.2"].codes
+    assert "line: human-commit" in w.run(ON_DAY, app_slug=None)["1.2"].codes  # no App identity: nothing is the fixer's own

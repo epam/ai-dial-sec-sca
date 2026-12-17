@@ -1,4 +1,4 @@
-"""``backport.json`` (RK3, schema 2): the result of one line, built from what the lanes did. Validated by the tests against
+"""``backport.json`` (RK3, schema 4): the result of one lane of a line, built from what the lane did. Validated by the tests against
 ``schema/backport.schema.json`` (the engine's contract files)."""
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from .gitrepo import Git, patch_id
 from .image import DOCKERFILE, Lane
 from .picks import Stack
 
-SCHEMA = 2
+SCHEMA = 4
 SOLVERS = {"npm": "npm ci --dry-run", "poetry": "poetry check --lock", "uv": "uv lock --check"}
 SKIPPED = ("skip: conflict", "skip: lock")  # the codes the optional assist would work on (12)
 HUNKS = 50
@@ -26,9 +26,9 @@ def status(code: str) -> str:
 
 def deps_lane(g: Git | None, stack: Stack | None, bumps: Bumps, acct: Accounting) -> dict:
     picks = [{"sha": p.sha, "patch_id": patch_id(g, f"{p.sha}^1", p.sha) if g else None, "subject": p.subject, "status": status(p.code), "code": p.code,
-              "files": p.files, "pick": p.code.split(": ")[1] if p.new_sha else None, "closes": p.closes if p.new_sha else [], "commit": p.new_sha,
-              "detail": [str(d) for d in p.detail]} for p in (stack.picks if stack else ())]
-    made = [{"package": b.pkg, "from": b.old, "to": b.new, "ecosystem": b.eco, "closes": b.ids if b.new_sha else [], "code": b.code or b.leftover or None,
+              "files": p.files, "pick": p.how if p.new_sha else None, "closes": p.closes if p.new_sha else [], "commit": p.new_sha,
+              "detail": [str(d) for d in p.detail], "retry_trials": p.retry_trials} for p in (stack.picks if stack else ())]
+    made = [{"package": b.pkg, "from": b.old, "to": b.new, "ecosystem": b.eco, "closes": [i for i in b.ids if i in acct.closed] if b.new_sha else [], "code": b.code or b.leftover or None,
              "commit": b.new_sha} for b in bumps.bumps]
     return {"picks": picks, "bumps": made, "closed": [{"id": i, "stack": list(s)} for i, s in sorted(acct.closed.items())]}
 
@@ -45,7 +45,7 @@ def leftovers(acct: Accounting, records: Collection[Record]) -> list[dict]:
     out = []
     for i in ordered(acct.leftovers):
         note = "; ".join(x for x in (f"until {acct.until[i]}" if i in acct.until else "", acct.details.get(i, "")) if x)
-        out.append({"id": i, "package": pkg.get(i, ""), "reason": acct.leftovers[i], **({"note": note} if note else {})})
+        out.append({"id": i, "package": pkg.get(i, ""), "reason": acct.leftovers[i], **({"note": note} if note else {}), **({"where": acct.where[i]} if i in acct.where else {})})
     return out
 
 
@@ -60,7 +60,7 @@ def lockfiles(stack: Stack | None, bumps: Bumps) -> list[dict]:
     if not stack:
         return []
     redone = {x for p in stack.picks if p.new_sha for x in p.locks} | {f for b in bumps.bumps if b.new_sha for f in b.files if is_lock(f)}
-    return [{"path": x["path"], "regenerated": x["path"] in redone, "solver": {"command": SOLVERS.get(x["format"], x["format"]), "ok": x["path"] not in stack.demote},
+    return [{"path": x["path"], "regenerated": x["path"] in redone, "solver": {"command": SOLVERS.get(x["format"], x["format"]), "ok": x["path"] not in stack.unsolved},
              "entries_without_integrity": x["entries_without_integrity"]} for x in stack.lockfiles]
 
 
@@ -79,13 +79,13 @@ def skipped_inputs(g: Git, stack: Stack | None, bumps: Bumps, base: str, dev: st
     return out
 
 
-def document(*, repo: str, line: str, dev_branch: str, base: str, dev: str, triggers: Sequence[str], priority: str, need: Mapping, level: int,
-             source: str, stack: Sequence[str], lanes: Mapping, acct_leftovers: Sequence[dict], held: Sequence[dict], lockfiles: Sequence[dict],
-             prediction: Mapping, ci: Mapping | None, codes: Collection[str], branch: Mapping, pr: Mapping, skipped: Sequence[dict],
-             dry_run: bool, writes: Sequence[dict], closure: Sequence[dict] = (), resolution: Sequence[dict] = (), transitions: Sequence[dict] = ()) -> dict:
-    return {"schema": SCHEMA, "repo": repo, "line": line, "base": {"ref": f"release-{line}", "sha": base}, "dev": {"ref": dev_branch, "sha": dev},
-            "triggers": list(triggers), "priority": priority, "need": dict(need), "stack": list(stack), "level": level, "findings_source": source,
-            "lanes": dict(lanes), "leftovers": list(acct_leftovers), "held": list(held), "lockfiles": list(lockfiles), "prediction": dict(prediction),
-            "closure": list(closure), "resolution": list(resolution), "tier_transitions": list(transitions),
-            "ci": dict(ci or {"state": None, "head_sha": None, "base_state": None}), "codes": sorted(set(codes)), "branch": dict(branch), "pr": dict(pr),
+def document(*, lane: str, repo: str, line: str, dev_branch: str, base: str, dev: str, triggers: Sequence[str], priority: str, need: Mapping,
+             source: str, stack: Sequence[str], lane_doc: Mapping, acct_leftovers: Sequence[dict], ci: Mapping | None, codes: Collection[str],
+             branch: Mapping, pr: Mapping, skipped: Sequence[dict], dry_run: bool, writes: Sequence[dict],
+             deps: Mapping | None = None) -> dict:
+    """``deps``: the fields of the deps lane only (``held``, ``lockfiles``, ``prediction``, ``closure``, ``resolution``); absent for the image lane."""
+    return {"schema": SCHEMA, "repo": repo, "line": line, "lane": lane, "base": {"ref": f"release-{line}", "sha": base}, "dev": {"ref": dev_branch, "sha": dev},
+            "triggers": list(triggers), "priority": priority, "need": dict(need), "stack": list(stack),
+            "findings_source": source, "lanes": {lane: dict(lane_doc)}, "leftovers": list(acct_leftovers), **(deps or {}),
+            "ci": dict(ci or {"state": None, "head_sha": None, "base_state": None, "failed": []}), "codes": sorted(set(codes)), "branch": dict(branch), "pr": dict(pr),
             "skipped_inputs": list(skipped), "dry_run": dry_run, "planned_writes": list(writes)}

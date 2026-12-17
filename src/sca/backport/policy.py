@@ -14,6 +14,7 @@ PATH = ".github/sca-backport.toml"
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DEFAULT_REGISTRIES = ("files.pythonhosted.org", "pypi.org", "registry.npmjs.org")  # sorted: the hashed form
 TOOLCHAIN = ("node", "python", "java")
+LANES = ("deps", "image")
 LINE = re.compile(r"[0-9]+\.[0-9]+")
 HOST = re.compile(r"(?:[a-z0-9-]+\.)+[a-z0-9-]+")
 
@@ -40,8 +41,7 @@ class Policy:
     lines: Mapping[str, LinePolicy] = field(default_factory=dict)
 
     def hashed(self, line: str) -> dict[str, Any]:
-        """The part of the policy that feeds the need hash of ``line``: the repo-level
-        fields and the entry of that line (other lines' entries are not hashed)."""
+        """The part of the policy that feeds the need hash of a lane of ``line``: the repo-level fields and the entry of that line (other lines' entries are not hashed)."""
         entry = self.lines.get(line, LinePolicy())
         return {
             "enabled": self.enabled,

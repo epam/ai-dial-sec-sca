@@ -1,40 +1,34 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "SCA backport.json",
-  "description": "The result of one backport line (schema 2): what `sca backport run` writes next to stack.bundle and pr-body.md (RK3 of the backport architecture).",
+  "description": "The result of one lane of a backport line (schema 4): what `sca backport run` writes into the directory of the lane (`deps/`, `image/`) next to stack.bundle and pr-body.md (RK3 of the backport architecture). Fields of the other lane are absent.",
   "type": "object",
   "required": [
     "schema",
     "repo",
     "line",
+    "lane",
     "base",
     "dev",
     "triggers",
     "priority",
     "need",
     "stack",
-    "level",
     "findings_source",
-    "lanes",
     "leftovers",
-    "held",
-    "lockfiles",
-    "prediction",
-    "closure",
-    "resolution",
-    "tier_transitions",
     "ci",
     "codes",
     "branch",
     "pr",
     "skipped_inputs",
     "dry_run",
-    "planned_writes"
+    "planned_writes",
+    "lanes"
   ],
   "additionalProperties": false,
   "properties": {
     "schema": {
-      "const": 2
+      "const": 4
     },
     "repo": {
       "type": "string"
@@ -42,6 +36,12 @@
     "line": {
       "type": "string",
       "pattern": "^[0-9]+\\.[0-9]+$(?!\\n)"
+    },
+    "lane": {
+      "enum": [
+        "deps",
+        "image"
+      ]
     },
     "base": {
       "type": "object",
@@ -84,7 +84,6 @@
           "digest",
           "hold-expired",
           "base-moved",
-          "ci-red",
           "on-demand"
         ]
       }
@@ -99,8 +98,7 @@
       "type": "object",
       "required": [
         "fixable_ids",
-        "hash",
-        "tier_key"
+        "hash"
       ],
       "properties": {
         "base_sha": {
@@ -130,23 +128,6 @@
         "hash": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$(?!\\n)"
-        },
-        "tier_key": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$(?!\\n)"
-        },
-        "tier_parts": {
-          "type": "object",
-          "propertyNames": {
-            "enum": [
-              "base_sha",
-              "base_digests",
-              "fixable_ids"
-            ]
-          },
-          "additionalProperties": {
-            "type": "string"
-          }
         }
       },
       "additionalProperties": false
@@ -157,24 +138,14 @@
         "type": "string"
       }
     },
-    "level": {
-      "enum": [
-        0,
-        2,
-        3,
-        4
-      ]
-    },
     "findings_source": {
       "type": "string",
       "pattern": "^(artifact(:[0-9]+)?|own-scan)$(?!\\n)"
     },
     "lanes": {
       "type": "object",
-      "required": [
-        "image",
-        "deps"
-      ],
+      "required": [],
+      "maxProperties": 1,
       "properties": {
         "image": {
           "type": "object",
@@ -298,6 +269,10 @@
                       null
                     ]
                   },
+                  "retry_trials": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
                   "closes": {
                     "type": "array",
                     "items": {
@@ -398,7 +373,8 @@
           "additionalProperties": false
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "minProperties": 1
     },
     "leftovers": {
       "type": "array",
@@ -428,6 +404,7 @@
               "hold: new-source",
               "hold: unsupported-lock",
               "hold: pm-config",
+              "hold: removes-dependency",
               "skip: lock",
               "skip: conflict",
               "revert: solver",
@@ -445,7 +422,7 @@
               "image: no-dockerfile",
               "image: private-registry",
               "image: not-predicted",
-              "dropped-by-demotion",
+              "partial: still-resolved",
               "unpredicted: gradle-resolution",
               "unpredicted: lock-unparsable",
               "unpredicted: no-version",
@@ -457,6 +434,29 @@
           },
           "note": {
             "type": "string"
+          },
+          "where": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "path",
+                "module",
+                "version"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "module": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "additionalProperties": false
@@ -633,72 +633,13 @@
         }
       }
     },
-    "tier_transitions": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": [
-          "from",
-          "to",
-          "cause",
-          "ci",
-          "key_parts"
-        ],
-        "additionalProperties": false,
-        "properties": {
-          "from": {
-            "enum": [
-              0,
-              2,
-              3,
-              4
-            ]
-          },
-          "to": {
-            "enum": [
-              0,
-              2,
-              3,
-              4
-            ]
-          },
-          "cause": {
-            "enum": [
-              "key-changed",
-              "on-demand",
-              "ci-red",
-              "solver"
-            ]
-          },
-          "ci": {
-            "enum": [
-              null,
-              "green",
-              "red",
-              "pending",
-              "stale"
-            ]
-          },
-          "key_parts": {
-            "type": "array",
-            "items": {
-              "enum": [
-                "base_sha",
-                "base_digests",
-                "fixable_ids",
-                "unknown"
-              ]
-            }
-          }
-        }
-      }
-    },
     "ci": {
       "type": "object",
       "required": [
         "state",
         "head_sha",
-        "base_state"
+        "base_state",
+        "failed"
       ],
       "properties": {
         "state": {
@@ -706,7 +647,6 @@
             "green",
             "red",
             "pending",
-            "stale",
             null
           ]
         },
@@ -721,9 +661,26 @@
             "green",
             "red",
             "pending",
-            "stale",
             null
           ]
+        },
+        "failed": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "step": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
         }
       },
       "additionalProperties": false
@@ -744,6 +701,7 @@
               "hold: new-source",
               "hold: unsupported-lock",
               "hold: pm-config",
+              "hold: removes-dependency",
               "skip: lock",
               "skip: conflict",
               "revert: solver",
@@ -761,7 +719,7 @@
               "image: no-dockerfile",
               "image: private-registry",
               "image: not-predicted",
-              "dropped-by-demotion",
+              "partial: still-resolved",
               "unpredicted: gradle-resolution",
               "unpredicted: lock-unparsable",
               "unpredicted: no-version",
@@ -771,13 +729,10 @@
               "unpredicted: time-budget",
               "picked: full",
               "picked: part",
+              "picked: prerequisite",
               "skip: already-present",
               "skip: empty",
-              "demoted: T2",
-              "demoted: T3",
-              "ci: stale",
-              "ci: red-final",
-              "line: base-red",
+              "skip: no-closure",
               "line: base-moved",
               "line: no-branch",
               "line: outside-window",
@@ -790,6 +745,7 @@
               "line: verify-failed",
               "pr: closed",
               "pr: marker-lost",
+              "pr: sibling-refresh-failed",
               "pr: stale",
               "skip: no-trigger",
               "skip: not-scheduled",
@@ -876,6 +832,12 @@
             "string",
             "null"
           ]
+        },
+        "sibling": {
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "additionalProperties": false
@@ -949,5 +911,49 @@
     "error": {
       "type": "string"
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "lane": {
+            "const": "deps"
+          }
+        },
+        "required": [
+          "lane"
+        ]
+      },
+      "then": {
+        "required": [
+          "held",
+          "lockfiles",
+          "prediction",
+          "closure",
+          "resolution"
+        ],
+        "properties": {
+          "lanes": {
+            "required": [
+              "deps"
+            ]
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "lanes": {
+            "required": [
+              "image"
+            ]
+          },
+          "held": false,
+          "lockfiles": false,
+          "prediction": false,
+          "closure": false,
+          "resolution": false
+        }
+      }
+    }
+  ]
 }

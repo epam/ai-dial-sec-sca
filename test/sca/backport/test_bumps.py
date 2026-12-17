@@ -84,6 +84,21 @@ def test_the_target_is_the_highest_engine_target_or_the_shared_rule_on_the_recor
     assert bumps.target([rec("a", upgrades=(("1.0.0", None, "version_unparsable"),))]) == (None, "version-unparsable")
 
 
+def test_a_gradle_target_keeps_the_version_family_of_the_installed_version():
+    guava = "com.google.guava:guava"
+    jre = ("33.4.8-jre",)
+    only_android = rec("a", guava, "33.7.2-android", jre, upgrades=(("33.4.8-jre", "33.7.2-android", None),))
+    assert bumps.target([only_android], java=True) == (None, "no-fix")  # the engine's target is another family, no fixed version of the family
+    assert bumps.target([only_android]) == ("33.7.2-android", "")  # not a Gradle package: the engine target stands
+    both = rec("b", guava, "33.7.2-android, 33.7.2-jre", jre, upgrades=(("33.4.8-jre", "33.7.2-android", None),))
+    assert bumps.target([both], java=True) == ("33.7.2-jre", "")
+    assert bumps.target([rec("c", guava, "33.7.2-android, 33.7.2-jre", jre)], java=True) == ("33.7.2-jre", "")  # own scan: no upgrades
+    assert bumps.target([rec("d", guava, "33.7.2-jre", jre, upgrades=(("33.4.8-jre", "33.7.2-jre", None),))], java=True) == ("33.7.2-jre", "")
+    assert bumps.target([rec("e", guava, "34.0-jre", jre)], java=True) == (None, "major-only")  # the family is there, in another major
+    plain = rec("f", "org.x:plain", "1.2.1, 1.2.1-android", ("1.2.0",))
+    assert bumps.target([plain], java=True) == ("1.2.1", "")  # a plain release stays plain
+
+
 PACKAGE = '{\n  "name": "app",\n  "dependencies": {\n    "lodash": "~1.0.0",\n    "ms": "^2.1.3",\n    "react": "^17.0.0"\n  }\n}\n'
 ALL = {
     "package.json": PACKAGE, "requirements.txt": "six==1.0\n", "pyproject.toml": '[tool.poetry.dependencies]\npython = "^3.9"\nurllib3 = "~1.0.0"\n',
@@ -274,3 +289,41 @@ def test_a_registry_that_cannot_tell_which_versions_exist_leaves_the_target_stan
     line = Line(git_repo, {"package.json": PACKAGE})
     _, _, out = bump(line, [rec("CVE-1")], Broken(NOW))
     assert [(b.pkg, b.new, b.code) for b in out.bumps] == [("lodash", "1.2.0", "")]
+
+
+def test_a_dependency_substitution_source_is_no_declaration_of_the_version():
+    build = """dependencies {
+    implementation 'com.google.guava:guava:32.1.3-jre'
+    constraints {
+        implementation 'com.google.guava:guava:32.1.3-jre'
+    }
+}
+configurations.all {
+    resolutionStrategy.dependencySubstitution {
+        substitute module("com.google.guava:guava:31.0.1-jre") using module("com.google.guava:guava:32.1.3-jre")
+        substitute(module('org.old:thing:1.0')) using module('org.new:thing:2.0')
+    }
+}
+"""
+    assert bumps.java_version({"build.gradle": build}, norm("com.google.guava:guava")) == "32.1.3-jre"
+    assert bumps.java_version({"build.gradle": build}, norm("org.old:thing")) is None
+    assert bumps.java_version({"build.gradle": build}, norm("org.new:thing")) == "2.0"
+
+
+@pytest.mark.parametrize(("version", "expected"), [
+    ("1.2.3", ""), ("4.1.136.Final", ""), ("5.3.1.RELEASE", ""), ("2.0.0-M1", ""), ("2.0.0-RC2", ""), ("2.0.0-alpha", ""), ("2.0.0-beta3", ""), ("2.0.0-CR1", ""),
+    ("2.0.0-SNAPSHOT", ""), ("2.0.0.GA", ""), ("33.4.8-jre", "jre"), ("32.0-android", "android"), ("12.10.2.jre8", "jre8"), ("12.10.2.jre11", "jre11"),
+])
+def test_the_version_family_names_the_flavour_and_release_qualifiers_have_none(version, expected):
+    assert bumps.family(version) == expected
+
+
+def test_the_family_filter_accepts_a_later_release_of_the_same_family_only():
+    final = rec("n", "io.netty:netty-codec", "4.1.108.Final, 4.1.108", ("4.1.100.Final",))
+    assert bumps.target([final], java=True)[0] in ("4.1.108.Final", "4.1.108")  # .Final and plain are one family
+    milestone = rec("n", "org.example:lib", "2.0.1", ("2.0.0-M1",))
+    assert bumps.target([milestone], java=True)[0] == "2.0.1"  # from a milestone to a plain release
+    mssql = rec("m", "x:y", "1.0.2-jre8, 1.0.2-jre11", ("1.0.1-jre11",))
+    assert bumps.target([mssql], java=True)[0] == "1.0.2-jre11"
+    only_jre8 = rec("m", "x:y", "1.0.2-jre8", ("1.0.1-jre11",))
+    assert bumps.target([only_jre8], java=True)[0] is None

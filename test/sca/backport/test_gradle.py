@@ -179,3 +179,23 @@ def test_a_block_ends_at_its_closing_brace():
 
 def test_a_version_with_a_property_and_a_suffix_is_read():
     assert declared({"build.gradle": 'dependencies { implementation "g:a:${v}-jre" }\nforce "g:b:${x.y}"\n', "gradle.properties": "v=1.0\n"}).versions == {"g:a": {"1.0-jre"}, "g:b": {"${x.y}"}}
+
+
+MODULES = {"a/build.gradle": "dependencies {\n    implementation 'g:x:1.0'\n}\n", "b/build.gradle": "dependencies {\n    implementation 'g:x:1.0'\n}\n"}
+
+
+def test_a_removal_is_judged_per_build_file_so_that_another_module_keeping_the_declaration_does_not_hide_it(registry):
+    after = {**MODULES, "a/build.gradle": "dependencies {\n}\n"}
+    assert diff(MODULES, after, Poms(registry), MODULES).removed == ["g:x"]  # still declared in b/build.gradle
+    assert diff(MODULES, after, Poms(registry), {"a/build.gradle": "dependencies {\n}\n"}).removed == []  # not declared by that file at Base
+
+
+CATALOG = {"gradle/libs.versions.toml": '[versions]\nfoo = "1.0"\n[libraries]\nfoo = { module = "g:foo", version.ref = "foo" }\nbar = { module = "g:bar", version = "2.0" }\n'
+           '[bundles]\nboth = ["bar"]\n[plugins]\nlint = { id = "g.lint", version = "3.0" }\n',
+           "build.gradle": "plugins { alias(libs.plugins.lint) }\ndependencies {\n    implementation(libs.foo)\n    implementation(libs.bundles.both)\n}\n"}
+
+
+@pytest.mark.parametrize(("usage", "gone"), [("    implementation(libs.foo)\n", ["g:foo"]), ("    implementation(libs.bundles.both)\n", ["g:bar"]), ("plugins { alias(libs.plugins.lint) }\n", ["plugin:g.lint"])])
+def test_a_catalog_alias_dropped_from_a_build_file_is_a_removal_while_the_catalog_keeps_the_entry(registry, usage, gone):
+    after = {**CATALOG, "build.gradle": CATALOG["build.gradle"].replace(usage, "")}
+    assert diff(CATALOG, after, Poms(registry), CATALOG).removed == gone  # the entry stays in the catalog, its use in the build file goes

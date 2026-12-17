@@ -16,6 +16,7 @@ from test_picks import Line
 from worlds import NOW
 
 from sca.backport import picks
+from sca.backport.findings import Record
 from sca.backport.gitrepo import Git
 from sca.backport.gradle import Poms
 from sca.backport.locks.parse import parse
@@ -116,7 +117,8 @@ def project(git_repo, tmp_path, case):
 
 
 def run(line, case):
-    return picks.run(Git(line.repo.path), "release", "main", Poms(FakeRegistry(NOW)), locks=case.locks())
+    records = [Record("CVE-1", "ms" if case.name == "npm" else "six", "lang", "HIGH", False, True, "0")]  # every change of the dependency closes an id (G13)
+    return picks.run(Git(line.repo.path), "release", "main", Poms(FakeRegistry(NOW)), records, locks=case.locks())
 
 
 def test_a_real_lock_is_consistent_and_regeneration_keeps_its_entries(git_repo, tmp_path, case):
@@ -136,7 +138,7 @@ def test_a_conflicting_lock_keeps_the_base_side_and_is_regenerated_to_a_consiste
     dev = line.dev("bump", {case.manifest_name: case.manifest(new), case.lock: case.edit(lock, mark="0.1.2")})
     stack = run(line, case)
     assert [(p.sha, p.code, p.locks) for p in stack.picks] == [(dev, "picked: full", [case.lock])]
-    assert stack.demote == {} and case.locks().check(line.repo.path, case.lock) is None
+    assert stack.unsolved == {} and case.locks().check(line.repo.path, case.lock) is None
     text = (line.repo.path / case.lock).read_text("utf-8")
     assert "<<<<" not in text and "0.1.2" not in text  # the Dev side of the conflict did not survive
 
@@ -146,7 +148,7 @@ def test_an_unsolvable_lock_only_pick_is_reverted_by_the_solver_check(git_repo, 
     bad = line.dev("lock only, version too old", {case.lock: case.edit(lock, version="1.0.0")})
     stack = run(line, case)
     assert [(p.sha, p.code) for p in stack.picks] == [(bad, "revert: solver")]
-    assert stack.demote == {} and stack.head == stack.base
+    assert stack.unsolved == {} and stack.head == stack.base
 
 
 def test_an_unsolvable_mixed_pick_has_no_lock_only_pick_to_revert_and_demotes(git_repo, tmp_path, case):
@@ -154,4 +156,4 @@ def test_an_unsolvable_mixed_pick_has_no_lock_only_pick_to_revert_and_demotes(gi
     mixed = line.dev("manifest without its lock", {case.manifest_name: case.manifest(UNSOLVABLE.get(case.name, ranges(case)[1]))})
     stack = run(line, case)
     assert [(p.sha, p.code) for p in stack.picks] == [(mixed, "picked: full")]
-    assert list(stack.demote) == [case.lock]
+    assert list(stack.unsolved) == [case.lock]
