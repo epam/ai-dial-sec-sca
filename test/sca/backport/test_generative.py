@@ -3,6 +3,7 @@ reverts, merges, hotfixes on the release line, held versions, majors) driven thr
 a regular test; ``SCA_GEN_SEEDS=n`` runs the seeds ``0..n-1``. A failing seed prints its seed and the recipe of its history, to be pinned as a
 regular test with ``pin(...)``."""
 
+import contextlib
 import json
 import os
 import random
@@ -102,7 +103,8 @@ class World:
             try:
                 o.git("revert", "--no-edit", target)
             except subprocess.CalledProcessError:
-                o.git("revert", "--abort")
+                with contextlib.suppress(subprocess.CalledProcessError):  # nothing to abort when the revert never started (a merge commit needs ``-m``)
+                    o.git("revert", "--abort")
                 return self.recipe.append(f"revert {target[:7]}: conflict, skipped")
             self.touching.append(o.git("rev-parse", "HEAD"))
             kind += f" {target[:7]}"

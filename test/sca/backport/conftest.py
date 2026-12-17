@@ -14,6 +14,8 @@ class GitRepo:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.git("init", "-q", "-b", "main")
+        for key in ("gc.auto", "maintenance.auto", "receive.autogc"):  # no background gc or repack of a repo that tests clone (a local clone copies its loose objects: one that goes mid-copy fails the clone)
+            self.git("config", key, "false" if key != "gc.auto" else "0")
 
     def git(self, *args: str, author: str | None = None) -> str:
         env = {**os.environ, **IDENTITY}
