@@ -153,7 +153,7 @@ def test_a_non_closing_commit_before_a_conflicting_closing_pick_is_its_prerequis
     closing = line.dev("bump b", {"requirements.txt": "a==1.1\nb==1.1\n"})  # next to the line ``bump a`` changed: conflicts on Base without it
     attempts = watch(monkeypatch)
     stack = line.run([r for r in ANY if r.pkg == "b"])
-    assert attempts == ["bump b", "bump a", "bump b"] and codes(stack) == ["picked: prerequisite", "picked: full"]
+    assert attempts == ["bump b", "bump a", "bump b", "bump a", "bump b"] and codes(stack) == ["picked: prerequisite", "picked: full"]  # the last two: the final build of the kept set
     assert stack.picks[0].detail == (f"prerequisite of {closing}",) and stack.picks[0].stack_id == f"{pre}:full" and stack.picks[0].closes == []
     assert Git(line.repo.path)("show", "HEAD:requirements.txt") == "a==1.1\nb==1.1"
 
@@ -194,18 +194,20 @@ def test_a_prerequisite_held_for_min_age_keeps_its_day_so_that_the_hold_expires(
 
 
 def test_a_prerequisite_that_brings_in_nothing_is_skipped_and_the_retry_goes_on(git_repo, monkeypatch):
-    line = Line(git_repo, AB)
-    line.dev("bump a", {"requirements.txt": "a==1.1\nb==1.0\n"})
-    line.dev("bump b", {"requirements.txt": "a==1.1\nb==1.1\n"})
+    line = Line(git_repo, {"requirements.txt": "a==1.0\nb==1.0\n" + "f==1.0\n" * 8 + "m==1.0\n", "package.json": pkg()})
+    line.dev("bump m", {"requirements.txt": "a==1.0\nb==1.0\n" + "f==1.0\n" * 8 + "m==1.1\n"})
+    line.dev("bump a", {"requirements.txt": "a==1.1\nb==1.0\n" + "f==1.0\n" * 8 + "m==1.1\n"})
+    line.dev("bump b", {"requirements.txt": "a==1.1\nb==1.1\n" + "f==1.0\n" * 8 + "m==1.1\n"})
     real = picks.apply
 
     def apply(g, pick, *rest):
+        if pick.subject == "bump m":  # a prerequisite that brings in nothing on this tree (5.2 rule 4)
+            pick.code = "skip: empty"
+            return
         real(g, pick, *rest)
-        if pick.subject == "bump a" and pick.new_sha:  # a prerequisite reported as empty (5.2 rule 4), the tree carrying its content
-            pick.code, pick.new_sha = "skip: empty", None
     monkeypatch.setattr(picks, "apply", apply)
     stack = line.run([r for r in ANY if r.pkg == "b"])
-    assert codes(stack) == ["skip: empty", "picked: full"]
+    assert codes(stack) == ["skip: empty", "picked: prerequisite", "picked: full"]  # the retry goes on past it
 
 
 def test_two_closing_picks_with_one_prerequisite_apply_it_once(git_repo, monkeypatch):
@@ -215,7 +217,8 @@ def test_two_closing_picks_with_one_prerequisite_apply_it_once(git_repo, monkeyp
     line.dev("bump b again", {"requirements.txt": "a==1.1\nb==1.2\n"})
     attempts = watch(monkeypatch)
     stack = line.run([r for r in ANY if r.pkg == "b"])
-    assert codes(stack) == ["picked: prerequisite", "picked: full", "picked: full"] and attempts.count("bump a") == 1
+    assert codes(stack) == ["picked: prerequisite", "picked: full", "picked: full"]
+    assert Git(line.repo.path).lines("log", "--format=%s", f"{stack.base}..HEAD").count("bump a") == 1  # one commit of it on the stack
 
 
 def test_the_retry_skips_a_held_prerequisite_and_prunes_the_set_to_the_one_the_closing_pick_needs(git_repo):
@@ -235,6 +238,39 @@ def test_the_retry_skips_a_held_prerequisite_and_prunes_the_set_to_the_one_the_c
     stack = line.run([r for r in ANY if r.pkg == "b"], fake, age=hygiene.Age(fake, 3, NOW))
     assert codes(stack) == ["picked: prerequisite", "hold: min-age", "skip: no-closure", "picked: full"] and stack.picks[0].sha == needed and stack.picks[1].sha == young
     assert Git(line.repo.path)("show", "HEAD:requirements.txt") == text("1.1", "1.1", "1.0", "1.0").rstrip("\n")
+
+
+def test_the_rebuild_after_a_failed_prune_trial_leaves_exactly_the_delivered_stack(git_repo):
+    line = Line(git_repo, {"requirements.txt": "p1==1.0\np2==1.0\nb==1.0\n", "package.json": pkg()})
+    line.dev("bump p1", {"requirements.txt": "p1==1.1\np2==1.0\nb==1.0\n"})
+    line.dev("bump p2", {"requirements.txt": "p1==1.1\np2==1.1\nb==1.0\n"})
+    line.dev("bump b", {"requirements.txt": "p1==1.1\np2==1.1\nb==1.1\n"})  # needs both (the context lines): dropping the newest one fails the trial
+    stack = line.run([r for r in ANY if r.pkg == "b"])
+    g = Git(line.repo.path)
+    assert codes(stack) == ["picked: prerequisite", "picked: prerequisite", "picked: full"] and stack.picks[2].retry_trials >= 2
+    assert g.lines("rev-list", "--reverse", f"{stack.base}..HEAD") == [p.new_sha for p in stack.picks] and g("show", "HEAD:requirements.txt") == "p1==1.1\np2==1.1\nb==1.1"
+    assert g("status", "--porcelain") == ""
+
+
+def test_a_prerequisite_that_failed_an_earlier_retry_is_a_candidate_of_a_later_closing_pick(git_repo, monkeypatch):
+    fill = "".join(f"f{i}==1.0\n" for i in range(6))
+    text = lambda a, b, y, z: f"a=={a}\nb=={b}\n{fill}y=={y}\nz=={z}\n"  # noqa: E731
+    line = Line(git_repo, {"requirements.txt": text("1.0", "1.0", "1.0", "1.0"), "package.json": pkg()})
+    line.dev("bump a", {"requirements.txt": text("1.1", "1.0", "1.0", "1.0")})
+    line.dev("bump b", {"requirements.txt": text("1.1", "1.1", "1.0", "1.0")})  # needs ``bump a``
+    line.dev("bump y", {"requirements.txt": text("1.1", "1.1", "1.1", "1.0")})
+    line.dev("bump z", {"requirements.txt": text("1.1", "1.1", "1.1", "1.1")})  # needs ``bump y``
+    seen, real = [], picks.apply
+
+    def apply(g, pick, *rest):
+        seen.append(pick.subject)
+        if pick.subject == "bump a" and seen.count("bump a") == 1:  # the first time the prerequisite does not apply
+            pick.code = "skip: conflict"
+            return
+        real(g, pick, *rest)
+    monkeypatch.setattr(picks, "apply", apply)
+    stack = line.run([r for r in ANY if r.pkg == "b"] + [Record("CVE-z", "z", "lang", "HIGH", False, True, "0")])
+    assert seen.count("bump a") >= 2 and codes(stack)[0] != "picked: prerequisite"  # the failed prerequisite is tried again for the second closing pick
 
 
 def test_a_non_closing_commit_after_the_closing_pick_is_never_a_prerequisite(git_repo):

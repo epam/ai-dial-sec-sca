@@ -16,6 +16,7 @@ from test_picks import Line
 from worlds import NOW
 
 from sca.backport import picks
+from sca.backport.findings import Record
 from sca.backport.gitrepo import Git
 from sca.backport.gradle import Poms
 from sca.backport.locks.parse import parse
@@ -116,7 +117,8 @@ def project(git_repo, tmp_path, case):
 
 
 def run(line, case):
-    return picks.run(Git(line.repo.path), "release", "main", Poms(FakeRegistry(NOW)), locks=case.locks())
+    records = [Record("CVE-1", "ms" if case.name == "npm" else "six", "lang", "HIGH", False, True, "0")]  # every change of the dependency closes an id (G13)
+    return picks.run(Git(line.repo.path), "release", "main", Poms(FakeRegistry(NOW)), records, locks=case.locks())
 
 
 def test_a_real_lock_is_consistent_and_regeneration_keeps_its_entries(git_repo, tmp_path, case):

@@ -269,6 +269,10 @@
                       null
                     ]
                   },
+                  "retry_trials": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
                   "closes": {
                     "type": "array",
                     "items": {

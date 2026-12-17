@@ -98,6 +98,25 @@ def test_a_failed_prerequisite_retry_on_the_skip_lock_path_restores_the_tree_the
     assert lf(g.show("HEAD", LOCK)) == npm_lock("1.0.5", q="1") and lf((line.repo.path / LOCK).read_text("utf-8")) == npm_lock("1.0.5", q="1")
 
 
+def test_a_final_build_that_fails_under_the_lock_regeneration_restores_everything(git_repo):
+    line = Line(git_repo, {"package.json": manifest(m="1.0.0", q="1.0.0"), LOCK: npm_lock(q="1")})
+    line.base("base lock", {LOCK: npm_lock("1.0.5", q="1")})
+    line.dev("bump q", {"package.json": manifest(m="1.0.0", q="1.0.1"), LOCK: npm_lock(q="2")})
+    line.dev("bump lodash", {"package.json": manifest("1.2.0", m="1.0.0", q="1.0.1"), LOCK: npm_lock("1.2.0", q="2")})
+    calls = []
+
+    def regen(cwd):  # the regeneration of the closing pick fails on Base and again in the final build; the trial builds run none
+        if cwd == line.repo.path:
+            calls.append(cwd)
+            return True
+    r = runner(regen=regen)
+    stack = run(line, r, RECORDS)
+    g = Git(line.repo.path)
+    assert len(calls) == 2 and [p.code for p in stack.picks] == ["skip: no-closure", "skip: lock"] and stack.picks[1].retry_trials == 1
+    assert all(p.new_sha is None and p.locks == [] for p in stack.picks) and stack.picks[1].not_applied == ["CVE-1", "CVE-2"]
+    assert g("rev-parse", "HEAD") == stack.base and g("status", "--porcelain") == "" and lf(g.show("HEAD", LOCK)) == npm_lock("1.0.5", q="1")
+
+
 def test_the_solver_check_reverts_the_newest_lock_only_pick_and_repeats(line):
     good = line.dev("lock a", {LOCK: npm_lock("1.1.0", a="1")})
     bad1 = line.dev("lock b", {LOCK: npm_lock("1.1.0", a="1", b="1", note="bad")})

@@ -46,6 +46,7 @@ class Pick:
     held_ids: list[str] = field(default_factory=list)  # the ids the pick would close, when it was held (``hold: ...``)
     until: str = ""  # ``hold: min-age``: the day it is old enough
     closing: list[str] = field(default_factory=list)  # the ids the commit closes by version math (5.2 rule 5); empty: a non-closing candidate
+    retry_trials: int = 0  # the stacks the prerequisite retry built for this closing pick (prune trials and the final one)
 
     @property
     def stack_id(self) -> str:
@@ -212,9 +213,10 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
             return False
 
         def prerequisites(pick: Pick) -> list[Pick]:
-            """The non-closing candidates before ``pick`` on Dev that touch one of its dependency files (5.2 rule 6), oldest first."""
+            """The non-closing candidates before ``pick`` on Dev that touch one of its dependency files (5.2 rule 6), oldest first: not picked,
+            held or reverted, not in Base; one that failed an earlier retry (``skip: conflict``, ``skip: empty``) is a candidate again."""
             mine = {f for f in pick.files if live(f)}
-            return [q for q in picks if q.code == "skip: no-closure" and mine & {f for f in q.files if live(f)}]
+            return [q for q in picks if not q.closing and q.code.startswith("skip:") and q.code != "skip: already-present" and mine & {f for f in q.files if live(f)}]
 
         def undo(q: Pick) -> None:
             q.code, q.detail, q.new_sha, q.locks, q.how, q.until, q.held_ids, q.not_applied = "skip: no-closure", (), None, [], "", "", [], []
@@ -232,6 +234,7 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
                 first = (pick.code, pick.detail)
 
                 def stack(pre: list[Pick], lock) -> bool:
+                    pick.retry_trials += 1  # no cap: at most one trial per prerequisite plus the final one, each applying the set, so quadratic in the candidates
                     g("reset", "-q", "--hard", mark)
                     for q in pre:
                         apply(g, q, diffs[q.sha].changes, list(records), live, lock)
@@ -248,12 +251,12 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
                     if q.new_sha:  # a prerequisite that is empty (5.2 rule 4) or does not apply keeps its code and the retry goes on
                         pre.append(q)
                 apply(g, pick, diffs[pick.sha].changes, list(records), live)  # on the tree the prerequisites left
-                ready, pruned = bool(pick.new_sha), False
+                ready = bool(pick.new_sha)
                 for q in reversed(pre) if ready else ():
                     if len(pre) > 1 and stack(rest := [x for x in pre if x is not q], None):
-                        pre, pruned = rest, True
+                        pre = rest
                         undo(q)
-                if ready and (pruned or regen):
+                if ready:  # a failed trial leaves the tree of the trial: the kept set is always built once more, with the lock regeneration
                     ready = stack(pre, regen)
                 if ready:
                     for q in pre:
