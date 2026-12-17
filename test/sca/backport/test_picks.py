@@ -5,10 +5,10 @@ from fakes import FakeRegistry
 from worlds import NOW
 
 from sca.backport import picks
-from sca.rules import norm
 from sca.backport.findings import Record
 from sca.backport.gitrepo import Git, base_history, clone, patch_id
 from sca.backport.gradle import Poms
+from sca.rules import norm
 
 PKG = {"name": "app", "dependencies": {"lodash": "^1.0.0"}}
 # every change of these packages closes an id (fixed in version 0): the mechanics below are about what happens to a closing pick; closure is tested apart
@@ -173,7 +173,49 @@ def test_a_prerequisite_under_a_hold_is_not_applied_and_the_closing_pick_keeps_i
     line.dev("add c", {"requirements.txt": "a==1.0\nb==1.0\nc==1.0\n"})  # new-direct-dep: held as a prerequisite too
     line.dev("bump b", {"requirements.txt": "a==1.0\nb==1.1\nc==1.0\n"})
     stack = line.run([r for r in ANY if r.pkg == "b"])
-    assert codes(stack) == ["skip: no-closure", "skip: conflict"] and stack.head == stack.base
+    assert codes(stack) == ["hold: new-direct-dep", "skip: conflict"] and stack.head == stack.base  # the prerequisite keeps its own hold
+
+
+def test_a_prerequisite_held_for_min_age_keeps_its_day_so_that_the_hold_expires(git_repo):
+    from datetime import timedelta
+
+    from sca.backport import hygiene, result
+    from sca.backport.bumps import Bumps
+
+    line = Line(git_repo, AB)
+    pre = line.dev("bump a", {"requirements.txt": "a==1.1\nb==1.0\n"})
+    line.dev("bump b", {"requirements.txt": "a==1.1\nb==1.1\n"})
+    fake = FakeRegistry(NOW)
+    fake.released.update({("pypi", "a", "1.1"): NOW - timedelta(days=1), ("pypi", "b", "1.1"): NOW - timedelta(days=30)})
+    stack = line.run([r for r in ANY if r.pkg == "b"], fake, age=hygiene.Age(fake, 3, NOW))
+    first = stack.picks[0]
+    assert (first.sha, first.code, first.until) == (pre, "hold: min-age", "2026-12-17") and stack.head == stack.base
+    assert result.held(stack, Bumps(), "2026-12-17") == [{"sha": pre, "until": "2026-12-17"}]
+
+
+def test_a_prerequisite_that_brings_in_nothing_is_skipped_and_the_retry_goes_on(git_repo, monkeypatch):
+    line = Line(git_repo, AB)
+    line.dev("bump a", {"requirements.txt": "a==1.1\nb==1.0\n"})
+    line.dev("bump b", {"requirements.txt": "a==1.1\nb==1.1\n"})
+    real = picks.apply
+
+    def apply(g, pick, *rest):
+        real(g, pick, *rest)
+        if pick.subject == "bump a" and pick.new_sha:  # a prerequisite reported as empty (5.2 rule 4), the tree carrying its content
+            pick.code, pick.new_sha = "skip: empty", None
+    monkeypatch.setattr(picks, "apply", apply)
+    stack = line.run([r for r in ANY if r.pkg == "b"])
+    assert codes(stack) == ["skip: empty", "picked: full"]
+
+
+def test_two_closing_picks_with_one_prerequisite_apply_it_once(git_repo, monkeypatch):
+    line = Line(git_repo, AB)
+    line.dev("bump a", {"requirements.txt": "a==1.1\nb==1.0\n"})
+    line.dev("bump b", {"requirements.txt": "a==1.1\nb==1.1\n"})
+    line.dev("bump b again", {"requirements.txt": "a==1.1\nb==1.2\n"})
+    attempts = watch(monkeypatch)
+    stack = line.run([r for r in ANY if r.pkg == "b"])
+    assert codes(stack) == ["picked: prerequisite", "picked: full", "picked: full"] and attempts.count("bump a") == 1
 
 
 def test_a_non_closing_commit_after_the_closing_pick_is_never_a_prerequisite(git_repo):
@@ -209,7 +251,7 @@ def test_renames_are_judged_per_path(line):
     line.repo.git("mv", "src/a.js", "src/b.js")
     line.repo.git("commit", "-q", "-m", "rename code")
     stack = line.run()
-    assert [(p.subject, p.code) for p in stack.picks] == [("rename a manifest", "skip: no-closure")]  # a moved declaration closes nothing, and is no removal either (``Diff.removed``)
+    assert [(p.subject, p.code) for p in stack.picks] == [("rename a manifest", "skip: no-closure")]  # a moved declaration closes nothing either (``Diff.removed``)
     assert stack.head == stack.base
 
 
@@ -239,12 +281,12 @@ def test_a_closing_pick_that_drops_a_declaration_of_base_is_held_whole(git_repo)
     assert codes(stack) == ["hold: removes-dependency"] and stack.picks[0].detail == ("left",) and stack.picks[0].held_ids == ["CVE-lodash"] and stack.head == stack.base
 
 
-def test_a_declaration_moved_to_another_manifest_of_the_commit_is_no_removal(git_repo):
-    line = Line(git_repo, {"requirements.txt": "six==1.0\n"})
+def test_a_declaration_moved_to_another_manifest_is_a_removal_where_the_commit_closes(git_repo):
+    line = Line(git_repo, {"package.json": pkg(), "requirements.txt": "six==1.0\n"})
     line.repo.git("mv", "requirements.txt", "requirements-dev.txt")
-    line.repo.commit("rename", {"requirements-dev.txt": "six==1.1\n"})
+    line.repo.commit("rename and bump", {"requirements-dev.txt": "six==1.0\n", "package.json": pkg(lodash="^1.1.0")})
     stack = line.run()
-    assert codes(stack) == ["skip: no-closure"]  # not ``hold: removes-dependency``: six is still declared in the renamed manifest
+    assert codes(stack) == ["hold: removes-dependency"] and stack.picks[0].detail == ("six",)  # moved = removed (conservative: the pick is held whole)
 
 
 def test_a_candidate_that_closes_nothing_is_not_delivered(line):

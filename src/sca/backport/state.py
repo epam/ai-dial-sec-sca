@@ -10,7 +10,7 @@ from datetime import date
 from typing import Any
 
 from .ghapi import GitHub
-from .policy import LANES, LINE
+from .policy import LANES
 
 BRANCH = "sca-backport/{lane}/release-{line}"
 PREFIX = "sca-backport/"

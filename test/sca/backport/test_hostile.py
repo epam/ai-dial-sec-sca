@@ -7,7 +7,6 @@ import json
 import subprocess
 import sys
 import threading
-import xml.etree.ElementTree as ET
 import zipfile
 from datetime import timedelta
 from pathlib import Path
@@ -17,9 +16,9 @@ from fakes import FakeGitHub, FakeRegistry
 from sim import Sim
 from worlds import NOW
 
-from sca.backport.findings import Record
 from sca.backport import cli, findings, gitrepo, image, job, picks, reconcile, state
 from sca.backport import registry as registry_module
+from sca.backport.findings import Record
 from sca.backport.ghapi import GitHub, GitHubError, Response
 from sca.backport.gitrepo import Git
 from sca.backport.gradle import Poms
@@ -143,8 +142,8 @@ class Line:
     def dev(self, message, files, author=None):
         return self.repo.commit(message, files, author=author)
 
-    def run(self, registry=None, records=(Record("CVE-1", "lodash", "lang", "HIGH", False, True, "0"),)):  # every change of lodash closes an id
-        return picks.run(Git(self.repo.path), "release", "main", Poms(registry or FakeRegistry(NOW)), list(records), age=None)
+    def run(self, registry=None, records=None):  # every change of lodash closes an id unless the records are given
+        return picks.run(Git(self.repo.path), "release", "main", Poms(registry or FakeRegistry(NOW)), list(records if records is not None else [Record("CVE-1", "lodash", "lang", "HIGH", False, True, "0")]), age=None)
 
 
 def defined(stack) -> bool:

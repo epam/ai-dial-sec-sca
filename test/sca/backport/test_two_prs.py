@@ -5,7 +5,7 @@ from datetime import timedelta
 
 import pytest
 from sim import NAMES, Sim
-from test_scenarios import actions, published, sibling_free, writes
+from test_scenarios import actions, writes
 from worlds import vuln
 
 from sca.backport import state
@@ -118,7 +118,7 @@ def test_8_base_moving_after_the_run_refuses_the_branch_write_and_the_next_run_r
     imaged.dev("4.17.22", "bump lodash again")  # a new pick for the deps branch
     imaged.set_findings([imaged.os_vuln(), vuln("CVE-1", fixed="4.17.21")], age=timedelta(hours=1))
     imaged.run()
-    start, tips = len(imaged.fake.calls), {l: imaged.fake.refs[NAMES[l]] for l in NAMES}
+    tips = {l: imaged.fake.refs[NAMES[l]] for l in NAMES}
     imaged.fake.before("git/ref/heads/release-1.2", imaged.hotfix)  # a hotfix lands between the run and its publish
     imaged.publish_real()
     assert ("line: base-moved" in imaged.published["deps"]["codes"], imaged.published["deps"]["writes"]) == (True, [])  # a lane that writes a branch reads Base and refuses

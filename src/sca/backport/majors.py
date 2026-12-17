@@ -14,7 +14,7 @@ from sca.rules import VersionError, compare, norm, version_key
 from .change import Change, Diff, changed
 from .files import SHAPE_ERRORS, matches
 from .gitrepo import Git
-from .gradle import JVM_FILE, Poms, declared
+from .gradle import JVM_FILE, Poms
 from .gradle import diff as jvm_diff
 
 MANIFESTS = ("package.json", "pyproject.toml", "Pipfile", "requirements*.txt", "constraints*.txt")
@@ -122,9 +122,8 @@ def diff(g: Git, sha: str, paths: list[str], poms: Poms, base: str | None = None
     manifests = [p for p in paths if matches(p, MANIFESTS)]
     result = manifest_diff({p: g.show(parent, p) for p in manifests}, {p: g.show(sha, p) for p in manifests}, {p: g.show(base, p) for p in manifests} if base else None)
     if any(JVM_FILE.search(p) for p in paths):
-        jvm = jvm_diff(jvm_files(g, parent), jvm_files(g, sha), poms)
+        jvm = jvm_diff(jvm_files(g, parent), jvm_files(g, sha), poms, jvm_files(g, base) if base else None)
         result.changes += jvm.changes
         result.added += jvm.added
-        at_base = declared(jvm_files(g, base)).versions if base else None
-        result.removed += [k for k in jvm.removed if at_base is None or k in at_base]
+        result.removed += jvm.removed
     return result

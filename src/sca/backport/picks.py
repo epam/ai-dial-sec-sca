@@ -224,23 +224,28 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
             apply(g, pick, diffs[pick.sha].changes, list(records), live, regen)
             if pick.code in RETRY and (before := prerequisites(pick)):
                 first = (pick.code, pick.detail)
-                pre = []
+                pre, ready = [], True
                 for q in before:
                     if not clear(q):
+                        ready = False
                         break
                     apply(g, q, diffs[q.sha].changes, list(records), live, regen)
+                    if q.code == "skip: empty":  # nothing to bring in (5.2 rule 4): the retry goes on without it
+                        continue
                     if not q.new_sha:
+                        ready = False
                         break
                     pre.append(q)
-                if len(pre) == len(before):
+                if ready:
                     apply(g, pick, diffs[pick.sha].changes, list(records), live, regen)
-                if len(pre) == len(before) and pick.new_sha:
+                if ready and pick.new_sha:
                     for q in pre:
                         q.code, q.detail = "picked: prerequisite", (f"prerequisite of {pick.sha}",)
-                else:  # the stack is restored, the closing pick keeps its code and every prerequisite its own
+                else:  # the stack is restored; the closing pick keeps its code, a prerequisite its own hold or revert, the others are non-closing again
                     g("reset", "-q", "--hard", mark)
                     for q in before:
-                        q.code, q.detail, q.new_sha, q.locks, q.how, q.until, q.held_ids, q.not_applied = "skip: no-closure", (), None, [], "", "", [], []
+                        if not q.code.startswith(("hold:", "revert:")):
+                            q.code, q.detail, q.new_sha, q.locks, q.how, q.until, q.held_ids, q.not_applied = "skip: no-closure", (), None, [], "", "", [], []
                     pick.code, pick.detail, pick.new_sha, pick.locks, pick.how = *first, None, [], ""
             if pick.code in NOT_APPLIED:
                 pick.not_applied = pick.closing

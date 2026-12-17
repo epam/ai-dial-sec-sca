@@ -11,9 +11,9 @@ from sim import ID, NAME, NAMES, READ, Npm, Sim, locked
 from worlds import vuln
 
 from sca.backport import state
-from sca.backport.publish import exit_code as publish_exit
 from sca.backport.ghapi import GitHub
 from sca.backport.locks.solver import Locks
+from sca.backport.publish import exit_code as publish_exit
 
 
 @pytest.fixture

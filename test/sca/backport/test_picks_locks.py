@@ -84,6 +84,20 @@ def test_a_failed_regeneration_is_skip_lock_with_the_ids_not_applied_and_is_not_
     assert Git(line.repo.path)("rev-parse", "HEAD") == stack.base and stack.unsolved == {}
 
 
+def test_a_failed_prerequisite_retry_on_the_skip_lock_path_restores_the_tree_the_lock_and_the_index(git_repo):
+    line = Line(git_repo, {"package.json": manifest(m="1.0.0", q="1.0.0"), LOCK: npm_lock(q="1")})
+    line.base("base lock", {LOCK: npm_lock("1.0.5", q="1")})
+    line.dev("bump q", {"package.json": manifest(m="1.0.0", q="1.0.1"), LOCK: npm_lock(q="2")})  # closes nothing, shares the files of the closing pick
+    line.dev("bump lodash", {"package.json": manifest("1.2.0", m="1.0.0", q="1.0.1"), LOCK: npm_lock("1.2.0", q="2")})
+    r = runner(regen=lambda cwd: '"^1.2.0"' in (cwd / "package.json").read_text("utf-8"))  # the regeneration fails for the closing pick only
+    stack = run(line, r, RECORDS)
+    g = Git(line.repo.path)
+    assert [p.code for p in stack.picks] == ["skip: no-closure", "skip: lock"] and stack.picks[1].not_applied == ["CVE-1", "CVE-2"]
+    assert len(r.commands()) >= 2  # the closing pick and the prerequisite regenerated the lock before the stack was restored
+    assert g("rev-parse", "HEAD") == stack.base and g("status", "--porcelain") == "" and g("diff", "--cached", "--name-only") == ""
+    assert lf(g.show("HEAD", LOCK)) == npm_lock("1.0.5", q="1") and lf((line.repo.path / LOCK).read_text("utf-8")) == npm_lock("1.0.5", q="1")
+
+
 def test_the_solver_check_reverts_the_newest_lock_only_pick_and_repeats(line):
     good = line.dev("lock a", {LOCK: npm_lock("1.1.0", a="1")})
     bad1 = line.dev("lock b", {LOCK: npm_lock("1.1.0", a="1", b="1", note="bad")})
