@@ -19,6 +19,7 @@ from worlds import BOT, NOW, REPO, TODAY, vuln
 
 from sca.backport import cli, gitrepo, image, state
 from sca.backport.ghapi import GitHub
+from sca.backport.locks.solver import Locks
 from sca.backport.publish import PublishGit
 
 SCHEMAS = Path(__file__).resolve().parents[3] / "schema"
@@ -80,13 +81,45 @@ def package(version: str, other: str = "1.0.0") -> dict:
     return {"package.json": json.dumps({"dependencies": {"lodash": version, "other": other}}) + "\n"}
 
 
+def locked(version: str, other: str = "1.0.0") -> dict:
+    """The npm lockfile of ``package``: closure is by resolved versions (RD16), so the lines of the sim have one; ``.tool-versions`` names npm."""
+    entry = lambda name, v: {f"node_modules/{name}": {"version": v, "resolved": f"https://registry.npmjs.org/{name}/-/{name}-{v}.tgz", "integrity": f"sha512-{name}{v}"}}
+    packages = {"": {"name": "app"}, **entry("lodash", version), **entry("other", other)}
+    return {"package-lock.json": json.dumps({"name": "app", "lockfileVersion": 3, "packages": packages}, indent=2) + "\n", ".tool-versions": "npm 10.9.2\n"}
+
+
+class Generator:
+    """The Gradle generator of a line without a Gradle build: never called."""
+
+    def __call__(self, tree):
+        raise AssertionError("no Gradle build here")
+
+
+class Npm:
+    """A fake npm for the solver: ``npm install name@version --package-lock-only`` sets that version in the lock and the manifest, the rest passes."""
+
+    def __call__(self, cmd, cwd, env):
+        if cmd[1:] == ["--version"]:
+            return 0, "10.9.2"
+        if cmd[1] == "install" and "@" in cmd[2]:
+            name, version = cmd[2].rsplit("@", 1)
+            lock = json.loads((cwd / "package-lock.json").read_text("utf-8"))
+            lock["packages"].setdefault(f"node_modules/{name}", {})["version"] = version
+            (cwd / "package-lock.json").write_text(json.dumps(lock, indent=2) + "\n", "utf-8")
+            manifest = json.loads((cwd / "package.json").read_text("utf-8"))
+            manifest["dependencies"][name] = version
+            (cwd / "package.json").write_text(json.dumps(manifest) + "\n", "utf-8")
+        return 0, ""
+
+
 class Sim:
     def __init__(self, tmp_path: Path, image_lane: bool = False, vulns=None, pinned: bool = False) -> None:
+        self.gradle = None  # the Gradle lockfile generator of the run (RD16), None: the line has no Gradle build
         self.tmp, self.runs, self.now, self.scan_ids = tmp_path, 0, NOW, [ID]  # scan_ids: what the fake Trivy finds in lodash below 4.17.21
         (tmp_path / "origin").mkdir()
         self.origin = GitRepo(tmp_path / "origin")
         dockerfile = f"FROM alpine:3.21@{D2}\n" if pinned else "FROM alpine:3.21\n"
-        self.origin.commit("root", {**package("4.17.15"), "Dockerfile": dockerfile})
+        self.origin.commit("root", {**package("4.17.15"), **locked("4.17.15"), "Dockerfile": dockerfile})
         self.origin.git("branch", "-m", "development")
         self.origin.git("branch", "release-1.2")
         self.fake, self.registry, self.image_lane = FakeGitHub(REPO), FakeRegistry(NOW), image_lane
@@ -98,7 +131,7 @@ class Sim:
         self.registry.digests[ALPINE, "3.21"] = D1
         self.registry.tags[ALPINE] = ["3.21"]
         self.set_findings(vulns or [vuln(ID, fixed="4.17.21")])
-        self.fake.tree_paths, self.fake.contents[".github/sca-backport.toml"] = ["package.json", "Dockerfile"], f'enabled = true\nschedule = "{TODAY}"\n'
+        self.fake.tree_paths, self.fake.contents[".github/sca-backport.toml"] = ["package.json", "package-lock.json", "Dockerfile"], f'enabled = true\nschedule = "{TODAY}"\n'
         self.fake.contents["Dockerfile"] = dockerfile
         self.sync()
 
@@ -114,7 +147,7 @@ class Sim:
 
     def dev(self, version: str, message: str = "bump lodash", other: str = "1.0.0") -> str:
         self.origin.git("checkout", "-q", "development")
-        sha = self.origin.commit(message, package(version, other))
+        sha = self.origin.commit(message, {**package(version, other), **locked(version, other)})
         self.sync()
         return sha
 
@@ -206,7 +239,7 @@ class Sim:
         calls = len(self.fake.calls)
         args = self.args(dry_run=dry, **over)
         code = cli.run_job(args, GitHub("t", self.fake), self.now, self.registry, lambda dest: gitrepo.clone(str(self.origin.path), dest), self.trivy,
-                           lambda ref, platform: image.Scanned(frozenset(), frozenset({"musl"})))
+                           lambda ref, platform: image.Scanned(frozenset(), frozenset({"musl"})), Locks(Npm(), env={}), self.gradle or Generator())
         assert code == 0
         assert {m for m, _ in self.fake.calls[calls:]} == {"GET"}  # a run writes nothing to GitHub
         self.out = args.output_dir

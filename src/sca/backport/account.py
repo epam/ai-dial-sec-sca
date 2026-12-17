@@ -1,5 +1,6 @@
-"""The accounting (9): every in-scope id is closed (deps lane), expected (image lane) or a leftover with exactly one reason of section 11,
-and the closed and expected ids are linked to their picks, bumps or image commits. CVE ids come first, then the engine's other ids."""
+"""The accounting (9): every in-scope id is closed (deps lane, by resolved versions: ``resolve.closure``), expected (image lane) or a leftover with
+exactly one reason of section 11 (an ``unpredicted: ...`` reason when the versions could not be resolved), and the closed and expected ids are
+linked to their picks, bumps or image commits. CVE ids come first, then the engine's other ids."""
 
 from __future__ import annotations
 
@@ -31,8 +32,9 @@ def pick_reason(pick: Pick) -> str:
 
 def account(records: Collection[Record], closed: Collection[str] = (), picks: Collection[Pick] = (), bumps: Bumps | None = None,
             expected: Mapping[str, tuple[str, ...]] | None = None, image: Mapping[str, str] | None = None, dropped: Collection[str] = (),
-            blocked: Collection[str] = (), details: Mapping[str, str] | None = None) -> Accounting:
-    """``records``: the in-scope records of the line; ``closed``: the predicted closed ids; ``picks``, ``bumps``: the deps lane (their holds and
+            blocked: Collection[str] = (), details: Mapping[str, str] | None = None, unpredicted: Mapping[str, str] | None = None) -> Accounting:
+    """``records``: the in-scope records of the line; ``closed``: the ids closed by resolved versions; ``unpredicted``: id -> its ``unpredicted: ...``
+    reason, for the deps ids whose versions could not be resolved (instead of a reason guessed from the picks); ``picks``, ``bumps``: the deps lane (their holds and
     codes explain the leftovers); ``expected``, ``image``: the image lane's expected ids and its reasons per id (``image-unfixed``,
     ``image: ...``); ``dropped``: the lanes a demotion dropped; ``blocked``: ids new since a ``blocked`` branch."""
     bumps = bumps or Bumps()
@@ -65,6 +67,8 @@ def account(records: Collection[Record], closed: Collection[str] = (), picks: Co
             out.leftovers[vid] = target([r for r in recs if r.cls == "lang"])[1] or "no-fix" if lang else "no-fix"
         elif ("deps" if deps else "image") in dropped:
             out.leftovers[vid] = "dropped-by-demotion"
+        elif deps and vid in (unpredicted or {}):
+            out.leftovers[vid] = unpredicted[vid]
         elif deps:
             held = explained.get(vid)
             if vid in attempted or held is None:  # a bump was tried: its result is the last word; else the held pick's code with its day

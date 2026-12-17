@@ -82,9 +82,10 @@ def skipped_inputs(g: Git, stack: Stack | None, bumps: Bumps, base: str, dev: st
 def document(*, repo: str, line: str, dev_branch: str, base: str, dev: str, triggers: Sequence[str], priority: str, need: Mapping, level: int,
              source: str, stack: Sequence[str], lanes: Mapping, acct_leftovers: Sequence[dict], held: Sequence[dict], lockfiles: Sequence[dict],
              prediction: Mapping, ci: Mapping | None, codes: Collection[str], branch: Mapping, pr: Mapping, skipped: Sequence[dict],
-             dry_run: bool, writes: Sequence[dict]) -> dict:
+             dry_run: bool, writes: Sequence[dict], closure: Sequence[dict] = (), resolution: Sequence[dict] = (), transitions: Sequence[dict] = ()) -> dict:
     return {"schema": SCHEMA, "repo": repo, "line": line, "base": {"ref": f"release-{line}", "sha": base}, "dev": {"ref": dev_branch, "sha": dev},
             "triggers": list(triggers), "priority": priority, "need": dict(need), "stack": list(stack), "level": level, "findings_source": source,
             "lanes": dict(lanes), "leftovers": list(acct_leftovers), "held": list(held), "lockfiles": list(lockfiles), "prediction": dict(prediction),
+            "closure": list(closure), "resolution": list(resolution), "tier_transitions": list(transitions),
             "ci": dict(ci or {"state": None, "head_sha": None, "base_state": None}), "codes": sorted(set(codes)), "branch": dict(branch), "pr": dict(pr),
             "skipped_inputs": list(skipped), "dry_run": dry_run, "planned_writes": list(writes)}

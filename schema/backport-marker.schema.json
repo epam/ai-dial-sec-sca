@@ -79,6 +79,10 @@
               "image: private-registry",
               "image: not-predicted",
               "dropped-by-demotion",
+              "unpredicted: gradle-resolution",
+              "unpredicted: lock-unparsable",
+              "unpredicted: no-version",
+              "unpredicted: rate-limit",
               "picked: full",
               "picked: part",
               "skip: already-present",
@@ -106,7 +110,8 @@
               "skip: unchanged",
               "noop",
               "dry-run",
-              "failed"
+              "failed",
+              "findings: gradle-unresolved"
             ]
           },
           {
@@ -157,7 +162,11 @@
               "image: no-dockerfile",
               "image: private-registry",
               "image: not-predicted",
-              "dropped-by-demotion"
+              "dropped-by-demotion",
+              "unpredicted: gradle-resolution",
+              "unpredicted: lock-unparsable",
+              "unpredicted: no-version",
+              "unpredicted: rate-limit"
             ]
           }
         },

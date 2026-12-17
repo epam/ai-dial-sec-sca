@@ -32,7 +32,8 @@ Applied picks that close no listed id: 1.
 
 ## Verification
 
-- Prediction (trivy v0.76.2): 2 of 2 fixable ids closed
+- Closure by resolved versions: 2 of 3 fixable ids closed, 1 unpredicted
+- Trivy cross-check (trivy v0.76.2) disagrees: GHSA-x (trivy-open)
 - PR CI: green
 
 ## How to rerun

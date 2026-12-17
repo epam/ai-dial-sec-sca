@@ -62,9 +62,10 @@ def test_the_result_is_scanned_once_per_commit_and_the_closed_ids_are_the_fixabl
 
     scanner = ownscan.Scanner(runner)
     g = Git(git_repo.path)
-    out = predict.predict(scanner, g, base, head, ["CVE-2020-8203", "CVE-2021-23337", "CVE-2021-44906"])
-    assert out.closed == ("CVE-2020-8203", "CVE-2021-23337") and out.new == ("CVE-2099-9",)
-    predict.predict(scanner, g, base, head, [])
+    before, after = {f.id for f in scanner.scan(g, base)}, {f.id for f in scanner.scan(g, head)}
+    assert sorted(i for i in ("CVE-2020-8203", "CVE-2021-23337", "CVE-2021-44906") if i in before and i not in after) == ["CVE-2020-8203", "CVE-2021-23337"]
+    assert after - before == {"CVE-2099-9"}
+    scanner.scan(g, base), scanner.scan(g, head)
     assert len(calls) == 2
     assert predict.carriers(scanner.scan(g, head)) == {"CVE-2021-44906": {("minimist", "1.2.0")}, "CVE-2099-9": {("minimist", "1.2.0")}}
 

@@ -86,16 +86,20 @@ def found(native: Mapping) -> list[Found]:
 
 
 class Scanner:
-    """Scans the dependency files of a revision once (cached by commit)."""
+    """Scans the dependency files of a revision once (cached by commit). ``extra(g, rev)`` gives more files of the tree as path -> text: the
+    Gradle lockfiles generated for it (RD16), so that Trivy sees the packages a Gradle build resolves."""
 
-    def __init__(self, runner: Runner) -> None:
-        self.runner, self.cache = runner, {}
+    def __init__(self, runner: Runner, extra: Callable[[Git, str], Mapping[str, str]] | None = None) -> None:
+        self.runner, self.extra, self.cache = runner, extra, {}
 
     def scan(self, g: Git, rev: str) -> list[Found]:
         sha = g("rev-parse", f"{rev}^{{commit}}")
         if sha not in self.cache:
             with tempfile.TemporaryDirectory(prefix="sca-ownscan-") as tree:
                 export(g, sha, Path(tree))
+                for path, text in (self.extra(g, sha) if self.extra else {}).items():
+                    (Path(tree) / path).parent.mkdir(parents=True, exist_ok=True)
+                    (Path(tree) / path).write_text(text, "utf-8", newline="")
                 self.cache[sha] = found(self.runner(Path(tree)))
         return self.cache[sha]
 

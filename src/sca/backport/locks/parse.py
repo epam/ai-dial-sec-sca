@@ -1,5 +1,5 @@
-"""Lockfile parsers (standard library only): npm ``package-lock.json`` / ``npm-shrinkwrap.json`` (version 3), Poetry 1.x and 2.x, uv.
-Entry key ``(name, version, integrity)``; host = registry host of the resolved URL, ``default`` where the format records none,
+"""Lockfile parsers (standard library only): npm ``package-lock.json`` / ``npm-shrinkwrap.json`` (version 3), Poetry 1.x and 2.x, uv, and
+Gradle ``*.lockfile`` (the files the resolution of RD16 generates; read for versions only). Entry key ``(name, version, integrity)``; host = registry host of the resolved URL, ``default`` where the format records none,
 ``git:``, ``file:``, ``url:`` for non-registry sources, ``workspace`` for local links."""
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 from ..files import MAX_LOCK_BYTES, NPM_LOCK_VERSION, NPM_LOCKS, PARSE_ERRORS, matches
 
 PYPI_FILES = "files.pythonhosted.org"
-NPM, POETRY, UV = "npm", "poetry", "uv"
+NPM, POETRY, UV, GRADLE = "npm", "poetry", "uv", "gradle"
 
 
 class LockError(ValueError):
@@ -34,7 +34,7 @@ class Entry(NamedTuple):
 
 @dataclass(frozen=True)
 class Lock:
-    fmt: str  # ``npm``, ``poetry`` or ``uv``
+    fmt: str  # ``npm``, ``poetry``, ``uv`` or ``gradle``
     version: str  # lockfileVersion (npm), the lock-version (Poetry) or the version of the file (uv)
     entries: tuple[Entry, ...]
     tool_major: int | None = None  # Poetry: the major of the generating Poetry (the header)
@@ -140,10 +140,25 @@ def uv(text: str) -> Lock:
     return Lock(UV, str(data.get("version", "")), tuple(out))
 
 
+def gradle(text: str) -> Lock:
+    """``group:artifact:version=configurations`` per line (``#`` comments, ``empty=...`` for configurations without modules); the name is
+    ``group:artifact``, the host ``default``."""
+    out = []
+    for line in text.splitlines():
+        coordinates = line.strip().partition("=")[0]
+        if not coordinates or coordinates.startswith("#") or coordinates == "empty":
+            continue
+        parts = coordinates.split(":")
+        if len(parts) != 3:
+            raise LockError(f"gradle lockfile: not group:artifact:version: {coordinates[:80]!r}")
+        out.append(Entry(f"{parts[0]}:{parts[1]}", parts[2] or None, None, "default"))
+    return Lock(GRADLE, "1", tuple(out))
+
+
 def parse(path: str, text: str) -> Lock:
     """The entries of the supported lockfile at ``path``; an empty text (no file) has no entries. Raises ``LockError``
     for an unsupported format or version and for a file that does not parse."""
-    parsers = [(NPM_LOCKS, npm, NPM), (("poetry.lock",), poetry, POETRY), (("uv.lock",), uv, UV)]
+    parsers = [(NPM_LOCKS, npm, NPM), (("poetry.lock",), poetry, POETRY), (("uv.lock",), uv, UV), (("*.lockfile",), gradle, GRADLE)]
     for names, parser, fmt in parsers:
         if matches(path, names):
             if not text.strip():

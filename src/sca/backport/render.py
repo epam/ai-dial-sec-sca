@@ -99,6 +99,9 @@ def body(doc: Mapping) -> str:
     """``pr-body.md`` (RK4): Summary, Security fixes, Leftovers, Verification, How to rerun, then the marker."""
     deps, image, pure = fixes(doc)
     pred, ci = doc["prediction"], doc["ci"]
+    unknown = [c for c in doc["closure"] if "unpredicted" in c]
+    apart = [c for c in doc["closure"] if c["crosscheck"] in ("trivy-open", "trivy-closed")][:20]  # the list is capped, the full one is in backport.json
+    disputes = [c["id"] + " (" + c["crosscheck"] + ")" for c in apart]
     head = [
         "## Summary", "",
         f"- Tier: {doc['level']} ({TIERS[doc['level']]})",
@@ -113,7 +116,9 @@ def body(doc: Mapping) -> str:
     tail = [
         "## Verification", "",
         f"- Prediction: {pred['scanner']}" if pred["scanner"].startswith("unavailable")
-        else f"- Prediction ({pred['scanner']}): {len(set(pred['before_ids']) - set(pred['after_ids']))} of {len(pred['before_ids'])} fixable ids closed",
+        else f"- Closure by resolved versions: {len(doc['lanes']['deps']['closed'])} of {len(doc['closure'])} fixable ids closed"
+             + (f", {len(unknown)} unpredicted" if unknown else ""),
+        *([f"- Trivy cross-check ({pred['scanner']}) disagrees: {', '.join(disputes)}"] if apart else []),
         f"- PR CI: {ci['state'] or 'not read yet'}", "",
         "## How to rerun", "",
         f"Dispatch the `SCA backport` workflow with `lines` = `{doc['line']}` and `force`. The label `sca-backport:hold` snoozes the line.", "",

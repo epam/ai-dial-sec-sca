@@ -29,11 +29,12 @@ REASONS = (
     "hold: major", "hold: wrapper", "hold: min-age", "hold: new-id", "hold: new-direct-dep", "hold: build-logic", "hold: new-source", "hold: unsupported-lock",
     "hold: pm-config", "skip: lock", "skip: conflict", "revert: solver", "not-applied", "image-unfixed", "pending-release", "blocked", "no-fix", "major-only",
     "version-unparsable", "accepted", "no-direct-path", "bump: unsupported-ecosystem", "image: unsupported-build", "image: no-dockerfile",
-    "image: private-registry", "image: not-predicted", "dropped-by-demotion")
+    "image: private-registry", "image: not-predicted", "dropped-by-demotion", "unpredicted: gradle-resolution", "unpredicted: lock-unparsable",
+    "unpredicted: no-version", "unpredicted: rate-limit")
 CODES = (*REASONS, "picked: full", "picked: part", "skip: already-present", "skip: empty", "demoted: T2", "demoted: T3", "ci: stale", "ci: red-final",
          "line: base-red", "line: base-moved", "line: no-branch", "line: outside-window", "line: eol", "line: excluded", "line: human-commit", "line: held",
          "line: write-conflict", "line: unsupported-lock", "line: verify-failed", "pr: closed", "pr: marker-lost", "pr: stale", "skip: no-trigger",
-         "skip: not-scheduled", "skip: unchanged", "noop", "dry-run", "failed")
+         "skip: not-scheduled", "skip: unchanged", "noop", "dry-run", "failed", "findings: gradle-unresolved")
 LOCK_CODE = re.compile(r"line: unsupported-lock \((npm|python|java)\)")
 
 
