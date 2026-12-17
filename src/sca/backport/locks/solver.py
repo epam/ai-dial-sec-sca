@@ -132,17 +132,27 @@ def holds(clause: str, v: tuple[int, ...]) -> bool:
     return {">=": v >= pad, "<=": v <= pad, ">": v > pad, "<": v < pad}[op]
 
 
+def admits(spec: str, x: int, y: int) -> bool:
+    """Whether ``spec`` admits some patch of the minor ``x.y``."""
+    alternatives = [re.split(r"\s*,\s*|\s+", re.sub(r"(\^|~=|~|==|!=|>=|<=|>|<)\s+", r"\1", alt.strip())) for alt in re.split(r"\|\|?", spec)]
+    return any(all(holds(c, (x, y, p)) for c in alt if c) for alt in alternatives for p in range(31))
+
+
 def lowest_python(spec: str, source: str) -> str:
     """The lowest supported minor that admits some patch of it under ``spec``; ``ToolError`` naming the constraint when none does."""
-    alternatives = [re.split(r"\s*,\s*|\s+", re.sub(r"(\^|~=|~|==|!=|>=|<=|>|<)\s+", r"\1", alt.strip())) for alt in re.split(r"\|\|?", spec)]
     for minor in PYTHONS:
-        x, y = map(int, minor.split("."))
-        if any(all(holds(c, (x, y, p)) for c in alt if c) for alt in alternatives for p in range(31)):
+        if admits(spec, *map(int, minor.split("."))):
             return minor
     raise ToolError(f"no supported Python ({PYTHONS[0]} to {PYTHONS[-1]}) satisfies {spec!r} ({source})")
 
 
 def python_version(read: Reader, lock: str) -> tuple[str | None, str | None]:
+    """See ``python_spec``: the version alone and its source."""
+    version, source, _ = python_spec(read, lock)
+    return version, source
+
+
+def python_spec(read: Reader, lock: str) -> tuple[str | None, str | None, str | None]:
     """The Python of the Base tree for a Poetry or uv lockfile and where it came from: ``.python-version`` (the lock's directory, then the root), else
     the lowest supported minor that the ``requires-python`` (``[project]``) or ``python`` (``[tool.poetry.dependencies]``) of a ``pyproject.toml`` there
     admits. ``(None, None)`` when no source says; ``ToolError`` when the constraint admits no supported minor."""
@@ -150,7 +160,7 @@ def python_version(read: Reader, lock: str) -> tuple[str | None, str | None]:
     places = [""] if here in ("", ".") else [here + "/", ""]
     for place in places:
         if found := re.match(r"\s*(\d+(?:\.\d+){1,2})\s*$", (read(place + ".python-version").splitlines() or [""])[0]):
-            return found.group(1), ".python-version"
+            return found.group(1), ".python-version", None
     for place in places:
         try:
             data = tomllib.loads(read(place + "pyproject.toml"))
@@ -159,8 +169,8 @@ def python_version(read: Reader, lock: str) -> tuple[str | None, str | None]:
         for spec, source in (((data.get("project") or {}).get("requires-python"), "requires-python"),
                              ((((data.get("tool") or {}).get("poetry") or {}).get("dependencies") or {}).get("python"), "tool.poetry.dependencies.python")):
             if isinstance(spec, str) and spec.strip() not in ("", "*"):
-                return lowest_python(spec, source), source
-    return None, None
+                return lowest_python(spec, source), source, spec
+    return None, None, None
 
 
 def python_source(read: Reader, lock: str, policy: str | None = None) -> str | None:
@@ -291,19 +301,20 @@ class Locks:
 
     def interpreter(self, fmt: str, root: Path, lock: str, read: Reader) -> None:
         """The Python of a Poetry or uv lockfile: the line's ``toolchain.python`` when the policy has one, else the version of ``python_version``; Poetry
-        runs on the Python on ``PATH``, so another minor than the derived one is a ``ToolError`` (uv is told by ``UV_PYTHON``)."""
+        runs on the Python on ``PATH``: a ``ToolError`` when that Python is another minor than ``.python-version`` or outside the project constraint
+        (uv is told by ``UV_PYTHON``)."""
         self.current = None
         if self.python:
             return
-        version, source = python_version(read, lock)
+        version, source, spec = python_spec(read, lock)
         if version is None:
             return
         self.current = version
         if fmt == POETRY:
             code, out = self.go(["python", "--version"], root)
             got = re.search(r"(\d+)\.(\d+)", out)
-            if code or not got or got.groups() != tuple(version.split(".")[:2]):
-                raise ToolError(f"python {version} is required ({source}), found: {out.strip()[:80]}")
+            if code or not got or not (admits(spec, *map(int, got.groups())) if spec else got.groups() == tuple(version.split(".")[:2])):
+                raise ToolError(f"python {spec or version} is required ({source}), found: {out.strip()[:80]}")
 
     def commands(self, fmt: str, wanted: int | None) -> tuple[list[str], list[list[str]]]:
         """The lock-only regeneration, and the check commands that come before it in the temporary copy."""

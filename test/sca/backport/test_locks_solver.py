@@ -417,8 +417,13 @@ class Pythons(Poetry):
 def test_poetry_runs_on_the_python_the_constraint_admits_another_minor_is_a_visible_error(tmp_path):
     root = poetry_tree(tmp_path / "a", pyproject='[tool.poetry]\nreadme = "README.md"\n' + RAG)
     why = Locks(Pythons("Python 3.12.3")).check(root, "poetry.lock")
-    assert why == "python 3.11 is required (tool.poetry.dependencies.python), found: Python 3.12.3"
+    assert why == "python >=3.11,<3.12 is required (tool.poetry.dependencies.python), found: Python 3.12.3"
     assert Locks(Pythons("Python 3.11.9")).check(root, "poetry.lock") is None
+    caret = poetry_tree(tmp_path / "c", pyproject='[tool.poetry]\nreadme = "README.md"\n[tool.poetry.dependencies]\npython = "^3.11"\n')
+    assert Locks(Pythons("Python 3.12.3")).check(caret, "poetry.lock") is None  # any Python the constraint admits, not only the lowest
+    pinned = poetry_tree(tmp_path / "d", pyproject='[tool.poetry]\nreadme = "README.md"\n[tool.poetry.dependencies]\npython = "^3.11"\n')
+    (pinned / ".python-version").write_text("3.11\n")
+    assert "python 3.11 is required (.python-version)" in Locks(Pythons("Python 3.12.3")).check(pinned, "poetry.lock")
     assert Locks(Pythons("Python 3.12.3"), python="3.12").check(root, "poetry.lock") is None  # the policy wins and is not judged
     bad = poetry_tree(tmp_path / "b", pyproject='[project]\nrequires-python = "<3.11"\n')
     assert "no supported Python" in Locks(Pythons()).check(bad, "poetry.lock") and "'<3.11'" in Locks(Pythons()).check(bad, "poetry.lock")
