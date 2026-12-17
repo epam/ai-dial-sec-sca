@@ -152,3 +152,18 @@ def test_an_npm_link_is_a_workspace_only_inside_the_repo_root(resolved, want):
     text = json.dumps({"lockfileVersion": 3, "packages": {"": {}, "node_modules/l": {"resolved": resolved, "link": True}}})
     (entry,) = parse("package-lock.json", text).entries
     assert entry.host == want
+
+
+def test_a_gradle_lockfile_gives_group_artifact_and_version_and_skips_comments_and_empty():
+    parsed = parse("app/gradle.lockfile", "# This is a Gradle generated file\n# Manual edits can break the build.\n"
+                   "io.netty:netty-codec:4.1.100.Final=compileClasspath,runtimeClasspath\norg.slf4j:slf4j-api:2.0.9=runtimeClasspath\n"
+                   "io.netty:netty-codec:4.1.101.Final=testRuntimeClasspath\nempty=annotationProcessor\n\n")
+    assert (parsed.fmt, len(parsed.entries)) == ("gradle", 3)
+    assert parsed.entries[0] == Entry("io.netty:netty-codec", "4.1.100.Final", None, "default") and [e.version for e in parsed.entries if "netty" in e.name] == ["4.1.100.Final", "4.1.101.Final"]
+    assert parse("gradle.lockfile", "").entries == () and parse("buildscript-gradle.lockfile", "a:b:1=x\n").entries[0].name == "a:b"
+
+
+@pytest.mark.parametrize("text", ["a:b=x\n", "a:b:1:jar=x\n", "nonsense\n"])
+def test_a_gradle_lockfile_line_that_is_not_group_artifact_version_does_not_parse(text):
+    with pytest.raises(LockError, match="gradle lockfile"):
+        parse("gradle.lockfile", text)

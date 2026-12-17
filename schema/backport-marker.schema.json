@@ -79,6 +79,13 @@
               "image: private-registry",
               "image: not-predicted",
               "dropped-by-demotion",
+              "unpredicted: gradle-resolution",
+              "unpredicted: lock-unparsable",
+              "unpredicted: no-version",
+              "unpredicted: rate-limit",
+              "unpredicted: no-lock",
+              "unpredicted: version-unparsable",
+              "unpredicted: time-budget",
               "picked: full",
               "picked: part",
               "skip: already-present",
@@ -106,7 +113,8 @@
               "skip: unchanged",
               "noop",
               "dry-run",
-              "failed"
+              "failed",
+              "findings: gradle-unresolved"
             ]
           },
           {
@@ -157,7 +165,14 @@
               "image: no-dockerfile",
               "image: private-registry",
               "image: not-predicted",
-              "dropped-by-demotion"
+              "dropped-by-demotion",
+              "unpredicted: gradle-resolution",
+              "unpredicted: lock-unparsable",
+              "unpredicted: no-version",
+              "unpredicted: rate-limit",
+              "unpredicted: no-lock",
+              "unpredicted: version-unparsable",
+              "unpredicted: time-budget"
             ]
           }
         },
@@ -196,6 +211,20 @@
         "additionalProperties": false
       },
       "maxItems": 200
+    },
+    "key_parts": {
+      "type": "object",
+      "propertyNames": {
+        "enum": [
+          "base_sha",
+          "base_digests",
+          "fixable_ids"
+        ]
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{12}$(?!\\n)"
+      }
     }
   }
 }

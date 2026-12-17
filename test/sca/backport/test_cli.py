@@ -70,7 +70,7 @@ def test_backport_schema_requires_the_top_level_fields_and_nothing_else():
     sample = {"schema": 2, "repo": "o/r", "line": "1.0", "base": {"ref": "release-1.0", "sha": "a"}, "dev": {"ref": "development", "sha": "b"}, "triggers": ["fixable"],
               "priority": "routine", "need": {"fixable_ids": [], "hash": "a" * 64, "tier_key": "b" * 64}, "stack": [], "level": 0, "findings_source": "artifact:7",
               "lanes": {"image": {"commits": [], "expected": []}, "deps": {"picks": [], "bumps": [], "closed": []}}, "leftovers": [], "held": [], "lockfiles": [],
-              "prediction": {"scanner": "trivy v0", "before_ids": [], "after_ids": []}, "ci": {"state": None, "head_sha": None, "base_state": None}, "codes": [],
+              "prediction": {"scanner": "trivy v0", "before_ids": [], "after_ids": []}, "closure": [], "resolution": [], "tier_transitions": [], "ci": {"state": None, "head_sha": None, "base_state": None}, "codes": [],
               "branch": {"name": "b", "action": "noop", "prev_sha": None, "head_sha": None}, "pr": {"number": None, "url": None, "action": "none", "label": None},
               "skipped_inputs": [], "dry_run": False, "planned_writes": []}
     validator = jsonschema.Draft202012Validator(schema("backport.schema.json"))

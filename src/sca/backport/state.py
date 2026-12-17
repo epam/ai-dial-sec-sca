@@ -20,6 +20,8 @@ MARKER = re.compile(r"<!-- sca-backport: (\{.*\}) -->")
 STACK_TRAILER = re.compile(r"^(?:\((?:cherry picked from commit|dependency part of commit) [0-9a-f]{40}\)|Backport-(?:Bump|Image): \S.*)$", re.MULTILINE)
 HEX64 = re.compile(r"[0-9a-f]{64}")
 HEX40 = re.compile(r"[0-9a-f]{40}")
+HEX12 = re.compile(r"[0-9a-f]{12}")
+KEY_PARTS = ("base_sha", "base_digests", "fixable_ids")  # the parts of ``tier_key``
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 HELD = re.compile(r"[0-9a-f]{40}|[\w@./+-]{1,150}@[\w.+-]{1,60}>[\w.+-]{1,60}")  # a held pick (sha) or bump (its stack id)
 SOURCE = re.compile(r"artifact(:[0-9]+)?|own-scan")
@@ -29,11 +31,12 @@ REASONS = (
     "hold: major", "hold: wrapper", "hold: min-age", "hold: new-id", "hold: new-direct-dep", "hold: build-logic", "hold: new-source", "hold: unsupported-lock",
     "hold: pm-config", "skip: lock", "skip: conflict", "revert: solver", "not-applied", "image-unfixed", "pending-release", "blocked", "no-fix", "major-only",
     "version-unparsable", "accepted", "no-direct-path", "bump: unsupported-ecosystem", "image: unsupported-build", "image: no-dockerfile",
-    "image: private-registry", "image: not-predicted", "dropped-by-demotion")
+    "image: private-registry", "image: not-predicted", "dropped-by-demotion", "unpredicted: gradle-resolution", "unpredicted: lock-unparsable",
+    "unpredicted: no-version", "unpredicted: rate-limit", "unpredicted: no-lock", "unpredicted: version-unparsable", "unpredicted: time-budget")
 CODES = (*REASONS, "picked: full", "picked: part", "skip: already-present", "skip: empty", "demoted: T2", "demoted: T3", "ci: stale", "ci: red-final",
          "line: base-red", "line: base-moved", "line: no-branch", "line: outside-window", "line: eol", "line: excluded", "line: human-commit", "line: held",
          "line: write-conflict", "line: unsupported-lock", "line: verify-failed", "pr: closed", "pr: marker-lost", "pr: stale", "skip: no-trigger",
-         "skip: not-scheduled", "skip: unchanged", "noop", "dry-run", "failed")
+         "skip: not-scheduled", "skip: unchanged", "noop", "dry-run", "failed", "findings: gradle-unresolved")
 LOCK_CODE = re.compile(r"line: unsupported-lock \((npm|python|java)\)")
 
 
@@ -53,6 +56,7 @@ class Marker:
     leftovers_more: int
     fixable_ids: list[str]
     held: list[dict]  # {"sha", "until"}: a pick held for min-age and the day it is old enough
+    key_parts: dict[str, str] | None = None  # the short hashes of the parts of ``tier_key``; None: an older marker, the parts are unknown
 
 
 def strings(value: Any) -> bool:
@@ -82,7 +86,9 @@ def parse_marker(body: str | None) -> Marker | None:
     except ValueError:
         return None
     ok = (
-        isinstance(m, dict) and set(m) == {"v", *Marker.__dataclass_fields__} and m.get("v") == 2
+        isinstance(m, dict) and set(m) - {"key_parts"} == {"v", *Marker.__dataclass_fields__} - {"key_parts"} and m.get("v") == 2
+        and (m.get("key_parts") is None or isinstance(m["key_parts"], dict) and set(m["key_parts"]) <= set(KEY_PARTS)
+             and all(isinstance(v, str) and HEX12.fullmatch(v) for v in m["key_parts"].values()))
         and all(isinstance(m.get(k), str) and HEX64.fullmatch(m[k]) for k in ("hash", "tier_key"))
         and isinstance(m.get("base_sha"), str) and HEX40.fullmatch(m["base_sha"])
         and isinstance(m.get("findings_source"), str) and SOURCE.fullmatch(m["findings_source"])
@@ -95,7 +101,7 @@ def parse_marker(body: str | None) -> Marker | None:
         and isinstance(m.get("held"), list) and len(m["held"]) <= 200
         and all(isinstance(x, dict) and set(x) == {"sha", "until"} and isinstance(x["sha"], str) and HELD.fullmatch(x["sha"]) and iso_date(x["until"]) for x in m["held"])
     )
-    return Marker(**{k: m[k] for k in Marker.__dataclass_fields__}) if ok else None
+    return Marker(**{k: m.get(k) for k in Marker.__dataclass_fields__}) if ok else None
 
 
 @dataclass(frozen=True)

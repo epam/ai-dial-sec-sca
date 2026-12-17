@@ -20,6 +20,9 @@
     "held",
     "lockfiles",
     "prediction",
+    "closure",
+    "resolution",
+    "tier_transitions",
     "ci",
     "codes",
     "branch",
@@ -131,6 +134,19 @@
         "tier_key": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$(?!\\n)"
+        },
+        "tier_parts": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "base_sha",
+              "base_digests",
+              "fixable_ids"
+            ]
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
@@ -429,7 +445,14 @@
               "image: no-dockerfile",
               "image: private-registry",
               "image: not-predicted",
-              "dropped-by-demotion"
+              "dropped-by-demotion",
+              "unpredicted: gradle-resolution",
+              "unpredicted: lock-unparsable",
+              "unpredicted: no-version",
+              "unpredicted: rate-limit",
+              "unpredicted: no-lock",
+              "unpredicted: version-unparsable",
+              "unpredicted: time-budget"
             ]
           },
           "note": {
@@ -527,6 +550,149 @@
       },
       "additionalProperties": false
     },
+    "closure": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "crosscheck"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "crosscheck": {
+            "enum": [
+              "agree",
+              "trivy-open",
+              "trivy-closed",
+              "n/a"
+            ]
+          },
+          "unpredicted": {
+            "enum": [
+              "unpredicted: gradle-resolution",
+              "unpredicted: lock-unparsable",
+              "unpredicted: no-version",
+              "unpredicted: rate-limit",
+              "unpredicted: no-lock",
+              "unpredicted: version-unparsable",
+              "unpredicted: time-budget"
+            ]
+          }
+        }
+      }
+    },
+    "resolution": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "sha",
+          "seconds",
+          "lockfiles",
+          "failure",
+          "detail",
+          "reused",
+          "used_for_scans"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "sha": {
+            "type": "string"
+          },
+          "seconds": {
+            "type": "number"
+          },
+          "lockfiles": {
+            "type": "integer"
+          },
+          "failure": {
+            "enum": [
+              null,
+              "unpredicted: gradle-resolution",
+              "unpredicted: rate-limit",
+              "unpredicted: time-budget"
+            ]
+          },
+          "reused": {
+            "type": "boolean"
+          },
+          "used_for_scans": {
+            "type": "boolean"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 2500
+          }
+        }
+      }
+    },
+    "tier_transitions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "from",
+          "to",
+          "cause",
+          "ci",
+          "key_parts"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "from": {
+            "enum": [
+              0,
+              2,
+              3,
+              4
+            ]
+          },
+          "to": {
+            "enum": [
+              0,
+              2,
+              3,
+              4
+            ]
+          },
+          "cause": {
+            "enum": [
+              "key-changed",
+              "on-demand",
+              "ci-red",
+              "solver"
+            ]
+          },
+          "ci": {
+            "enum": [
+              null,
+              "green",
+              "red",
+              "pending",
+              "stale"
+            ]
+          },
+          "key_parts": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "base_sha",
+                "base_digests",
+                "fixable_ids",
+                "unknown"
+              ]
+            }
+          }
+        }
+      }
+    },
     "ci": {
       "type": "object",
       "required": [
@@ -596,6 +762,13 @@
               "image: private-registry",
               "image: not-predicted",
               "dropped-by-demotion",
+              "unpredicted: gradle-resolution",
+              "unpredicted: lock-unparsable",
+              "unpredicted: no-version",
+              "unpredicted: rate-limit",
+              "unpredicted: no-lock",
+              "unpredicted: version-unparsable",
+              "unpredicted: time-budget",
               "picked: full",
               "picked: part",
               "skip: already-present",
@@ -623,7 +796,8 @@
               "skip: unchanged",
               "noop",
               "dry-run",
-              "failed"
+              "failed",
+              "findings: gradle-unresolved"
             ]
           },
           {

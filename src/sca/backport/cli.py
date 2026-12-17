@@ -19,7 +19,7 @@ from urllib.parse import quote
 from sca.lib import dump_json
 from sca.lib.outputs import CONTRACT
 
-from . import baseimage, evaluate, findings, gitrepo, image, job, ownscan, policy, publish, render
+from . import baseimage, evaluate, findings, gitrepo, image, job, ownscan, policy, publish, render, resolve
 from .ghapi import GitHub, GitHubError
 from .locks.solver import Locks
 from .registry import Registry
@@ -157,7 +157,7 @@ def evaluate_command(args: argparse.Namespace, gh: GitHub | None, now: datetime 
 
 
 def run_job(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | None = None, registry: Any = None, clone: Any = None,
-            runner: Any = None, scan_image: Any = None) -> int:
+            runner: Any = None, scan_image: Any = None, locks: Locks | None = None, gradle: Any = None) -> int:
     """``sca backport run``: the lanes of one line; the artifact contents go to ``--output-dir``. The hooks are for the tests."""
     try:
         pol, run, gh, registry = prepare(args, gh, now, registry)
@@ -173,10 +173,12 @@ def run_job(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | 
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     url = args.clone_url or f"https://github.com/{args.repo}.git"
     entry = pol.lines.get(args.line)
-    locks = Locks(python=(entry.toolchain.get("python") if entry else None), env={k: v for k, v in os.environ.items() if k.startswith("GPR_")})
+    gpr = {k: v for k, v in os.environ.items() if k.startswith("GPR_")}
+    locks = locks or Locks(python=(entry.toolchain.get("python") if entry else None), env=gpr)
+    gradle = gradle or resolve.script_generator(gpr)
     doc = job.execute(job.Job(gh, args.repo, args.line, run, clone or (lambda dest: gitrepo.clone(url, dest, token)), registry,
                               runner or ownscan.trivy_runner(args.cache_dir, version=args.trivy_version), scan_image or functools.partial(image.trivy_scan, cache_dir=args.cache_dir), args.output_dir, locks,
-                              args.min_release_age_days, args.trivy_version, args.dry_run))
+                              args.min_release_age_days, args.trivy_version, args.dry_run, gradle, gitrepo.auth(token)))
     print(f"{args.line}\t{', '.join(doc['triggers']) or next((c for c in doc['codes'] if c.startswith(('skip', 'line', 'pr', 'noop', 'failed'))), 'none')}"
           f"\tpr={doc['pr']['action']} branch={doc['branch']['action']} closed={len(doc['lanes']['deps']['closed'])} leftovers={len(doc['leftovers'])}")
     failed = "failed" in doc["codes"]

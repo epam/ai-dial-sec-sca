@@ -55,6 +55,7 @@ class Result:
     findings_source: str | None = None
     need: dict[str, Any] | None = None
     tier_key: str | None = None
+    tier_parts: dict[str, str] | None = None  # the short hashes of the parts of ``tier_key`` (the marker keeps them)
     ci: dict[str, Any] | None = None
     pr: int | None = None
     base_sha: str | None = None  # the tip of ``release-X.Y`` the evaluation used
@@ -122,7 +123,8 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
     if found:
         result.priority = need.priority(found.records, own_scan=result.findings_source == "own-scan")
         result.need = need.need(base_sha, digests, fixable, cands.eligible, policy.hashed(line))
-        result.tier_key = need.tier_key(base_sha, digests, found.fixable("lang"), cands.eligible)
+        result.tier_key = need.tier_key(base_sha, digests, found.fixable("lang"))
+        result.tier_parts = need.tier_parts(base_sha, digests, found.fixable("lang"))
     on_branch: set[str] = set()
     ci_red = False
     if open_pr:
@@ -193,7 +195,7 @@ def evaluate(run: Run) -> list[Result]:
 
 def toolchain(gh: GitHub, repo: str, base: str | None, entry: LinePolicy | None) -> dict[str, str]:
     """The tools a run of the line installs: the policy's ``toolchain`` (``node``, ``python``, ``java``) over what the Base tree shows, the
-    ``npm`` and ``poetry`` major (as ``Locks.tool`` reads it) and ``uv`` for a uv.lock. The format comes from the file name, only a
+    ``npm`` and ``poetry`` major (as ``Locks.tool`` reads it), ``uv`` for a uv.lock and ``gradle`` for a Gradle build in the root (the JDKs and Gradle of the version resolution, RD16). The format comes from the file name, only a
     poetry.lock is read (its blob). One major per tool: of several lockfiles the first by path decides, one that needs another major
     gets the ``ToolError`` leftover of the run. A tree or a read that GitHub cannot give leaves the detected part empty: the run decides."""
     found: dict[str, str] = {}
@@ -209,6 +211,9 @@ def toolchain(gh: GitHub, repo: str, base: str | None, entry: LinePolicy | None)
     try:
         tree = gh.get(f"repos/{repo}/git/trees/{base}?recursive=1") if base else {"tree": []}
         locks = {} if tree.get("truncated") else {e["path"]: e.get("sha") for e in tree["tree"] if e["type"] == "blob" and matches(e["path"], LOCKS)}
+        roots = {e["path"] for e in tree["tree"] if e["type"] == "blob" and "/" not in e["path"]}
+        if not tree.get("truncated") and "gradlew" in roots and roots & {"build.gradle", "build.gradle.kts"}:  # the daily scan's test; RD16 resolves it
+            found["gradle"] = "true"
         for path in sorted(locks):
             if matches(path, NPM_LOCKS):
                 major = npm_major(read, path)

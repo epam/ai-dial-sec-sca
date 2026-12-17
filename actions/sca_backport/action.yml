@@ -51,7 +51,7 @@ inputs:
     description: Slug of the GitHub App whose commits are the backport's own (login <slug>[bot])
     default: ""
   toolchain:
-    description: "JSON object {node, npm, poetry, uv, python, java} of the line, from the evaluate matrix (run): installed before the build"
+    description: "JSON object {node, npm, poetry, uv, python, java, gradle} of the line, from the evaluate matrix (run): installed before the build"
     default: "{}"
   output-dir:
     description: Directory for the files the command writes (outputs.json, evaluate.json, backport.json, summary.md ...)
@@ -224,6 +224,24 @@ runs:
       with:
         distribution: temurin
         java-version: ${{ fromJSON(inputs.toolchain || '{}').java }}
+    # A Gradle line (``gradle`` in the toolchain): the JDKs and Gradle the version resolution of RD16 runs on, as in the daily scan (sca_scheduled.yml
+    # of ai-dial-ci); the generator picks the JDK of the wrapper
+    - name: Install the JDKs of Gradle
+      if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').gradle
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with:
+        distribution: temurin
+        java-version: |
+          11
+          17
+          21
+          25
+    - name: Set up Gradle
+      if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').gradle
+      uses: gradle/actions/setup-gradle@f29f5a9d7b09a7c6b29859002d29d24e1674c884 # v5.0.1
+      with:
+        build-scan-publish: false
+        add-job-summary: on-failure
     - name: Evaluate the lines
       id: evaluate
       if: inputs.command == 'evaluate'

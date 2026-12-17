@@ -20,8 +20,8 @@ def test_hashes_are_stable_under_key_and_list_order_and_see_every_part():
 
 
 def test_tier_key_ignores_os_ids_and_the_policy():
-    key = need.tier_key(SHA, {}, ["CVE-1"], ["x"])
-    assert key == need.tier_key(SHA, {}, ["CVE-1"], ["x"]) and key != need.tier_key(SHA, {"i": "d"}, ["CVE-1"], ["x"])
+    key = need.tier_key(SHA, {}, ["CVE-1"])
+    assert key == need.tier_key(SHA, {}, ["CVE-1"]) and key != need.tier_key(SHA, {"i": "d"}, ["CVE-1"])
     w = World()
     first = w.run()["1.2"]
     w.set_report(("1.2.3", [vuln("CVE-1"), vuln("OS-1", cls="os", fixed="1")]))
@@ -45,3 +45,17 @@ def test_triggers_in_order():
     assert got == ["fixable", "dev-commit", "hold-expired", "base-moved", "ci-red", "on-demand"]
     assert need.triggers(["A"], None, SHA, today, new_candidate=False, force=False, ci_red=False) == ["fixable"]
     assert need.triggers([], None, SHA, today, new_candidate=False, force=False, ci_red=False) == []
+
+
+def test_a_new_dev_commit_alone_is_not_in_the_tier_key_and_the_parts_name_what_changed():
+    w = World()
+    first = w.run()["1.2"]
+    w.dev_commit()  # a new candidate: the need hash changes, the tier key does not
+    second = w.run()["1.2"]
+    assert first.need["candidates"] != second.need["candidates"] and first.need["hash"] != second.need["hash"]
+    assert first.tier_key == second.tier_key and first.tier_parts == second.tier_parts
+    parts = need.tier_parts(SHA, {"i": "d"}, ["CVE-1"])
+    assert set(parts) == {"base_sha", "base_digests", "fixable_ids"} and all(len(v) == 12 for v in parts.values())
+    for other, part in [(need.tier_parts("b" * 40, {"i": "d"}, ["CVE-1"]), "base_sha"), (need.tier_parts(SHA, {"i": "e"}, ["CVE-1"]), "base_digests"),
+                        (need.tier_parts(SHA, {"i": "d"}, ["CVE-2"]), "fixable_ids")]:
+        assert [k for k in parts if parts[k] != other[k]] == [part]

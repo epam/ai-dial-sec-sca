@@ -1,5 +1,6 @@
-"""The accounting (9): every in-scope id is closed (deps lane), expected (image lane) or a leftover with exactly one reason of section 11,
-and the closed and expected ids are linked to their picks, bumps or image commits. CVE ids come first, then the engine's other ids."""
+"""The accounting (9): every in-scope id is closed (deps lane, by resolved versions: ``resolve.closure``), expected (image lane) or a leftover with
+exactly one reason of section 11 (an ``unpredicted: ...`` reason when the versions could not be resolved), and the closed and expected ids are
+linked to their picks, bumps or image commits. CVE ids come first, then the engine's other ids."""
 
 from __future__ import annotations
 
@@ -31,8 +32,9 @@ def pick_reason(pick: Pick) -> str:
 
 def account(records: Collection[Record], closed: Collection[str] = (), picks: Collection[Pick] = (), bumps: Bumps | None = None,
             expected: Mapping[str, tuple[str, ...]] | None = None, image: Mapping[str, str] | None = None, dropped: Collection[str] = (),
-            blocked: Collection[str] = (), details: Mapping[str, str] | None = None) -> Accounting:
-    """``records``: the in-scope records of the line; ``closed``: the predicted closed ids; ``picks``, ``bumps``: the deps lane (their holds and
+            blocked: Collection[str] = (), details: Mapping[str, str] | None = None, unpredicted: Mapping[str, str] | None = None) -> Accounting:
+    """``records``: the in-scope records of the line; ``closed``: the ids closed by resolved versions; ``unpredicted``: id -> its ``unpredicted: ...``
+    reason, for the deps ids whose versions could not be resolved (instead of a reason guessed from the picks); ``picks``, ``bumps``: the deps lane (their holds and
     codes explain the leftovers); ``expected``, ``image``: the image lane's expected ids and its reasons per id (``image-unfixed``,
     ``image: ...``); ``dropped``: the lanes a demotion dropped; ``blocked``: ids new since a ``blocked`` branch."""
     bumps = bumps or Bumps()
@@ -46,6 +48,7 @@ def account(records: Collection[Record], closed: Collection[str] = (), picks: Co
         for i in p.held_ids + p.not_applied:
             if p.code.startswith("hold:") or p.code in NOT_APPLIED:
                 explained.setdefault(i, p)
+    touched = {i for p in landed for i in p.closes} | {i for b in bumps.bumps if b.new_sha for i in b.ids}  # the ids of a package a landed commit changed
     attempted = {i: b for b in bumps.bumps for i in b.ids}  # the ids of a package a bump was tried for
     out = Accounting({}, {}, {})
     for vid, recs in by_id.items():
@@ -77,6 +80,10 @@ def account(records: Collection[Record], closed: Collection[str] = (), picks: Co
                 out.leftovers[vid] = pick_reason(held)
                 if held.until:
                     out.until[vid] = held.until
+            if vid in (unpredicted or {}) and (out.leftovers[vid] == "no-direct-path" or vid in touched):
+                out.leftovers[vid] = unpredicted[vid]  # only the default guess and a package the stack changed give way: a hold or a skip stays the reason
+                out.details.pop(vid, None)
+                out.until.pop(vid, None)
         else:
             out.leftovers[vid] = (image or {}).get(vid, "image-unfixed")
             if vid in (details or {}):

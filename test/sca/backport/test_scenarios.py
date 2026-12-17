@@ -7,12 +7,13 @@ import json
 from datetime import timedelta
 
 import pytest
-from sim import ID, NAME, READ, Sim
+from sim import ID, NAME, READ, Npm, Sim
 from worlds import vuln
 
 from sca.backport import state
 from sca.backport.publish import exit_code as publish_exit
 from sca.backport.ghapi import GitHub
+from sca.backport.locks.solver import Locks
 
 
 @pytest.fixture
@@ -64,7 +65,7 @@ def test_1_merge_and_release_a_fresh_branch_only_on_a_new_trigger(sim):
     start = len(sim.fake.calls)
     out = published(sim, doc)
     assert [w["op"] for w in out["writes"]] == ["create-branch", "create-pr"] and out["pr"]["number"] == 1 and sim.pr()["labels"] == [{"name": doc["pr"]["label"]}]
-    assert [m + " " + u for m, u in writes(sim, start)] == ["POST git/blobs", "POST git/trees", "POST git/commits", "POST git/refs", "POST pulls", "POST issues/1/labels"]
+    assert [m + " " + u for m, u in writes(sim, start)] == ["POST git/blobs", "POST git/blobs", "POST git/trees", "POST git/commits", "POST git/refs", "POST pulls", "POST issues/1/labels"]  # manifest and lock
     calls = len(sim.fake.calls)
     assert sim.marker().fixable_ids == [ID] and sim.run()["codes"] == ["skip: no-trigger"] and writes(sim, calls) == []
     tip = sim.fake.refs["heads/sca-backport/release-1.2"]  # the owners merge: release-1.2 moves to the branch, the PR is merged, the release is not cut yet
@@ -88,6 +89,7 @@ def test_2_red_at_tier_0_demotes_to_tier_2_and_green_keeps_it(imaged):
     imaged.ci("failure")
     doc = imaged.run()
     assert doc["triggers"] == ["ci-red"] and doc["level"] == 2 and "demoted: T2" in doc["codes"] and actions(doc) == ("rebuilt", "updated")
+    assert doc["tier_transitions"] == [{"from": 0, "to": 2, "cause": "ci-red", "ci": "red", "key_parts": []}]  # the data of the later D2 count
     assert {x["id"]: x["reason"] for x in doc["leftovers"]} == {"CVE-OS": "dropped-by-demotion"} and len(doc["stack"]) == 1
     old = imaged.fake.refs[NAME]
     published(imaged, doc)  # the branch has the tier 0 commits, the bundle one: no prefix match, all commits on Base under force with the lease
@@ -124,6 +126,7 @@ def test_3_red_down_to_tier_4_then_base_moves_and_the_key_change_wins_over_the_r
     doc = imaged.run()
     assert "base-moved" in doc["triggers"] and "ci-red" not in doc["triggers"] and doc["level"] == 0 and doc["branch"]["action"] == "rebuilt"
     assert len(doc["stack"]) == 2
+    assert doc["tier_transitions"] == [{"from": 4, "to": 0, "cause": "key-changed", "ci": doc["ci"]["state"], "key_parts": ["base_sha"]}]
     published(imaged, doc)
     tip = imaged.fake.refs[NAME]
     assert imaged.fake.ancestors(tip)[2] == doc["base"]["sha"] and imaged.fake.ref_updates[-1]["force"]  # rebuilt on the new Base
@@ -374,5 +377,29 @@ def test_a_relative_output_dir_works(sim, monkeypatch):
     monkeypatch.chdir(sim.tmp)
     args = sim.args(output_dir=Path("rel-out"))
     assert cli.run_job(args, GitHub("t", sim.fake), sim.now, sim.registry, lambda dest: gitrepo.clone(str(sim.origin.path), dest), sim.trivy,
-                       lambda ref, platform: image.Scanned(frozenset(), frozenset())) == 0
+                       lambda ref, platform: image.Scanned(frozenset(), frozenset()), Locks(Npm(), env={})) == 0
     assert (sim.tmp / "rel-out" / "stack.bundle").exists() and json.loads((sim.tmp / "rel-out" / "backport.json").read_text())["pr"]["action"] == "created"
+
+
+def test_a_new_dev_commit_alone_keeps_the_tier_key_and_starts_no_transition(sim):
+    sim.dev("4.17.21")
+    published(sim, sim.run())
+    key = sim.marker().tier_key
+    assert sim.marker().key_parts and set(sim.marker().key_parts) == {"base_sha", "base_digests", "fixable_ids"}
+    sim.dev("4.17.22", message="more")  # a new candidate: the need hash changes, the tier key does not
+    doc = sim.run()
+    assert doc["need"]["tier_key"] == key and doc["tier_transitions"] == [] and doc["level"] == 0
+
+
+def test_only_the_digests_changing_names_base_digests_and_an_old_marker_names_unknown(tmp_path):
+    from types import SimpleNamespace
+
+    from sca.backport import job
+
+    marker = SimpleNamespace(level=0, tier_key="a" * 64, base_sha="b" * 40, key_parts={"base_sha": "1" * 12, "base_digests": "2" * 12, "fixable_ids": "3" * 12})
+    ev = SimpleNamespace(tier_key="c" * 64, tier_parts={"base_sha": "1" * 12, "base_digests": "9" * 12, "fixable_ids": "3" * 12}, ci=None, triggers=[])
+    assert job.transitions(ev, marker, 0) == [{"from": 0, "to": 0, "cause": "key-changed", "ci": None, "key_parts": ["base_digests"]}]
+    old = SimpleNamespace(**{**vars(marker), "key_parts": None})
+    assert job.transitions(ev, old, 0)[0]["key_parts"] == ["unknown"]
+    same = SimpleNamespace(**{**vars(ev), "tier_key": "a" * 64})
+    assert job.transitions(same, marker, 0) == []  # only image or OS ids changed: the key, hence the tier, stays
