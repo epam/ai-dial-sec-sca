@@ -37,9 +37,10 @@ PACKAGE_JSON = ("dependencies", "devDependencies", "peerDependencies", "optional
 CATALOG_TABLES = ("versions", "libraries", "plugins", "bundles")
 GRADLE_BLOCKS = ("dependencies", "plugins")
 FORCE = re.compile(r"^\s*force\b")  # a pin line of ``resolutionStrategy {}``
+USING = re.compile(r"\busing\s*\(?\s*module\s*\(")  # the replacement of a ``dependencySubstitution {}`` rule
 GRADLE_FILES = ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
 POM_DECLARATIONS = ("dependencies", "dependencyManagement")
-VERSION_STRING = (re.compile(r"""((?:['"][\w.\-]+:[\w.\-]+):)[^'":\s)]+"""), re.compile(r"""(\bversion\s*\(?\s*['"])[^'"]+"""))
+VERSION_STRING = (re.compile(r"""((?:['"][\w.\-]+:[\w.\-]+):)[^'":\s)]+"""), re.compile(r"""(\bversion\s*[:=]?\s*\(?\s*['"])[^'"]+"""))
 SOURCE_LINE = re.compile(r"^\s*(?:(?:-i|--index-url|--extra-index-url|--find-links|-f)\b|(?:-e\s+)?(?:(?:git|hg|svn|bzr)\+|[a-z][a-z0-9+.\-]*://)|[\w.\-]+(?:\[[^\]]*\])?\s*@\s*\S)")
 REFERENCE = re.compile(r"\$\{([\w.\-]+)\}|\$(\w+)")
 
@@ -88,7 +89,7 @@ def mask(line: str) -> str:
 
 
 def references(text: str) -> tuple[set[str], set[str]]:
-    """Property names a Gradle file uses on its allowed lines (``dependencies {}``, ``plugins {}``, ``force`` pins) and elsewhere."""
+    """Property names a Gradle file uses on its allowed lines (``dependencies {}``, ``plugins {}``, ``force`` pins, substitution targets) and elsewhere."""
     lines = text.splitlines()
     inner, outer = set(), set()
     for line, flag in zip(lines, allowed_lines(lines)):
@@ -97,13 +98,13 @@ def references(text: str) -> tuple[set[str], set[str]]:
 
 
 def allowed_lines(lines: list[str]) -> list[bool]:
-    pins = inside(lines, ("resolutionStrategy",))
-    return [a or (b and bool(FORCE.match(line))) for line, a, b in zip(lines, inside(lines), pins)]
+    pins, subs = inside(lines, ("resolutionStrategy",)), inside(lines, ("dependencySubstitution",))
+    return [a or (b and bool(FORCE.match(line))) or (c and bool(USING.search(line))) for line, a, b, c in zip(lines, inside(lines), pins, subs)]
 
 
 def gradle_ok(before: str, after: str) -> bool:
     """Every changed line lies in a dependencies or plugins block, or is an existing ``force`` line of a
-    ``resolutionStrategy {}``, and differs only in its version string."""
+    ``resolutionStrategy {}`` or the ``using module(...)`` of a substitution, and differs only in its version string."""
     old, new = before.splitlines(), after.splitlines()
     old_inside, new_inside = allowed_lines(old), allowed_lines(new)
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():

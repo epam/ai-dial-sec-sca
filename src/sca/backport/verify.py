@@ -326,10 +326,10 @@ def manifest_texts(g: Git, rev: str, key: str, to: str) -> tuple[str, list[bumps
     decls, jvm = bumps.declarations(g, tree, key, rev), majors.jvm_files(g, rev)
     if not decls:
         name = next((k for k in declared(jvm).versions if norm(k) == key), None)
-        found = bumps.java_edit(jvm, key, to) if name else "no declaration"
-        if isinstance(found, str):
-            raise Refusal("bump", f"{key}: {found}")
-        return name, decls, found[0]
+        found = bumps.java_position(jvm, key) if name else ("", "no declaration")
+        if isinstance(found, tuple):
+            raise Refusal("bump", f"{key}: {found[1]}")
+        return name, decls, bumps.java_rewrite(found, jvm, to)
     if any(not files.matches(d.path, bumps.SUPPORTED) for d in decls):
         raise Refusal("bump", f"{key}: a declaration in a manifest the bump does not rewrite")
     texts: dict[str, str] = {}

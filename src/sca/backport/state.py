@@ -28,7 +28,7 @@ MARKER_LIMIT = 30000  # characters of the marker JSON
 REASONS = (
     "hold: major", "hold: wrapper", "hold: min-age", "hold: new-id", "hold: new-direct-dep", "hold: build-logic", "hold: new-source", "hold: unsupported-lock",
     "hold: pm-config", "hold: removes-dependency", "skip: lock", "skip: conflict", "revert: solver", "not-applied", "image-unfixed", "pending-release", "blocked", "no-fix", "major-only",
-    "version-unparsable", "accepted", "no-direct-path", "bump: unsupported-ecosystem", "image: unsupported-build", "image: no-dockerfile",
+    "version-unparsable", "accepted", "no-direct-path", "bump: unsupported-ecosystem", "bump: shared-property", "image: unsupported-build", "image: no-dockerfile",
     "image: private-registry", "image: not-predicted", "partial: still-resolved", "unpredicted: gradle-resolution", "unpredicted: lock-unparsable",
     "unpredicted: no-version", "unpredicted: rate-limit", "unpredicted: no-lock", "unpredicted: version-unparsable", "unpredicted: time-budget")
 CODES = (*REASONS, "picked: full", "picked: part", "picked: prerequisite", "skip: no-closure", "skip: already-present", "skip: empty", "line: base-moved", "line: no-branch", "line: outside-window", "line: eol", "line: excluded", "line: human-commit", "line: held",
