@@ -23,7 +23,7 @@ from .change import major_of
 from .files import ecosystem, is_dep, matches
 from .findings import Record
 from .gitrepo import Git
-from .gradle import Poms, declared
+from .gradle import RE_SUBSTITUTED, Poms, declared
 from .locks.parse import LockError, parse
 from .locks.solver import Locks
 from .picks import Stack
@@ -188,6 +188,7 @@ class Position:
     old: str
     covered: set[str]
     sites: list[tuple[str, str]]
+    name: str = ""  # the property or the catalog ``[versions]`` key, for the message
 
 
 COORD = re.compile(r"""['"]([\w.\-]+:[\w.\-]+):(?:\$\{(\w+)\}|\$(\w+))['"]""")  # a coordinate with a property reference
@@ -217,11 +218,11 @@ def java_position(files: Mapping[str, str], pkg: str) -> Position | tuple[str, s
                 old, covered = versions[ref], {k for k, v in libs.values() if k and isinstance(v, dict) and v.get("ref") == ref}
                 site = rf"""(?m)^(\s*{re.escape(ref)}\s*=\s*["']){re.escape(old)}(["'])"""
             elif isinstance(version, str):
-                old, covered = version, {found}
+                old, covered, ref = version, {found}, ""
                 site = rf"""(?m)^(\s*{re.escape(alias)}\s*=\s*(?:\{{[^}}\n]*?\bversion\s*=\s*)?["'](?:[^"':]+:[^"':]+:)?){re.escape(old)}(["'])"""
             else:
                 return UNSUPPORTED, "no version in the catalog entry"
-            return Position(old, covered, [(path, site)]) if re.search(site, text) else (UNSUPPORTED, "the version is not where the catalog says")
+            return Position(old, covered, [(path, site)], ref) if re.search(site, text) else (UNSUPPORTED, "the version is not where the catalog says")
     build = {p: t for p, t in files.items() if p.endswith((".gradle", ".gradle.kts"))}
     uses: dict[str, set[str]] = {}
     outside: dict[str, str] = {}  # property -> a file that uses it beyond dependency versions: a plugin version, a task, a script
@@ -241,9 +242,9 @@ def java_position(files: Mapping[str, str], pkg: str) -> Position | tuple[str, s
             return "bump: shared-property", f"property used outside dependency versions ({outside[prop]})"
         for path, text in files.items():
             if posixpath.basename(path) == "gradle.properties" and (found := re.search(rf"(?m)^\s*{re.escape(prop)}\s*=\s*(\S+)\s*$", text)):
-                return Position(found[1], coords, [(path, rf"(?m)^(\s*{re.escape(prop)}\s*=\s*){re.escape(found[1])}(\s*)$")])
+                return Position(found[1], coords, [(path, rf"(?m)^(\s*{re.escape(prop)}\s*=\s*){re.escape(found[1])}(\s*)$")], prop)
         return UNSUPPORTED, "an ext or extra variable, not a gradle.properties property"
-    seen = [(path, m[1], m[2], m[3]) for path, text in build.items() for pattern in LITERAL for m in pattern.finditer(text) if norm(f"{m[1]}:{m[2]}") == pkg]
+    seen = [(path, m[1], m[2], m[3]) for path, text in build.items() for part in dependency_parts(text) for pattern in LITERAL for m in pattern.finditer(part) if norm(f"{m[1]}:{m[2]}") == pkg]
     old = lowest_of(v for *_, v in seen)
     if old is None:
         return UNSUPPORTED, "a version form the bump does not rewrite"
@@ -256,12 +257,32 @@ def java_position(files: Mapping[str, str], pkg: str) -> Position | tuple[str, s
         rf"""(\bgroup\s*[:=]\s*['"]{re.escape(g)}['"]\s*,\s*name\s*[:=]\s*['"]{re.escape(a)}['"]\s*,\s*version\s*[:=]\s*['"]){re.escape(old)}(['"])""")])
 
 
+def dependency_parts(text: str) -> list[str]:
+    """The text of the allowed lines (``dependencies {}``, ``force`` pins, substitution targets) of a build file, without the replaced module of
+    a ``substitute module(...)``: where a version literal may be a position (6, rule 1)."""
+    return [p for line, ok in zip(text.splitlines(), hygiene.allowed_lines(text.splitlines())) if ok for p in RE_SUBSTITUTED.split(line)]
+
+
 def java_rewrite(position: Position, files: Mapping[str, str], to: str) -> dict[str, str]:
     """The new texts of the files of the ``position`` with its version set to ``to``."""
     texts: dict[str, str] = {}
     for path, site in position.sites:
-        texts[path] = re.sub(site, lambda m: m[1] + to + m[2], texts.get(path, files[path]))
+        text, sub = texts.get(path, files[path]), lambda part: re.sub(site, lambda m: m[1] + to + m[2], part)  # noqa: B023
+        if path.endswith((".gradle", ".gradle.kts")):  # a literal: on the allowed lines only, never in the replaced module of a substitution
+            lines = text.splitlines(True)
+            for n, ok in enumerate(hygiene.allowed_lines(text.splitlines())):
+                if ok:
+                    lines[n] = "".join(p if i % 2 else sub(p) for i, p in enumerate(re.split(f"({RE_SUBSTITUTED.pattern})", lines[n])))
+            text = "".join(lines)
+        else:
+            text = sub(text)
+        texts[path] = text
     return texts
+
+
+def moves(position: Position, to: str) -> str:
+    """The ``Moves:`` value of a shared position: the coordinates it covers and what moves them; empty for one coordinate."""
+    return f"{', '.join(sorted(position.covered))} ({position.name or 'version'} {position.old} -> {to})" if len(position.covered) > 1 else ""
 
 
 def siblings_block(registry, covered: set[str], old: str, to: str) -> str | None:
@@ -475,9 +496,9 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
     return out
 
 
-def message(pkg: str, old: str, new: str, ids: list[str]) -> str:
-    """The message of a bump commit (``publish`` checks the published one against it)."""
-    return f"fix(deps): bump {pkg} from {old} to {new}\n\nCloses: {', '.join(ids)}\n\nBackport-Bump: {pkg}@{old}>{new}\n{LANE}"
+def message(pkg: str, old: str, new: str, ids: list[str], moved: str = "") -> str:
+    """The message of a bump commit (``publish`` checks the published one against it); ``moved``: the ``Moves:`` line of a shared position."""
+    return f"fix(deps): bump {pkg} from {old} to {new}\n\nCloses: {', '.join(ids)}\n" + (f"Moves: {moved}\n" if moved else "") + f"\nBackport-Bump: {pkg}@{old}>{new}\n{LANE}"
 
 
 def why(bump: Bump) -> str:
@@ -526,7 +547,7 @@ def apply(g: Git, bump: Bump, decls: list[Decl], jvm: dict[str, str], pos: Posit
     if g.raw("diff", "--cached", "--quiet", check=False).returncode == 0:
         return undo("")
     bump.files = g.lines("diff", "--cached", "--name-only", "--no-renames")
-    g("commit", "-q", "--author", AUTHOR, "-m", message(bump.pkg, bump.old, bump.new, bump.ids))
+    g("commit", "-q", "--author", AUTHOR, "-m", message(bump.pkg, bump.old, bump.new, bump.ids, moves(pos, bump.new) if pos else ""))
     sha = g("rev-parse", "HEAD")
     files = g.lines("diff", "--name-only", "--no-renames", f"{sha}^1", sha)
     if hold := hygiene.judge(g, sha, files, majors.diff(g, sha, [f for f in files if is_dep(f)], poms), sources, age):

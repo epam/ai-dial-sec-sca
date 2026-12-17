@@ -102,7 +102,7 @@ def test_literals_in_string_and_map_notation_in_every_build_file_are_rewritten_a
     assert edited["build.gradle"] == groovy.replace("1.0'", "1.2'") and edited["sub/build.gradle.kts"] == kotlin.replace("1.0", "1.2")
     assert gradle_ok(groovy, edited["build.gradle"]) and gradle_ok(kotlin, edited["sub/build.gradle.kts"])
     for path in ("buildSrc/build.gradle", "build-logic/conventions.gradle", "settings.gradle"):
-        assert edit({path: 'dependencies { implementation "org.a:lit:1.0" }\n'}, "org.a:lit", "1.1") == ("bump: unsupported-ecosystem", f"literal in build logic ({path})")
+        assert edit({path: 'dependencies {\n    implementation "org.a:lit:1.0"\n}\n'}, "org.a:lit", "1.1") == ("bump: unsupported-ecosystem", f"literal in build logic ({path})")
 
 
 def rec(id_, pkg="lodash", fixed="1.2.0", installed=("1.0.0",), **kw):
@@ -272,7 +272,9 @@ def test_a_shared_property_moves_once_to_the_highest_target_and_the_commit_names
     stack, g, out = bump(Line(git_repo, SHARED), records, published("databind", "core", "annotations"))
     assert [(b.old, b.new, b.code, b.ids) for b in out.bumps] == [("2.15.0", "2.15.6", "", ["CVE-1", "CVE-2", "CVE-3"])] and out.leftovers == {}
     assert shown(g, "gradle.properties") == "jv=2.15.6\nother=1.0\n" and len(g.lines("rev-list", f"{stack.head}..HEAD")) == 1
-    assert "Closes: CVE-1, CVE-2, CVE-3" in g("log", "-1", "--format=%B")
+    assert "Closes: CVE-1, CVE-2, CVE-3\nMoves: " + f"{JACKSON}annotations, {JACKSON}core, {JACKSON}databind (jv 2.15.0 -> 2.15.6)\n" in g("log", "-1", "--format=%B")
+    assert bumps.message("p", "1", "2", ["CVE-1"], "a, b (jv 1 -> 2)") == "fix(deps): bump p from 1 to 2\n\nCloses: CVE-1\nMoves: a, b (jv 1 -> 2)\n\nBackport-Bump: p@1>2\n" + bumps.LANE
+    assert "Moves" not in bumps.message("p", "1", "2", ["CVE-1"])
 
 
 def test_a_shared_property_stays_when_a_sibling_lacks_the_version_and_names_it(git_repo):
@@ -302,7 +304,7 @@ def test_a_sibling_that_would_change_major_or_family_blocks_the_shared_position(
 
 def test_a_property_used_as_a_plugin_version_and_a_literal_in_build_logic_are_leftovers_with_a_detail(git_repo):
     files = {"gradle.properties": "v=1.0\n", "build.gradle": 'plugins {\n    id "x.y" version "${v}"\n}\ndependencies {\n    implementation "org.a:b:$v"\n}\n',
-             "buildSrc/build.gradle": 'dependencies { implementation "org.a:lit:1.0" }\n', "package.json": '{"dependencies": {"capped": ">=1.0.0 <1.1.0"}}\n'}
+             "buildSrc/build.gradle": 'dependencies {\n    implementation "org.a:lit:1.0"\n}\n', "package.json": '{"dependencies": {"capped": ">=1.0.0 <1.1.0"}}\n'}
     records = [rec("CVE-1", "org.a:b", "1.1", ("1.0",)), rec("CVE-2", "org.a:lit", "1.1", ("1.0",)), rec("CVE-3", "capped", "1.2.0", ("1.0.0",))]
     stack, g, out = bump(Line(git_repo, files), records, registry({("maven", "org.a:b"): ["1.0", "1.1"], ("maven", "org.a:lit"): ["1.0", "1.1"]}))
     assert out.leftovers == {"CVE-1": "bump: shared-property", "CVE-2": "bump: unsupported-ecosystem", "CVE-3": "no-direct-path"}
@@ -414,3 +416,13 @@ def test_the_family_filter_accepts_a_later_release_of_the_same_family_only():
     assert bumps.target([mssql], java=True)[0] == "1.0.2-jre11"
     only_jre8 = rec("m", "x:y", "1.0.2-jre8", ("1.0.1-jre11",))
     assert bumps.target([only_jre8], java=True)[0] is None
+
+
+def test_the_replaced_module_of_a_substitution_is_never_a_position_but_its_target_is():
+    text = ("configurations.all {\n    resolutionStrategy {\n        dependencySubstitution {\n            substitute module('org.a:lit:1.0') using module('org.a:lit:1.0') because 'x'\n"
+            "        }\n    }\n}\ndependencies {\n    implementation 'org.a:lit:1.0'\n}\n")
+    edited, old, covered = edit({"build.gradle": text}, "org.a:lit", "1.1")
+    assert old == "1.0" and covered == {"org.a:lit"}
+    assert edited["build.gradle"] == text.replace("using module('org.a:lit:1.0')", "using module('org.a:lit:1.1')").replace("implementation 'org.a:lit:1.0'", "implementation 'org.a:lit:1.1'")
+    only_source = "configurations.all {\n    resolutionStrategy {\n        dependencySubstitution {\n            substitute module('org.a:lit:1.0') using project(':x')\n        }\n    }\n}\n"
+    assert edit({"build.gradle": only_source}, "org.a:lit", "1.1")[0] == "bump: unsupported-ecosystem"

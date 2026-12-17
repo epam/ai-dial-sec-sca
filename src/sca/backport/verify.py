@@ -366,6 +366,9 @@ def check_bump(g: Git, commits: Sequence[Commit]) -> None:
         resolved = bumps.lowest_of(filter(None, [bumps.resolved(g, rev, d) for d in decls] + [bumps.java_version(majors.jvm_files(g, rev), key)]))
         if name != pkg or resolved != (None if unknown else old):
             raise Refusal("bump", f"{c.sha}: {pkg}@{old}, the manifests declare {name}@{resolved}")
+        moved = re.search(r"(?m)^Moves: (.+)$", c.message)
+        if (moved[1] if moved else "") != ("" if decls else bumps.moves(bumps.java_position(majors.jvm_files(g, rev), key), to)):
+            raise Refusal("bump", f"{c.sha}: the Moves line is not the coordinates of the position of {pkg}")
         edits, locks = {p: t for p, t in texts.items() if t != g.show(rev, p)}, {d.lock for d in decls if d.lock}
         if unknown and edits:
             raise Refusal("bump", f"{c.sha}: {pkg} from an unknown version with a manifest rewrite")
@@ -493,7 +496,8 @@ def check_messages(g: Git, doc: Mapping, commits: Sequence[Commit]) -> None:
             if not all(ID.fullmatch(i) for i in wanted) or not set(named) <= set(wanted) <= set(named) | open_ids:
                 raise Refusal("message", f"{c.sha}: the ids of the message are not the closed and the leftover ids of the document")
             pkg, _, change = ids[0].rpartition("@")
-            text = bumps.message(pkg, *change.partition(">")[::2], wanted)
+            moved = re.search(r"(?m)^Moves: (.+)$", c.message)
+            text = bumps.message(pkg, *change.partition(">")[::2], wanted, moved[1] if moved else "")
         if c.message != g.raw("stripspace", input=text.encode("utf-8", "surrogateescape")).stdout.decode("utf-8", "surrogateescape"):
             raise Refusal("message", f"{c.sha}: the message is not the one the {k} producer writes")
 
