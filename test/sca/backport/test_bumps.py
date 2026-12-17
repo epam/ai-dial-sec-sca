@@ -84,6 +84,21 @@ def test_the_target_is_the_highest_engine_target_or_the_shared_rule_on_the_recor
     assert bumps.target([rec("a", upgrades=(("1.0.0", None, "version_unparsable"),))]) == (None, "version-unparsable")
 
 
+def test_a_gradle_target_keeps_the_version_family_of_the_installed_version():
+    guava = "com.google.guava:guava"
+    jre = ("33.4.8-jre",)
+    only_android = rec("a", guava, "33.7.2-android", jre, upgrades=(("33.4.8-jre", "33.7.2-android", None),))
+    assert bumps.target([only_android], java=True) == (None, "no-fix")  # the engine's target is another family, no fixed version of the family
+    assert bumps.target([only_android]) == ("33.7.2-android", "")  # not a Gradle package: the engine target stands
+    both = rec("b", guava, "33.7.2-android, 33.7.2-jre", jre, upgrades=(("33.4.8-jre", "33.7.2-android", None),))
+    assert bumps.target([both], java=True) == ("33.7.2-jre", "")
+    assert bumps.target([rec("c", guava, "33.7.2-android, 33.7.2-jre", jre)], java=True) == ("33.7.2-jre", "")  # own scan: no upgrades
+    assert bumps.target([rec("d", guava, "33.7.2-jre", jre, upgrades=(("33.4.8-jre", "33.7.2-jre", None),))], java=True) == ("33.7.2-jre", "")
+    assert bumps.target([rec("e", guava, "34.0-jre", jre)], java=True) == (None, "major-only")  # the family is there, in another major
+    plain = rec("f", "org.x:plain", "1.2.1, 1.2.1-android", ("1.2.0",))
+    assert bumps.target([plain], java=True) == ("1.2.1", "")  # a plain release stays plain
+
+
 PACKAGE = '{\n  "name": "app",\n  "dependencies": {\n    "lodash": "~1.0.0",\n    "ms": "^2.1.3",\n    "react": "^17.0.0"\n  }\n}\n'
 ALL = {
     "package.json": PACKAGE, "requirements.txt": "six==1.0\n", "pyproject.toml": '[tool.poetry.dependencies]\npython = "^3.9"\nurllib3 = "~1.0.0"\n',
