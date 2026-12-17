@@ -410,7 +410,7 @@ def why(bump: Bump) -> str:
     """The leftover code of the ids of a bump that did not land."""
     if bump.leftover:
         return bump.leftover
-    if bump.code in ("skip: lock", "revert: solver"):
+    if bump.code in ("skip: lock", "skip: conflict", "revert: solver"):
         return "not-applied"
     return "major-only" if bump.code == "hold: major" else bump.code or "no-direct-path"
 

@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
@@ -22,6 +23,7 @@ from .parse import NPM, POETRY, UV, LockError, parse
 Runner = Callable[[list[str], Path, dict[str, str]], tuple[int, str]]
 Reader = Callable[[str], str]  # path in the Base tree -> its text ("" when absent)
 TAIL = 1500
+NEWEST = "newest"  # npm major of lockfileVersion 3: the installed one, when it is 9 or later
 NPM_FLAGS = ["--ignore-scripts", "--no-audit", "--no-fund"]
 SKIP_COPY = (".git", "node_modules", ".venv")
 MANIFESTS = ("package.json", "pyproject.toml")
@@ -35,11 +37,30 @@ class ToolError(RuntimeError):
     """No toolchain of the right major for the lockfile."""
 
 
+NPM_ERROR = re.compile(r"^npm (?:error|ERR!)", re.M)
+
+
+def trimmed(text: str) -> str:
+    """The output kept of a tool: the last ``TAIL`` characters, but the ``npm error`` / ``npm ERR!`` lines first when there are any (the update notices
+    of npm come last and would hide them), then the rest of the tail, within ``TAIL``."""
+    if not NPM_ERROR.search(text):
+        return text[-TAIL:]
+    lines = text.splitlines()
+    errors = "\n".join(l for l in lines if NPM_ERROR.match(l))[:TAIL]
+    return (errors + "\n" + "\n".join(l for l in lines if not NPM_ERROR.match(l))[-TAIL:])[:TAIL]
+
+
+def brief(out: str) -> str:
+    """The reason text of a tool output: the start when it begins with npm error lines, else the last 300 characters."""
+    out = out.strip()
+    return out[:300] if NPM_ERROR.match(out) else out[-300:]
+
+
 def run(cmd: list[str], cwd: Path, env: dict[str, str], timeout: int = 1800) -> tuple[int, str]:
     try:
         done = subprocess.run([shutil.which(cmd[0], path=env.get("PATH")) or cmd[0], *cmd[1:]], cwd=cwd, env=env, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=timeout, check=False)
-        return done.returncode, (done.stdout + done.stderr)[-TAIL:]
+        return done.returncode, trimmed(done.stdout + done.stderr)
     except FileNotFoundError as error:
         return 127, f"command not found: {error}"
     except subprocess.TimeoutExpired:
@@ -56,27 +77,108 @@ def major(text: str) -> int | None:
     return int(found.group()) if found else None
 
 
-def engines_npm(text: str) -> int | None:
+def package_field(text: str, *keys: str) -> str | None:
+    """``engines.npm`` (``keys`` = engines, npm) or ``packageManager`` of a ``package.json`` text, as text."""
     try:
-        wanted = (json.loads(text).get("engines") or {}).get("npm")
+        value = json.loads(text)
+        for key in keys:
+            value = value.get(key)
     except (*PARSE_ERRORS, AttributeError):
         return None
-    return major(str(wanted)) if wanted else None
+    return value if isinstance(value, str) else None
 
 
-def npm_major(read: Reader, lock: str) -> int | None:
-    """The npm major of the Base tree: ``engines.npm`` of the ``package.json`` of the lock's directory, then of the root, then
-    ``npm`` of ``.tool-versions`` in the same two places."""
+def npm_major(read: Reader, lock: str) -> tuple[int | str | None, str | None]:
+    """The npm major of the Base tree and where it came from, in this order: ``engines.npm`` and ``packageManager`` (``npm@X.Y.Z``) of the
+    ``package.json`` of the lock's directory, then of the root, ``npm`` of ``.tool-versions`` in the same two places, then the major the
+    ``lockfileVersion`` implies (Dependabot practice: 1 is npm 6, 2 is npm 8, 3 is ``NEWEST``, the newest the toolchain provides, 9 or later).
+    ``(None, None)`` when no source says."""
+    here = str(PurePosixPath(lock).parent)
+    places = [""] if here in ("", ".") else [here + "/", ""]
+    for source, find in (("engines.npm", lambda p: package_field(read(p + "package.json"), "engines", "npm")),
+                         ("packageManager", lambda p: (m.group(1) if (m := re.fullmatch(r"npm@(\S+)", package_field(read(p + "package.json"), "packageManager") or "")) else None)),
+                         (".tool-versions", lambda p: (m.group(1) if (m := re.search(r"^npm\s+(\S+)", read(p + ".tool-versions"), re.M)) else None))):
+        for place in places:
+            if (found := major(find(place) or "")) is not None:
+                return found, source
+    try:
+        implied = {1: 6, 2: 8, 3: NEWEST}.get(json.loads(read(lock)).get("lockfileVersion"))
+    except (*PARSE_ERRORS, AttributeError):
+        return None, None
+    return implied, "lockfileVersion" if implied else None
+
+
+PYTHONS = ("3.11", "3.12", "3.13", "3.14")  # the Python minors the toolchain offers, lowest first
+CLAUSE = re.compile(r"(\^|~=|~|==|!=|>=|<=|>|<)?v?(\d+(?:\.\d+)*)(\.\*)?")
+
+
+def holds(clause: str, v: tuple[int, ...]) -> bool:
+    """Whether the version ``v`` (three numbers) satisfies one clause of a ``requires-python`` (PEP 440) or Poetry constraint."""
+    found = CLAUSE.fullmatch(clause)
+    if not found:
+        raise ToolError(f"python constraint not understood: {clause!r}")
+    op, text, star = found.groups()
+    n = tuple(int(x) for x in text.split("."))
+    k, pad = len(n), (n + (0, 0, 0))[:3]
+    if op in (None, "=="):
+        return v[:k] == n
+    if op == "!=":
+        return v[:k] != n if star else v != pad
+    if op == "~=":
+        return v >= pad and v[: max(k - 1, 1)] == n[: max(k - 1, 1)]
+    if op in ("^", "~"):
+        i = next((i for i, x in enumerate(n) if x), k - 1) if op == "^" else max(min(k, 2) - 1, 0)
+        return v >= pad and v < (*n[:i], n[i] + 1)[: i + 1] + (0, 0, 0)[: 2 - i]
+    return {">=": v >= pad, "<=": v <= pad, ">": v > pad, "<": v < pad}[op]
+
+
+def admits(spec: str, x: int, y: int) -> bool:
+    """Whether ``spec`` admits some patch of the minor ``x.y``."""
+    alternatives = [re.split(r"\s*,\s*|\s+", re.sub(r"(\^|~=|~|==|!=|>=|<=|>|<)\s+", r"\1", alt.strip())) for alt in re.split(r"\|\|?", spec)]
+    return any(all(holds(c, (x, y, p)) for c in alt if c) for alt in alternatives for p in range(31))
+
+
+def lowest_python(spec: str, source: str) -> str:
+    """The lowest supported minor that admits some patch of it under ``spec``; ``ToolError`` naming the constraint when none does."""
+    for minor in PYTHONS:
+        if admits(spec, *map(int, minor.split("."))):
+            return minor
+    raise ToolError(f"no supported Python ({PYTHONS[0]} to {PYTHONS[-1]}) satisfies {spec!r} ({source})")
+
+
+def python_version(read: Reader, lock: str) -> tuple[str | None, str | None]:
+    """See ``python_spec``: the version alone and its source."""
+    version, source, _ = python_spec(read, lock)
+    return version, source
+
+
+def python_spec(read: Reader, lock: str) -> tuple[str | None, str | None, str | None]:
+    """The Python of the Base tree for a Poetry or uv lockfile and where it came from: ``.python-version`` (the lock's directory, then the root), else
+    the lowest supported minor that the ``requires-python`` (``[project]``) or ``python`` (``[tool.poetry.dependencies]``) of a ``pyproject.toml`` there
+    admits. ``(None, None)`` when no source says; ``ToolError`` when the constraint admits no supported minor."""
     here = str(PurePosixPath(lock).parent)
     places = [""] if here in ("", ".") else [here + "/", ""]
     for place in places:
-        if found := engines_npm(read(place + "package.json")):
-            return found
+        if found := re.match(r"\s*(\d+(?:\.\d+){1,2})\s*$", (read(place + ".python-version").splitlines() or [""])[0]):
+            return found.group(1), ".python-version", None
     for place in places:
-        listed = re.search(r"^npm\s+(\S+)", read(place + ".tool-versions"), re.M)
-        if listed and (found := major(listed.group(1))):
-            return found
-    return None
+        try:
+            data = tomllib.loads(read(place + "pyproject.toml"))
+        except tomllib.TOMLDecodeError:
+            continue
+        for spec, source in (((data.get("project") or {}).get("requires-python"), "requires-python"),
+                             ((((data.get("tool") or {}).get("poetry") or {}).get("dependencies") or {}).get("python"), "tool.poetry.dependencies.python")):
+            if isinstance(spec, str) and spec.strip() not in ("", "*"):
+                return lowest_python(spec, source), source, spec
+    return None, None, None
+
+
+def python_source(read: Reader, lock: str, policy: str | None = None) -> str | None:
+    """Where the Python of a Poetry or uv lockfile comes from: ``policy`` (the line's ``toolchain.python`` wins), else the source of ``python_version``."""
+    try:
+        return "policy" if policy else python_version(read, lock)[1]
+    except ToolError:
+        return None
 
 
 def linked(path: str | Path) -> bool:
@@ -91,9 +193,27 @@ def symlink(root: Path, lock: str) -> str | None:
     return f"{bad} is a symlink" if bad else None
 
 
+def readmes(text: str) -> list[str]:
+    """The readme files a ``pyproject.toml`` declares (``[project] readme`` and ``[tool.poetry] readme``, a string, a list or ``{file = ...}``);
+    ``poetry check`` fails without them. Nothing else a build might read."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return []
+    out = []
+    for declared in ((data.get("project") or {}).get("readme"), ((data.get("tool") or {}).get("poetry") or {}).get("readme")):
+        for item in declared if isinstance(declared, list) else [declared]:
+            item = item.get("file") if isinstance(item, dict) else item
+            if isinstance(item, str) and item not in out:
+                out.append(item)
+    return out
+
+
 def snapshot(root: Path, lock: str, dest: Path) -> str | None:
     """Copy into ``dest`` the files the package manager needs for ``lock`` (manifests, locks, config of its directory tree, so npm
-    workspace members and uv members are there, and the root config); a symlink in that set is a reason, nothing is followed."""
+    workspace members and uv members are there, and the root config, and the readme files a ``pyproject.toml`` declares); a symlink in that set
+    is a reason (the check then fails with it, as for any other file of the set), nothing is followed. A symlinked directory is skipped, not a reason
+    (it holds nothing of the set); the lock's own directory or a parent of it that is one is (``symlink``). A declared readme that is a symlink or under one is a reason; one that is absent, not a regular file, absolute or outside the tree (``..``) is not copied."""
     top = root / PurePosixPath(lock).parent
     for name in PM_CONFIG:
         if linked(root / name):
@@ -101,14 +221,25 @@ def snapshot(root: Path, lock: str, dest: Path) -> str | None:
         if (root / name).is_file():
             shutil.copyfile(root / name, dest / name)
     for directory, dirs, files in os.walk(top):
-        found = [d for d in dirs if linked(Path(directory, d))] + [f for f in files if f in COPY and linked(Path(directory, f))]
+        found = [f for f in files if f in COPY and linked(Path(directory, f))]
         if found:
             return f"{Path(directory, found[0]).relative_to(root).as_posix()} is a symlink"
-        dirs[:] = [d for d in dirs if d not in SKIP_COPY]
+        dirs[:] = [d for d in dirs if d not in SKIP_COPY and not linked(Path(directory, d))]  # a symlinked directory is not walked: nothing of it is copied
         target = dest / Path(directory).relative_to(root)
         for name in (f for f in files if f in COPY):
             target.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(Path(directory, name), target / name)
+        if "pyproject.toml" in files:
+            for name in readmes(Path(directory, "pyproject.toml").read_text("utf-8", errors="replace")):
+                rel = PurePosixPath(name)
+                if rel.is_absolute() or ".." in rel.parts or Path(name).is_absolute():
+                    continue
+                if bad := next((Path(directory, *rel.parts[:i]) for i in range(1, len(rel.parts) + 1) if linked(Path(directory, *rel.parts[:i]))), None):
+                    return f"{bad.relative_to(root).as_posix()} is a symlink"
+                source = Path(directory, name)
+                if source.is_file():
+                    (target / name).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, target / name)
     return None
 
 
@@ -129,19 +260,24 @@ class Locks:
     def __init__(self, runner: Runner = run, python: str | None = None, env: dict[str, str] | None = None) -> None:
         self.runner, self.python, self.explicit = runner, python, dict(env or {})
         self.base = allowlisted(os.environ)
+        self.current: str | None = None  # the Python derived for the lockfile in work (uv gets it as ``UV_PYTHON``)
 
     def go(self, cmd: list[str], cwd: Path) -> tuple[int, str]:
         with tempfile.TemporaryDirectory(prefix="sca-home-") as home:
             env = {**self.base, "HOME": home, "USERPROFILE": home, "APPDATA": home, "LOCALAPPDATA": home, "POETRY_NO_INTERACTION": "1", **self.explicit}
             if cmd[0] == "poetry":
                 env["POETRY_VIRTUALENVS_CREATE"] = "false"
-            if self.python and cmd[0] == "uv":
-                env["UV_PYTHON"] = self.python
+            if cmd[0] == "npm":
+                env["NPM_CONFIG_UPDATE_NOTIFIER"] = "false"  # no update notice among the output lines that name the cause
+            if (self.python or self.current) and cmd[0] == "uv":
+                env["UV_PYTHON"] = self.python or self.current
             return self.runner(cmd, cwd, env)
 
     def tool(self, fmt: str, root: Path, lock: str, read: Reader) -> int | None:
         """The required major of ``npm`` or ``poetry`` (``None``: uv, any stable). Raises ``ToolError`` with the reason when it
         cannot be determined or the installed tool is another major."""
+        if fmt != NPM:
+            self.interpreter(fmt, root, lock, read)
         if fmt == UV:
             return None
         if fmt == POETRY:
@@ -149,14 +285,36 @@ class Locks:
             if wanted is None:
                 raise ToolError("poetry major unknown: the lock has no Poetry header")
         else:
-            wanted = npm_major(read, lock)
+            wanted, source = npm_major(read, lock)
             if wanted is None:
-                raise ToolError("npm major unknown: no engines.npm and no npm in .tool-versions at Base")
+                raise ToolError("npm major unknown: no engines.npm, packageManager, .tool-versions or lockfileVersion at Base")
         name = "npm" if fmt == NPM else "poetry"
         code, out = self.go([name, "--version"], root)
-        if code or major(out.split("version")[-1] if fmt == POETRY else out) != wanted:
-            raise ToolError(f"{name} {wanted} is required, found: {out.strip()[:80]}")
+        found = None if code else major(out.split("version")[-1] if fmt == POETRY else out)
+        if wanted == NEWEST:
+            if found is None or found < 9:
+                raise ToolError(f"npm 9 or later is required (lockfileVersion 3), found: {out.strip()[:80]}")
+            return found
+        if found != wanted:
+            raise ToolError(f"{name} {wanted} is required{f' ({source})' if fmt == NPM else ''}, found: {out.strip()[:80]}")
         return wanted
+
+    def interpreter(self, fmt: str, root: Path, lock: str, read: Reader) -> None:
+        """The Python of a Poetry or uv lockfile: the line's ``toolchain.python`` when the policy has one, else the version of ``python_version``; Poetry
+        runs on the Python on ``PATH``: a ``ToolError`` when that Python is another minor than ``.python-version`` or outside the project constraint
+        (uv is told by ``UV_PYTHON``)."""
+        self.current = None
+        if self.python:
+            return
+        version, source, spec = python_spec(read, lock)
+        if version is None:
+            return
+        self.current = version
+        if fmt == POETRY:
+            code, out = self.go(["python", "--version"], root)
+            got = re.search(r"(\d+)\.(\d+)", out)
+            if code or not got or not (admits(spec, *map(int, got.groups())) if spec else got.groups() == tuple(version.split(".")[:2])):
+                raise ToolError(f"python {spec or version} is required ({source}), found: {out.strip()[:80]}")
 
     def commands(self, fmt: str, wanted: int | None) -> tuple[list[str], list[list[str]]]:
         """The lock-only regeneration, and the check commands that come before it in the temporary copy."""
@@ -179,7 +337,7 @@ class Locks:
             return str(error)
         cmd, _ = self.commands(fmt, wanted)
         code, out = self.go(cmd, root / PurePosixPath(lock).parent)
-        return None if code == 0 else f"{' '.join(cmd)}: {out.strip()[-300:]}"
+        return None if code == 0 else f"{' '.join(cmd)}: {brief(out)}"
 
     def update(self, root: Path, lock: str, pkg: str, version: str, read: Reader | None = None, manifest: tuple[str, str] | None = None) -> str | None:
         """The targeted update of ``pkg`` to ``version`` in ``lock`` in place (5.4 table, column Targeted update; allowed for bumps only,
@@ -211,7 +369,7 @@ class Locks:
             cmd = self.commands(fmt, wanted)[0]
             code, out = self.go(cmd, cwd)
         if code:
-            return f"{' '.join(cmd)}: {out.strip()[-300:]}"
+            return f"{' '.join(cmd)}: {brief(out)}"
         try:
             locked = {e.version for e in parse(lock, (root / lock).read_text("utf-8")).entries if norm(e.name) == norm(pkg)}
         except (LockError, OSError) as error:
@@ -238,11 +396,11 @@ class Locks:
             cwd = copy / PurePosixPath(lock).parent
             if before.fmt == UV:  # ``uv lock --check`` is both the solver and the comparison
                 code, out = self.go(["uv", "lock", "--check"], cwd)
-                return None if code == 0 else f"uv lock --check: {out.strip()[-300:]}"
+                return None if code == 0 else f"uv lock --check: {brief(out)}"
             for step in [*pre, cmd]:
                 code, out = self.go(step, cwd)
                 if code:
-                    return f"{' '.join(step)}: {out.strip()[-300:]}"
+                    return f"{' '.join(step)}: {brief(out)}"
             try:
                 after = parse(lock, (copy / lock).read_text("utf-8"))
             except (LockError, OSError) as error:

@@ -78,11 +78,11 @@ def add_publish_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--output-dir", type=Path, default=Path("publish-out"), help="publish.json of each lane (deps/, image/) and outputs.json (status, pr-urls)")
 
 
-def write_outputs(directory: Path, job_name: str, code: int, **outputs: Any) -> None:
-    """``outputs.json`` of the command (``schema/outputs.schema.json``), for the adapter of the action."""
+def write_outputs(directory: Path, job_name: str, code: int, message: str | None = None, **outputs: Any) -> None:
+    """``outputs.json`` of the command (``schema/outputs.schema.json``), for the adapter of the action; ``message`` is the error text."""
     directory.mkdir(parents=True, exist_ok=True)
     dump_json(directory / "outputs.json", {"contract": CONTRACT, "command": f"backport-{job_name}", "status": "ok" if code == 0 else "error",
-                                           "engine": os.environ.get("SCA_RUN_ENGINE_REF") or None, "message": None, "outputs": outputs})
+                                           "engine": os.environ.get("SCA_RUN_ENGINE_REF") or None, "message": message, "outputs": outputs})
 
 
 class Stop(Exception):
@@ -131,7 +131,7 @@ def run_evaluate(args: argparse.Namespace, gh: GitHub | None = None, now: dateti
     except (Stop, GitHubError) as error:
         print(f"failed: {error}", file=sys.stderr)
         code = error.code if isinstance(error, Stop) else 1
-        write_outputs(args.output_dir, "evaluate", code, matrix=[], codes={})
+        write_outputs(args.output_dir, "evaluate", code, str(error), matrix=[], codes={})
     return code
 
 
@@ -169,7 +169,7 @@ def run_job(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | 
     except (Stop, GitHubError) as error:
         print(f"failed: {error}", file=sys.stderr)
         code = error.code if isinstance(error, Stop) else 1
-        write_outputs(args.output_dir, "run", code, go="false", status="failed")
+        write_outputs(args.output_dir, "run", code, str(error), go="false", status="failed")
         return code
     if run is None:
         print("policy missing or not enabled: repo not touched", file=sys.stderr)
@@ -189,7 +189,7 @@ def run_job(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | 
         print(f"{args.line}\t{doc['lane']}\t{', '.join(doc['triggers']) or next((c for c in doc['codes'] if c.startswith(('skip', 'line', 'pr', 'noop', 'failed'))), 'none')}"
               f"\tpr={doc['pr']['action']} branch={doc['branch']['action']} closed={len(lane.get('closed', ()))} expected={len(lane.get('expected', ()))} leftovers={len(doc['leftovers'])}")
     failed = any("failed" in doc["codes"] for doc in docs)
-    write_outputs(args.output_dir, "run", int(failed), go=str(any(doc["planned_writes"] for doc in docs)).lower(), status="failed" if failed else "ok")
+    write_outputs(args.output_dir, "run", int(failed), "a lane failed" if failed else None, go=str(any(doc["planned_writes"] for doc in docs)).lower(), status="failed" if failed else "ok")
     return int(failed)
 
 
@@ -200,11 +200,11 @@ def publish_job(args: argparse.Namespace, read: GitHub | None = None, write: Git
     token, app = os.environ.get("GITHUB_TOKEN"), os.environ.get("SCA_APP_TOKEN")
     if read is None and not token or write is None and not app and not args.dry_run:
         print("failed: set GITHUB_TOKEN (reads) and SCA_APP_TOKEN (writes)", file=sys.stderr)
-        write_outputs(args.output_dir, "publish", 2, status="failed", **{"pr-urls": ""})
+        write_outputs(args.output_dir, "publish", 2, "no GITHUB_TOKEN or SCA_APP_TOKEN", status="failed", **{"pr-urls": ""})
         return 2
     if not args.repo:
         print("failed: no repo, give --repo or set GITHUB_REPOSITORY", file=sys.stderr)
-        write_outputs(args.output_dir, "publish", 2, status="failed", **{"pr-urls": ""})
+        write_outputs(args.output_dir, "publish", 2, "no repo", status="failed", **{"pr-urls": ""})
         return 2
     url = f"https://github.com/{args.repo}.git"
     read = read or GitHub(token)
@@ -212,7 +212,7 @@ def publish_job(args: argparse.Namespace, read: GitHub | None = None, write: Git
         user_id = args.app_user_id or read.get(f"users/{quote(args.app_slug + '[bot]', safe='')}")["id"]
     except GitHubError as error:
         print(f"failed: the user id of {args.app_slug}[bot]: {error}", file=sys.stderr)
-        write_outputs(args.output_dir, "publish", 1, status="failed", **{"pr-urls": ""})
+        write_outputs(args.output_dir, "publish", 1, f"the user id of {args.app_slug}[bot]: {error}", status="failed", **{"pr-urls": ""})
         return 1
     args.output_dir.mkdir(parents=True, exist_ok=True)
     write = write or GitHub(app or "")

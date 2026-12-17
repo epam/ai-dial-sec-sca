@@ -273,6 +273,13 @@
                     "type": "integer",
                     "minimum": 0
                   },
+                  "closes_by": {
+                    "enum": [
+                      "direct",
+                      "path",
+                      null
+                    ]
+                  },
                   "closes": {
                     "type": "array",
                     "items": {
@@ -342,6 +349,12 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "detail": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
                   }
                 },
                 "additionalProperties": false
@@ -494,6 +507,12 @@
           "entries_without_integrity"
         ],
         "properties": {
+          "npm_major_source": {
+            "type": "string"
+          },
+          "python_source": {
+            "type": "string"
+          },
           "path": {
             "type": "string"
           },
@@ -512,6 +531,9 @@
               },
               "ok": {
                 "type": "boolean"
+              },
+              "detail": {
+                "type": "string"
               }
             },
             "additionalProperties": false

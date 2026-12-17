@@ -52,14 +52,14 @@ class Unresolved(RuntimeError):
         self.reason = reason
 
 
-Generator = Callable[[Path, float], None]  # a Gradle build directory, the seconds it may take -> writes its ``gradle.lockfile`` files; raises ``Unresolved``
+Generator = Callable[[Path, float], list[str] | None]  # a Gradle build directory, the seconds it may take -> writes its ``gradle.lockfile`` files, returns the texts of the graph files of the same run (None: it has none); raises ``Unresolved``
 
 
 def script_generator(env: Mapping[str, str] | None = None) -> Generator:
     """The daily scan's generator (``generate_lockfiles.sh``: ``sca java`` picks the JDK of the wrapper, 3 attempts with pauses on a timeout or a
     repository outage or rate limit), run with ``env`` (``GPR_*``), the interpreter of the engine and the time it may take (the attempt timeout is
     capped by it, the whole run is killed at it: ``time-budget``). It says ``gradle-failure: rate-limit`` when the logs of the last attempt show HTTP 429."""
-    def run(tree: Path, seconds: float) -> None:
+    def run(tree: Path, seconds: float) -> list[str]:
         limit = {"GRADLE_ATTEMPT_TIMEOUT": f"{max(1, min(ATTEMPT_TIMEOUT, int(seconds)))}s"}
         with tempfile.TemporaryDirectory(prefix="sca-gradle-graph-") as graph, tempfile.TemporaryDirectory(prefix="sca-gradle-out-") as out:
             # its own session (POSIX): at the budget the whole process group dies, Gradle and its daemons with the script
@@ -71,9 +71,11 @@ def script_generator(env: Mapping[str, str] | None = None) -> Generator:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.communicate()
                 raise Unresolved(TIME_BUDGET, "gradle: the time budget of the line ran out") from error
+            texts = [p.read_text("utf-8", "replace") for p in sorted(Path(graph, "graph").glob("*.json")) if p.is_file() and not p.is_symlink()]
         if proc.returncode:
             rate = stdout.strip().endswith("gradle-failure: rate-limit")
             raise Unresolved(RATE_LIMIT if rate else GRADLE_FAILED, f"gradle: {tail(stderr + chr(10) + stdout)}")  # stdout last: the Gradle log and the class line are the end of the tail
+        return texts
 
     return run
 
@@ -132,6 +134,7 @@ class Gradle:
     generate: Generator
     budget: float = RESOLUTION_BUDGET
     cache: dict[str, dict[str, str] | Unresolved] = field(default_factory=dict)
+    graphs: dict[str, list[str]] = field(default_factory=dict)  # build key -> the texts of the graph files of its run (none: a generator without a graph)
     runs: list[dict] = field(default_factory=list)  # ``backport.json`` ``resolution``
     failed: bool = False  # a resolution failed: the scans stop reading generated lockfiles (see ``scan_files``)
     noted: set[str] = field(default_factory=set)
@@ -144,7 +147,7 @@ class Gradle:
             return {}
         key, reused = build_key(g, sha), True
         if key not in self.cache:
-            self.cache[key], reused = self.resolve(g, sha), False
+            self.cache[key], reused = self.resolve(g, sha, key), False
         found = self.cache[key]
         if reused and not any(r["sha"] == sha for r in self.runs):
             self.runs.append({"sha": sha, "seconds": 0.0, "lockfiles": 0 if isinstance(found, Unresolved) else len(found),
@@ -153,7 +156,15 @@ class Gradle:
             raise found
         return found
 
-    def resolve(self, g: Git, sha: str) -> dict[str, str] | Unresolved:
+    def edges(self, g: Git, rev: str) -> list[str]:
+        """The graph files (texts) of the resolution of ``rev``; none without a Gradle build, after a failed resolution or from a generator without a graph."""
+        try:
+            self.lockfiles(g, rev)
+        except Unresolved:
+            return []
+        return self.graphs.get(build_key(g, g("rev-parse", f"{rev}^{{commit}}")), [])
+
+    def resolve(self, g: Git, sha: str, key: str) -> dict[str, str] | Unresolved:
         start, found, failure = time.monotonic(), {}, None
         left = self.budget - sum(r["seconds"] for r in self.runs)
         if left <= 0:
@@ -167,8 +178,9 @@ class Gradle:
                 try:
                     if lfs:
                         lfs_tree(g, sha, tree, start + left, self.git_env)
-                    self.generate(tree, start + left - time.monotonic())
+                    graph = self.generate(tree, start + left - time.monotonic())
                     found = {p.relative_to(tree).as_posix(): p.read_text("utf-8", "replace") for p in sorted(tree.rglob("*.lockfile")) if p.is_file() and not p.is_symlink()}
+                    self.graphs[key] = list(graph or ())
                 except Unresolved as error:
                     failure = error
                 finally:

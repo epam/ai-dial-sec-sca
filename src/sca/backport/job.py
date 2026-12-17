@@ -6,6 +6,7 @@ the result is a dry run. A failure of one lane leaves the other written (N.2).""
 from __future__ import annotations
 
 import json
+import posixpath
 import subprocess
 import tempfile
 from collections.abc import Callable, Mapping
@@ -17,7 +18,7 @@ from typing import Any
 
 from sca.rules import norm
 
-from . import account, bumps, evaluate, hygiene, image, ownscan, picks, predict, reconcile, render, resolve, result, state
+from . import account, bumps, evaluate, graph, hygiene, image, ownscan, picks, predict, reconcile, render, resolve, result, state
 from .ghapi import GitHub, GitHubError
 from .gitrepo import Git
 from .gradle import Poms
@@ -184,20 +185,43 @@ def build(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
     g, records = t.tree(), list(found.records)
     g("checkout", "-q", "-B", picks.BRANCH, base_sha)
     g("reset", "-q", "--hard")
-    if lane == "deps":
-        built = build_deps(t, ev, g, records)
-        if built.stack and built.stack.unsolved:  # the solver check failed with no lock-only pick left to revert (5.4): nothing is delivered, an open PR is left as is
-            built = unapplied(built)  # the lane is ``skip: lock`` and its ids ``not-applied``
-    else:
-        built = build_image(t, ev, g, records, found, base_sha)
-    head = g("rev-parse", "HEAD")
-    clo, pred = resolve.Closure(frozenset(), {}, {}), {"scanner": "unavailable: nothing delivered", "before_ids": [], "after_ids": []}
-    if lane == "deps" and built.stack and not built.failed:  # closure by resolved versions (RD16); the Trivy diff of Base and the result is its cross-check
+
+    def judge(built):
+        """The closure of the built stack by resolved versions (RD16); the Trivy diff of Base and the result is its cross-check."""
+        head = g("rev-parse", "HEAD")
+        if not built.stack or built.failed:
+            return resolve.Closure(frozenset(), {}, {}), {"scanner": "unavailable: nothing delivered", "before_ids": [], "after_ids": []}
         after = {f.id for f in t.scanner.scan(g, head)}
         before = resolve.read(g, base_sha, t.gradle)
         clo = resolve.closure(records, before, resolve.read(g, head, None if before.failures.get("maven") else t.gradle), built.base_ids, after)  # a failed Base resolution needs no second one
         fixable = found.fixable_for("deps")
-        pred = {"scanner": f"trivy {j.trivy_version}", "before_ids": [i for i in fixable if i in built.base_ids], "after_ids": sorted(after & set(fixable))}
+        return clo, {"scanner": f"trivy {j.trivy_version}", "before_ids": [i for i in fixable if i in built.base_ids], "after_ids": sorted(after & set(fixable))}
+
+    def deps(drop):
+        built = build_deps(t, ev, g, records, drop)
+        if built.stack and built.stack.unsolved:  # the solver check failed with no lock-only pick left to revert (5.4): nothing is delivered, an open PR is left as is
+            built = unapplied(built)  # the lane is ``skip: lock`` and its ids ``not-applied``
+        return (built, *judge(built))
+
+    if lane == "deps":
+        built, clo, pred = deps(frozenset())
+        if gone := unconfirmed(built, clo):
+            g("checkout", "-q", "-B", picks.BRANCH, base_sha)  # 5.2 rule 5: a pick linked by a path only that the closure does not confirm is not delivered; the stack is built once more
+            g("reset", "-q", "--hard")
+            built, clo, pred = deps(frozenset(gone))
+        while gone := unconfirmed(built, clo):  # no second rebuild: the commits that remain are replayed without them
+            remove_picks(g, built, base_sha, gone, t.j.locks)
+            clo, pred = judge(built)
+        for p in built.stack.picks if built.stack else ():
+            p.closes = sorted({*p.closes, *(claim(built, p) & clo.closed if p.new_sha else ())})  # the path ids the closure confirmed
+    else:
+        built, clo, pred = build_image(t, ev, g, records, found, base_sha), resolve.Closure(frozenset(), {}, {}), {"scanner": "unavailable: nothing delivered", "before_ids": [], "after_ids": []}
+    if lane == "deps" and built.stack and not built.failed:  # the lockfiles the picks change (measured at the last pick) and those only a bump changes, with the source of their npm major
+        last = next((p.new_sha for p in reversed(built.stack.picks) if p.new_sha), None)
+        python = t.j.locks.python if t.j.locks else None
+        own = picks.lockfiles(g, base_sha, last, python)[0] if last else []
+        built.stack.lockfiles = own + [x for x in picks.lockfiles(g, base_sha, python=python)[0] if x["path"] not in {y["path"] for y in own}]
+    head = g("rev-parse", "HEAD")
     acct = account.account(lane, records, clo.closed, built.stack.picks if built.stack else (), built.bumps, built.expected, built.reasons,
                            details=built.details, unpredicted=clo.unpredicted, remaining=clo.remaining)
     messages = g.raw("log", "--reverse", "--format=%B%x00", f"{base_sha}..HEAD").stdout.decode("utf-8", "replace").split("\0")
@@ -229,7 +253,72 @@ def build(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
     return doc, render.body(doc) if verdict.pr in ("created", "updated") else None
 
 
-def build_deps(t: Tools, ev: evaluate.Result, g: Git, records: list) -> SimpleNamespace:
+def claim(built: SimpleNamespace, pick: picks.Pick) -> set[str]:
+    """The ids a path pick may be credited with: its claim, but not an id a bump of the stack closes directly."""
+    return set(pick.via_path) - {i for b in built.bumps.bumps if b.new_sha for i in b.ids}
+
+
+def unconfirmed(built: SimpleNamespace, clo: resolve.Closure) -> set[str]:
+    """The dev shas of the landed path-only picks whose claim the closure did not confirm (an unpredicted id is not confirmed either)."""
+    if not built.stack or built.failed:
+        return set()
+    return {p.sha for p in built.stack.picks if p.new_sha and p.closes_by == "path" and not claim(built, p) & clo.closed}
+
+
+def replay(g: Git, base_sha: str, commits: list[str], dropped: set[str]) -> tuple[str | None, dict[str, str]]:
+    """The ``commits`` except ``dropped`` cherry-picked on Base in order; the first that conflicts (or None) and the new id of each replayed one."""
+    g("reset", "-q", "--hard", base_sha)
+    moved = {}
+    for sha in commits:
+        if sha in dropped:
+            continue
+        if g.raw("cherry-pick", "--allow-empty", "--keep-redundant-commits", sha, check=False).returncode:
+            g.raw("cherry-pick", "--abort", check=False)
+            return sha, moved
+        moved[sha] = g("rev-parse", "HEAD")
+    return None, moved
+
+
+def remove_picks(g: Git, built: SimpleNamespace, base_sha: str, gone: set[str], locks: Locks | None = None) -> None:
+    """Take the landed picks of the dev shas ``gone`` out of the built stack without a rebuild (no scan of its own): the other commits are replayed on
+    Base in their order and the lockfiles the replay touched pass the solver check. A commit that conflicts, or the newest one that touches a lockfile
+    that fails the check, is taken out too, one per round, and the replay starts again: a pick ends ``skip: conflict`` with its direct ids ``not-applied``,
+    a bump leaves its ids ``not-applied``. The removed picks end ``skip: no-closure``."""
+    commits = g.lines("rev-list", "--reverse", f"{base_sha}..HEAD")  # the picks and the bumps on top of them
+    dropped = {p.new_sha for p in built.stack.picks if p.sha in gone and p.new_sha}
+    out: dict[str, str] = {}  # commit -> why it went out besides the removal
+    show = lambda path: g.show(base_sha, path)  # noqa: E731
+    while True:
+        bad, moved = replay(g, base_sha, commits, dropped)
+        reason = "does not replay on Base without the removed pick"
+        if bad is None and locks:
+            failing = next(((path, why) for path in picks.lockfiles(g, base_sha)[1] if (why := locks.check(g.path, path, show))), None)
+            if failing:
+                near = {failing[0], *(posixpath.join(posixpath.dirname(failing[0]), m) for m in picks.MANIFESTS)}  # the lockfile and the manifests beside it
+                bad = next((c for c in reversed(commits) if c not in dropped and near & set(g.lines("diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", c))), None)
+                if bad is None:
+                    raise RuntimeError(f"{failing[0]}: {failing[1]}")
+                reason = f"{failing[0]}: {failing[1]}"
+        if bad is None:
+            break
+        dropped.add(bad)
+        out[bad] = reason
+    kept = [c for c in commits if c in {p.new_sha for p in built.stack.picks} and c not in dropped]
+    built.stack.head = moved[kept[-1]] if kept else base_sha  # the head of the picks, as ``picks.run`` leaves it
+    for p in built.stack.picks:
+        if p.sha in gone and p.new_sha:
+            p.code, p.detail, p.new_sha, p.locks, p.how, p.closing, p.via_path, p.closes = "skip: no-closure", (), None, [], "", [], [], []
+        elif p.new_sha in out:
+            p.code, p.detail, p.new_sha, p.locks, p.how, p.not_applied, p.closes = "skip: conflict", (out[p.new_sha],), None, [], "", p.direct, []
+        elif p.new_sha:
+            p.new_sha = moved[p.new_sha]
+    lost = {i for b in built.bumps.bumps if b.new_sha in out for i in b.ids}
+    built.bumps.bumps = [replace(b, new_sha=None, code="skip: conflict", detail=(out[b.new_sha],)) if b.new_sha in out else replace(b, new_sha=moved[b.new_sha]) if b.new_sha else b
+                         for b in built.bumps.bumps]
+    built.bumps.leftovers = {**built.bumps.leftovers, **dict.fromkeys(lost, "not-applied")}
+
+
+def build_deps(t: Tools, ev: evaluate.Result, g: Git, records: list, drop: frozenset[str] = frozenset()) -> SimpleNamespace:
     """The deps lane on the checkout at Base: picks, locks, bumps, with the ``new-id`` rounds (5.5 rule 2). Nothing without a stack (``no_deps``)."""
     j, run, base_sha = t.j, t.run, ev.base_sha
     out = SimpleNamespace(stack=None, bumps=bumps.Bumps(), lane=image.Lane(), expected=None, reasons=None, details=None, base_ids=set(), failed=False)
@@ -241,9 +330,10 @@ def build_deps(t: Tools, ev: evaluate.Result, g: Git, records: list) -> SimpleNa
         why = "unavailable: trivy is not installed" if isinstance(error, FileNotFoundError) else f"unavailable: {error}"[:200]
         raise ownscan.ScanError(f"the after-scan cannot run, {why}") from error
     poms, age = Poms(j.registry), hygiene.Age(j.registry, j.min_age_days, run.now)
+    parents = graph.parents(g.lines("ls-tree", "-r", "--name-only", base_sha), lambda path: g.show(base_sha, path), t.gradle.edges(g, base_sha) if t.gradle else ())  # the dependency paths of Base (5.2 rule 5)
 
     def attempt(held):
-        s = picks.run(g, base_sha, run.dev_sha, poms, records, locks=j.locks, allowed=run.policy.allowed_registries, age=age, held=held)
+        s = picks.run(g, base_sha, run.dev_sha, poms, records, locks=j.locks, allowed=run.policy.allowed_registries, age=age, held=held, parents=parents, drop=drop)
         b = bumps.run(g, s, records, poms, j.locks, j.registry, run.policy.allowed_registries, age, held)
         names = {p.sha: hygiene.commit_packages(g, p.sha, poms) for p in s.picks if p.new_sha}
         names |= {norm(x.pkg): {(norm(x.pkg), x.new)} for x in b.bumps if x.new_sha}
@@ -256,7 +346,8 @@ def build_deps(t: Tools, ev: evaluate.Result, g: Git, records: list) -> SimpleNa
 
 def unapplied(built: SimpleNamespace) -> SimpleNamespace:
     """The deps lane when the solver check failed and no PR exists: nothing is delivered, the ids of every pick and bump that landed are ``not-applied``."""
-    built.stack.picks = [replace(p, new_sha=None, code="revert: solver", not_applied=sorted({*p.closes, *p.not_applied})) if p.new_sha else p for p in built.stack.picks]
+    why = tuple(f"{path}: {reason}" for path, reason in built.stack.unsolved.items())  # the solver's reason is the detail of every pick it took out
+    built.stack.picks = [replace(p, new_sha=None, code="revert: solver", detail=why, not_applied=sorted({*p.closes, *p.not_applied})) if p.new_sha else p for p in built.stack.picks]
     lost = {i for b in built.bumps.bumps if b.new_sha for i in b.ids}
     built.bumps = bumps.Bumps([replace(b, new_sha=None) if b.new_sha else b for b in built.bumps.bumps], {**built.bumps.leftovers, **dict.fromkeys(lost, "not-applied")}, built.bumps.details)
     built.failed = True

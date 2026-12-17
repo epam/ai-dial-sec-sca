@@ -11,7 +11,9 @@ from .candidates import named
 
 ENV = {**os.environ, "GIT_COMMITTER_NAME": "sca-backport", "GIT_COMMITTER_EMAIL": "sca-backport@users.noreply.github.com",
        "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true"}
-CONFIG = ["-c", "core.autocrlf=false", "-c", "core.quotepath=false", "-c", "commit.gpgsign=false", "-c", "core.safecrlf=false"]
+# no background gc or maintenance in the throwaway clones: a detached ``gc --auto`` still writing the pack dir breaks the removal of the clone
+CONFIG = ["-c", "core.autocrlf=false", "-c", "core.quotepath=false", "-c", "commit.gpgsign=false", "-c", "core.safecrlf=false", "-c", "gc.auto=0",
+          "-c", "maintenance.auto=false"]
 
 
 class Git:
