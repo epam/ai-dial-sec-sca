@@ -52,11 +52,22 @@ def test_commit_statuses_count_for_required_contexts(status, expected):
     assert state(w, sha, names=("ci/x",), hours=48) == expected
 
 
-def test_pending_longer_than_the_limit_is_stale_and_no_required_check_is_green():
+def test_pending_longer_than_the_limit_is_stale():
     w = World()
     old = w.fake.add_commit("old", [w.root], date=(NOW - timedelta(hours=30)).isoformat())
     assert state(w, old, hours=24) == "stale" and state(w, old, hours=48) == "pending"
-    assert state(w, old, names=()) == "green"
+
+
+def test_with_no_required_check_every_check_run_and_status_on_the_head_counts():
+    w = World()
+    sha = w.fake.add_commit("head", [w.root])
+    assert state(w, sha, names=()) == "green"  # nothing reported at all
+    w.fake.check_runs[sha] = [run(name="build"), run(name="lint", conclusion="failure")]
+    assert state(w, sha, names=()) == "red" and state(w, sha, names=("build",)) == "green"
+    w.fake.check_runs[sha] = [run(name="build"), run(name="lint", status="in_progress", conclusion=None)]
+    assert state(w, sha, names=(), hours=10**6) == "pending"
+    w.fake.check_runs[sha] = [run(name="build"), run(name="lint")]
+    assert state(w, sha, names=()) == "green"
 
 
 def test_required_checks_are_the_union_of_rulesets_and_classic_protection():

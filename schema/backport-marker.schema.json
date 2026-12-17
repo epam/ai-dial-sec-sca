@@ -116,7 +116,6 @@
               "skip: empty",
               "ci: stale",
               "ci: red-grace",
-              "level: closing-only",
               "ci: red-final",
               "line: base-red",
               "line: base-moved",

@@ -166,7 +166,6 @@
     "level": {
       "enum": [
         "full",
-        "closing-only",
         "stopped"
       ]
     },
@@ -687,14 +686,12 @@
           "from": {
             "enum": [
               "full",
-              "closing-only",
               "stopped"
             ]
           },
           "to": {
             "enum": [
               "full",
-              "closing-only",
               "stopped"
             ]
           },
@@ -812,7 +809,6 @@
               "skip: empty",
               "ci: stale",
               "ci: red-grace",
-              "level: closing-only",
               "ci: red-final",
               "line: base-red",
               "line: base-moved",

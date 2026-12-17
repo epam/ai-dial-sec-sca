@@ -239,7 +239,7 @@ class Sim:
         return {"Results": [{"Target": "package.json", "Class": "lang-pkgs", "Type": "npm", "Vulnerabilities": [
             {"VulnerabilityID": i, "PkgName": "lodash", "InstalledVersion": version, "FixedVersion": "4.17.21", "Severity": "HIGH"} for i in self.scan_ids] if bad else []}]}
 
-    def run(self, dry: bool = False, lane: str = "deps", **over) -> dict:
+    def run(self, dry: bool = False, lane: str = "deps", failed: bool = False, **over) -> dict:
         """One run of the line (both lanes); returns the ``backport.json`` of ``lane``, ``self.docs`` has both, ``self.out`` is the directory of the
         deps lane and ``self.root`` the output directory."""
         self.runs += 1
@@ -248,7 +248,7 @@ class Sim:
         args = self.args(dry_run=dry, **over)
         code = cli.run_job(args, GitHub("t", self.fake), self.now, self.registry, lambda dest: gitrepo.clone(str(self.origin.path), dest), self.trivy,
                            lambda ref, platform: image.Scanned(frozenset(), frozenset({"musl"})), Locks(Npm(), env={}), self.gradle or Generator())
-        assert code == 0
+        assert code == int(failed)
         assert {m for m, _ in self.fake.calls[calls:]} == {"GET"}  # a run writes nothing to GitHub
         self.root, self.out = args.output_dir, args.output_dir / "deps"
         self.docs = {}

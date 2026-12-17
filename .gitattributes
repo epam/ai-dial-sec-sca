@@ -1,1 +1,3 @@
 test/sca/golden/* -text
+*.sh text eol=lf
+*.init.gradle text eol=lf

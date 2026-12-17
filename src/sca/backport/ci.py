@@ -54,14 +54,12 @@ def check(run: dict | None, status: dict | None) -> str:
 
 def read(gh: GitHub, repo: str, names: set[str], sha: str, now: datetime, stale_after: timedelta) -> Ci:
     """``red`` when a required check failed, else ``pending`` (``stale`` when the head is older than
-    ``stale_after``), else ``green``; no required check is ``green``."""
-    if not names:
-        return Ci(GREEN, sha)
+    ``stale_after``), else ``green``. ``names`` empty (no required check, none listed): every check run and status on the head counts (spec 00, 4)."""
     runs = {r["name"]: r for r in gh.pages(f"repos/{repo}/commits/{sha}/check-runs?filter=latest&per_page=100", "check_runs")}
     statuses: dict[str, dict] = {}
     for status in gh.pages(f"repos/{repo}/commits/{sha}/statuses?per_page=100"):  # newest first
         statuses.setdefault(status["context"], status)
-    states = {name: check(runs.get(name), statuses.get(name)) for name in names}
+    states = {name: check(runs.get(name), statuses.get(name)) for name in names or {*runs, *statuses}}
     if RED in states.values():
         stamps = [(runs[n].get("completed_at") if n in runs else statuses[n].get("updated_at")) for n, v in states.items() if v == RED]
         return Ci(RED, sha, max((datetime.fromisoformat(t.replace("Z", "+00:00")) for t in stamps if t), default=None))

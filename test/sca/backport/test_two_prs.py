@@ -102,3 +102,66 @@ def test_a_red_check_inside_the_grace_is_no_trigger_and_after_restart_after_days
     imaged.run()
     image = imaged.docs["image"]
     assert "restart-after" in image["triggers"] and image["level"] == "full" and image["level_transitions"][0]["cause"] == "restart-after"
+
+
+def test_7_two_runs_from_one_state_plan_the_same_writes_per_lane_and_a_rerun_of_the_artifact_writes_nothing(imaged):
+    imaged.run()
+    first = {l: d["planned_writes"] for l, d in imaged.docs.items()}
+    old_root = imaged.root
+    imaged.run()
+    assert {l: d["planned_writes"] for l, d in imaged.docs.items()} == first and all(first.values())
+    imaged.publish_real()
+    prs, tips, start = [dict(p) for p in imaged.fake.prs], {l: imaged.fake.refs[NAMES[l]] for l in NAMES}, len(imaged.fake.calls)
+    imaged.root = old_root  # the same artifact again: the rerun rule per lane, the PRs as they are, no write
+    out = imaged.publish_real()
+    assert [(r["branch"]["action"], r["pr"]["action"], r["writes"]) for r in imaged.published.values()] == [("noop", "none", [])] * 2 and out["writes"] == []
+    assert writes(imaged, start) == [] and imaged.fake.prs == prs and {l: imaged.fake.refs[NAMES[l]] for l in NAMES} == tips
+
+
+def test_8_base_moving_after_the_run_refuses_the_branch_write_and_the_next_run_rebuilds_both_lanes(imaged):
+    both(imaged)
+    imaged.dev("4.17.21", "bump other", other="1.1.0")  # a new pick for the deps branch
+    imaged.set_findings([imaged.os_vuln(), vuln("CVE-1", fixed="4.17.21")], age=timedelta(hours=1))
+    imaged.run()
+    start, tips = len(imaged.fake.calls), {l: imaged.fake.refs[NAMES[l]] for l in NAMES}
+    imaged.fake.before("git/ref/heads/release-1.2", imaged.hotfix)  # a hotfix lands between the run and its publish
+    imaged.publish_real()
+    assert ("line: base-moved" in imaged.published["deps"]["codes"], imaged.published["deps"]["writes"]) == (True, [])  # a lane that writes a branch reads Base and refuses
+    assert imaged.published["image"]["writes"] == []
+    assert {l: imaged.fake.refs[NAMES[l]] for l in NAMES} == tips
+    new = imaged.origin.git("rev-parse", "release-1.2")
+    imaged.run()
+    assert all("base-moved" in d["triggers"] and d["base"]["sha"] == new and d["branch"]["action"] == "rebuilt" for d in imaged.docs.values())
+    imaged.publish_real()
+    assert {imaged.fake.ancestors(imaged.fake.refs[NAMES[l]])[len(d["stack"])] for l, d in imaged.docs.items()} == {new}
+    assert imaged.marker("deps").base_sha == imaged.marker("image").base_sha == new
+
+
+def test_a_lane_that_fails_leaves_the_other_lane_written(imaged, monkeypatch):
+    from sca.backport import job
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("registry unreachable")
+
+    monkeypatch.setattr(job, "build_image", broken)
+    imaged.run(failed=True)
+    assert "failed" in imaged.docs["image"]["codes"] and "registry unreachable" in imaged.docs["image"]["error"] and "failed" not in imaged.docs["deps"]["codes"]
+    imaged.publish_real()
+    assert imaged.published["deps"]["pr"]["action"] == "created" and NAMES["deps"] in imaged.fake.refs
+    assert NAMES["image"] not in imaged.fake.refs and [p["head"]["ref"] for p in imaged.fake.prs] == ["sca-backport/deps/release-1.2"]
+    assert imaged.published["image"]["writes"] == [] and "pull/" not in imaged.pr("deps")["body"].split("- Other PR:")[1].splitlines()[0]
+
+
+def test_the_link_to_a_merged_sibling_is_gone_from_the_body_of_the_lane_that_writes_next(imaged):
+    both(imaged)
+    assert "pull/1" in imaged.pr("image")["body"].split("- Other PR:")[1].splitlines()[0]
+    tip = imaged.fake.refs[NAMES["deps"]]
+    imaged.origin.git("branch", "-f", "release-1.2", tip)
+    imaged.fake.prs[0].update({"state": "closed", "merged_at": "2026-12-14T00:00:00Z", "merge_commit_sha": tip})
+    imaged.sync()
+    imaged.set_findings([imaged.os_vuln(), imaged.os_vuln("CVE-OS2"), vuln("CVE-1", fixed="4.17.21")])
+    imaged.run()
+    assert imaged.docs["image"]["pr"]["action"] == "updated" and imaged.docs["image"]["pr"]["sibling"] is None
+    imaged.publish_real()
+    body = imaged.pr("image")["body"]
+    assert "CVE-OS2" in body and "pull/1" not in body.split("- Other PR:")[1].splitlines()[0] and imaged.marker("image").fixable_ids == ["CVE-OS", "CVE-OS2"]
