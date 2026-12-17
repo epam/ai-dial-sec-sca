@@ -165,3 +165,36 @@ def test_the_link_to_a_merged_sibling_is_gone_from_the_body_of_the_lane_that_wri
     imaged.publish_real()
     body = imaged.pr("image")["body"]
     assert "CVE-OS2" in body and "pull/1" not in body.split("- Other PR:")[1].splitlines()[0] and imaged.marker("image").fixable_ids == ["CVE-OS", "CVE-OS2"]
+
+
+def test_a_held_pr_whose_marker_is_lost_is_marker_lost_and_its_body_is_left_alone(imaged):
+    both(imaged)
+    imaged.pr("deps").update({"body": "edited by hand", "labels": [{"name": state.HOLD}]})
+    imaged.run()
+    deps = imaged.docs["deps"]
+    assert "pr: marker-lost" in deps["codes"] and deps["planned_writes"] == [] and deps["pr"]["action"] == "none" and "failed" not in deps["codes"]
+
+
+def test_a_source_switch_to_the_own_scan_is_no_key_change_in_any_later_run_and_a_stopped_lane_still_reacts_to_red(imaged):
+    both(imaged)
+    keys = {l: imaged.marker(l).level_key for l in NAMES}
+    stale = timedelta(days=3)
+    for _ in range(2):  # the artifact is stale: the own scan, twice (the second run reads the marker the first one left)
+        imaged.set_findings([imaged.os_vuln(), vuln("CVE-1", fixed="4.17.21")], age=stale)
+        imaged.run()
+        assert all(d["level_transitions"] == [] and d["need"]["level_key"] == keys[l] for l, d in imaged.docs.items()), {l: d["codes"] for l, d in imaged.docs.items()}
+        imaged.publish_real()
+        assert {l: imaged.marker(l).level_key for l in NAMES} == keys
+    imaged.ci("failure", lane="image")
+    imaged.set_findings([imaged.os_vuln(), vuln("CVE-1", fixed="4.17.21")], age=stale)
+    imaged.run()
+    assert imaged.docs["image"]["level"] in ("stopped", "full") and "ci-red" in imaged.docs["image"]["triggers"]
+
+
+def test_a_failing_refresh_of_the_other_pr_is_a_code_and_not_a_failure_of_the_lane_that_wrote(imaged):
+    imaged.run()
+    imaged.fake.inject("pulls/1", 500, 500, 500, 500, 500, 500)  # the deps PR (written first) cannot be read or patched when the image PR is created
+    imaged.publish_real()
+    image = imaged.published["image"]
+    assert "pr: sibling-refresh-failed" in image["codes"] and "failed" not in image["codes"] and image["pr"]["action"] == "created" and image["error"] is None
+    assert imaged.published["deps"]["pr"]["action"] == "created" and NAMES["image"] in imaged.fake.refs

@@ -347,3 +347,26 @@ def test_a_stopped_lane_with_an_unchanged_key_and_no_trigger_skips():
     w.branch("1.2")
     w.pr("1.2", body=w.marker("1.2", level="stopped"))
     assert w.run(ON_DAY)["1.2"].code == "skip: no-trigger"
+
+
+def test_a_failure_of_one_lane_does_not_fail_the_other(monkeypatch):
+    from sca.backport import ci
+    from sca.backport.ghapi import GitHubError
+
+    w = World(vulns=(vuln("CVE-1"), vuln("CVE-2", cls="os", pkg="libc")))
+    for lane in ("deps", "image"):
+        w.branch("1.2", lane=lane)
+        w.pr("1.2", lane=lane, body=w.marker("1.2", ids=("CVE-1",) if lane == "deps" else ("CVE-2",), lane=lane))
+    real = ci.read
+    calls = []
+
+    def read(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise GitHubError(500, "boom", "x")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ci, "read", read)
+    results = w.runs(ON_DAY)
+    assert (results["1.2", "deps"].code, results["1.2", "deps"].error is not None) == ("failed", True)
+    assert results["1.2", "image"].code != "failed" and results["1.2", "image"].error is None

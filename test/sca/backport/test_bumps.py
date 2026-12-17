@@ -308,3 +308,22 @@ configurations.all {
     assert bumps.java_version({"build.gradle": build}, norm("com.google.guava:guava")) == "32.1.3-jre"
     assert bumps.java_version({"build.gradle": build}, norm("org.old:thing")) is None
     assert bumps.java_version({"build.gradle": build}, norm("org.new:thing")) == "2.0"
+
+
+@pytest.mark.parametrize(("version", "expected"), [
+    ("1.2.3", ""), ("4.1.136.Final", ""), ("5.3.1.RELEASE", ""), ("2.0.0-M1", ""), ("2.0.0-RC2", ""), ("2.0.0-alpha", ""), ("2.0.0-beta3", ""), ("2.0.0-CR1", ""),
+    ("2.0.0-SNAPSHOT", ""), ("2.0.0.GA", ""), ("33.4.8-jre", "jre"), ("32.0-android", "android"), ("12.10.2.jre8", "jre8"), ("12.10.2.jre11", "jre11"),
+])
+def test_the_version_family_names_the_flavour_and_release_qualifiers_have_none(version, expected):
+    assert bumps.family(version) == expected
+
+
+def test_the_family_filter_accepts_a_later_release_of_the_same_family_only():
+    final = rec("n", "io.netty:netty-codec", "4.1.108.Final, 4.1.108", ("4.1.100.Final",))
+    assert bumps.target([final], java=True)[0] in ("4.1.108.Final", "4.1.108")  # .Final and plain are one family
+    milestone = rec("n", "org.example:lib", "2.0.1", ("2.0.0-M1",))
+    assert bumps.target([milestone], java=True)[0] == "2.0.1"  # from a milestone to a plain release
+    mssql = rec("m", "x:y", "1.0.2-jre8, 1.0.2-jre11", ("1.0.1-jre11",))
+    assert bumps.target([mssql], java=True)[0] == "1.0.2-jre11"
+    only_jre8 = rec("m", "x:y", "1.0.2-jre8", ("1.0.1-jre11",))
+    assert bumps.target([only_jre8], java=True)[0] is None

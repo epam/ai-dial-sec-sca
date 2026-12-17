@@ -44,9 +44,18 @@ class LineFindings:
     records: tuple[Record, ...]
     images: Mapping[str, str] = field(default_factory=dict)  # image -> digest of the released image
 
+    def fixable_for(self, lane: str) -> list[str]:
+        """Sorted fixable ids of a lane: deps = language ids found in source, image = OS ids and the library ids found in images only (spec 01, section 1)."""
+        return sorted({r.id for r in self.records if r.fixable and in_lane(r, lane)})
+
     def fixable(self, cls: str | None = None) -> list[str]:
         """Sorted fixable ids (of one class, or all)."""
         return sorted({r.id for r in self.records if r.fixable and cls in (None, r.cls)})
+
+
+def in_lane(record: "Record", lane: str) -> bool:
+    """The lane a record belongs to: the same rule as the accounting."""
+    return record.cls == "lang" and record.in_source if lane == "deps" else record.cls == "os" or not record.in_source
 
 
 @dataclass(frozen=True)

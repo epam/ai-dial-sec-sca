@@ -31,7 +31,7 @@ def test_level_key_has_no_candidates_or_policy_and_a_part_per_value():
     for other, part in [(need.key_values("image", "b" * 40, {"i": "d"}, ["CVE-1"]), "base_sha"), (need.key_values("image", SHA, {"i": "e"}, ["CVE-1"]), "base_digests"),
                         (need.key_values("image", SHA, {"i": "d"}, ["CVE-2"]), "fixable_ids")]:
         assert [k for k in parts if parts[k] != need.key_parts(other)[k]] == [part]
-        assert need.level_key(other) != need.level_key(image)
+        assert need.level_key(need.key_parts(other)) != need.level_key(parts)
 
 
 def test_a_new_dev_commit_or_policy_change_alone_does_not_change_the_level_key():
@@ -86,3 +86,22 @@ def test_restart_after_fires_for_a_stopped_lane_after_its_days():
     assert need.triggers("deps", ["A"], stopped, SHA, today, restart_after_days=7, **off) == ["restart-after"]
     assert need.triggers("deps", ["A"], stopped, SHA, today, restart_after_days=8, **off) == []
     assert need.triggers("deps", ["A"], marker(held=[]), SHA, today, restart_after_days=1, **off) == []  # a full lane does not restart
+
+
+def test_a_library_id_found_in_an_image_only_belongs_to_the_image_lane_for_ids_and_priority():
+    from sca.backport.findings import LineFindings
+
+    only_image = Record("GHSA-1", "npm", "lang", "CRITICAL", False, True, "10.1", in_source=False)
+    source = Record("CVE-2", "lodash", "lang", "HIGH", False, True, "4.17.21")
+    os_id = Record("CVE-3", "libc", "os", "HIGH", False, True, "1")
+    found = LineFindings("1.2.3", (only_image, source, os_id))
+    assert found.fixable_for("deps") == ["CVE-2"] and found.fixable_for("image") == ["CVE-3", "GHSA-1"]
+    assert need.priority(found.records, "deps") == "routine" and need.priority(found.records, "image") == "critical"
+
+
+def test_a_blocked_lane_reports_neither_base_moved_nor_restart_after():
+    today = date(2026, 12, 14)
+    stopped = marker(level="stopped", level_since="2026-12-01", held=[])
+    kw = {"new_candidate": False, "force": False, "ci_red": False, "restart_after_days": 7}
+    assert need.triggers("deps", ["A"], stopped, "b" * 40, today, **kw) == ["base-moved", "restart-after"]
+    assert need.triggers("deps", ["A"], stopped, "b" * 40, today, blocked=True, **kw) == []

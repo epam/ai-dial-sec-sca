@@ -142,6 +142,8 @@ def lane_plan(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
         return skeleton(j, lane, ev, note=ev.error), None
     if ev.effect == evaluate.REFRESH_BODY:  # ``line: held``: nothing is pushed, the body and the marker carry the code
         pr = state.newest_pr(j.gh, j.repo, j.line, lane)
+        if pr.marker is None:  # a held PR whose marker is missing or invalid: its body is left as it is
+            return skeleton(j, lane, ev, codes=["pr: marker-lost"]), None
         return frozen(t, ev, run.findings.line(j.line) or run.own.get(j.line), pr, pr, pr.marker, "held", priority=None, source=found_source(ev, run),
                       level=pr.marker.level, since=pr.marker.level_since)
     if ev.effect != evaluate.RUN:
@@ -212,7 +214,7 @@ def build(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
         after = {f.id for f in t.scanner.scan(g, head)}
         before = resolve.read(g, base_sha, t.gradle)
         clo = resolve.closure(records, before, resolve.read(g, head, None if before.failures.get("maven") else t.gradle), built.base_ids, after)  # a failed Base resolution needs no second one
-        fixable = found.fixable("lang")
+        fixable = found.fixable_for("deps")
         pred = {"scanner": f"trivy {j.trivy_version}", "before_ids": [i for i in fixable if i in built.base_ids], "after_ids": sorted(after & set(fixable))}
     acct = account.account(lane, records, clo.closed, built.stack.picks if built.stack else (), built.bumps, built.expected, built.reasons,
                            details=built.details, unpredicted=clo.unpredicted, remaining=clo.remaining)

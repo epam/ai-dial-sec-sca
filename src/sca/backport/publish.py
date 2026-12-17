@@ -115,6 +115,7 @@ class Publish:
     writes: list[dict] = field(default_factory=list)
     branch: dict = field(default_factory=dict)
     pr: dict = field(default_factory=dict)
+    codes: list[str] = field(default_factory=list)  # codes set on the way that are no failure (``pr: sibling-refresh-failed``)
 
 
 class Conflict(Exception):
@@ -248,7 +249,7 @@ def finish(p: Publish, doc: Mapping | None, codes=(), *, refusal: Refusal | None
     written last, on every exit."""
     d = doc or {}
     b = d.get("branch") or {}
-    out = {"schema": SCHEMA, "repo": p.repo, "line": d.get("line"), "lane": p.lane, "codes": list(dict.fromkeys([*d.get("codes", []), *codes])),
+    out = {"schema": SCHEMA, "repo": p.repo, "line": d.get("line"), "lane": p.lane, "codes": list(dict.fromkeys([*d.get("codes", []), *codes, *p.codes])),
            "branch": {"name": b.get("name"), "action": "noop", "prev_sha": b.get("prev_sha"), "head_sha": b.get("head_sha"), **p.branch},
            "pr": {"number": (d.get("pr") or {}).get("number"), "url": (d.get("pr") or {}).get("url"), "action": "none", **p.pr},
            "writes": list(p.writes if writes is None else writes), "refusal": refusal and {"rule": refusal.rule, "detail": scrub(p, refusal.detail[:500])},
@@ -364,7 +365,7 @@ def close_pr(p: Publish, doc: Mapping, pol: policy.Policy) -> dict:
     mutate(p, "PATCH", f"{base}/pulls/{pr.number}", {"state": "closed"})
     p.writes.append({"op": "close-pr", "number": pr.number})
     p.pr["action"] = "closed"
-    refresh_sibling(p, None)
+    relink_sibling(p, None)
     return finish(p, doc)
 
 
@@ -402,7 +403,7 @@ def publish_bundle(p: Publish, doc: Mapping, pol: policy.Policy, ops: list[str],
         if body is not None:
             write_pr(p, doc, body, raw, held)
             if p.pr.get("action") == "created":
-                refresh_sibling(p, p.pr["number"])
+                relink_sibling(p, p.pr["number"])
     return finish(p, doc, codes)
 
 
@@ -461,6 +462,14 @@ def sibling(p: Publish) -> int | None:
     """The number of the other lane's open PR of the line (10.3)."""
     pr = state.newest_pr(p.read, p.repo, p.line, next(x for x in policy.LANES if x != p.lane))
     return pr.number if pr and pr.state == "open" else None
+
+
+def relink_sibling(p: Publish, number: int | None) -> None:
+    """The link of the other PR is best effort: this lane's own write is done, a failure of the other PR's refresh is a code, not a failure (10.3)."""
+    try:
+        refresh_sibling(p, number)
+    except (GitHubError, InfraError):
+        p.codes.append("pr: sibling-refresh-failed")
 
 
 def refresh_sibling(p: Publish, number: int | None) -> None:

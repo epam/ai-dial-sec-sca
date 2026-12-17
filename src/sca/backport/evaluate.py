@@ -119,7 +119,13 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
     if run.base_images and found and (found.images or source == "own-scan") and not (pins or digests):
         pins, digests = run.base_images(base_sha, found.images, source == "own-scan")
     shared = Shared(run, line, base_sha, found, source, pins, digests)
-    return [evaluate_lane(shared, lane, prs[lane], results[lane], line_tags) for lane in LANES]
+    out = []
+    for lane in LANES:
+        try:
+            out.append(evaluate_lane(shared, lane, prs[lane], results[lane], line_tags))
+        except (GitHubError, RegistryError, ValueError) as error:  # one lane failed: the other is evaluated (N.2)
+            out.append(Result(line, lane, error=str(error)).end("failed"))
+    return out
 
 
 def evaluate_lane(sh: Shared, lane: str, pr: state.Pr | None, result: Result, line_tags: list[str]) -> Result:
@@ -145,18 +151,20 @@ def evaluate_lane(sh: Shared, lane: str, pr: state.Pr | None, result: Result, li
                 return result.end("pr: closed")
         elif found is None:
             return gate(run, result, run.force)
-        elif not set(found.fixable(need.CLASS[lane])) - set(pr.marker.fixable_ids):
+        elif not set(found.fixable_for(lane)) - set(pr.marker.fixable_ids):
             return result.end("pr: closed")
     # 6 triggers
-    fixable = found.fixable(need.CLASS[lane]) if found else []
+    fixable = found.fixable_for(lane) if found else []
     if found:
         result.priority = need.priority(found.records, lane)
         cands = sh.cands if lane == "deps" else None
         result.need = need.need(lane, base_sha, sh.digests, fixable, cands.eligible if cands else (), policy.hashed(line, lane))
-        values = need.key_values(lane, base_sha, sh.digests, marker.fixable_ids if sh.source == "own-scan" and marker else fixable)  # an own-scan id set is no evidence of a change
-        result.level_key, result.key_parts = need.level_key(values), need.key_parts(values)
+        result.key_parts = need.key_parts(need.key_values(lane, base_sha, sh.digests, fixable))
+        if sh.source == "own-scan" and marker:  # an own-scan id set is no evidence of a change: the ids part stays the marker's
+            result.key_parts["fixable_ids"] = marker.key_parts["fixable_ids"]
+        result.level_key = need.level_key(result.key_parts)
     on_branch: set[str] = set()
-    ci_red = False
+    ci_red, human = False, False
     if open_pr:
         name = state.BRANCH.format(lane=lane, line=line)
         branch = state.branch_commits(run.gh, run.repo, base_sha, name)
@@ -179,7 +187,7 @@ def evaluate_lane(sh: Shared, lane: str, pr: state.Pr | None, result: Result, li
     # a closing candidate needs package data (clone): by paths, any eligible one not on the branch; a cap leaves it open
     new_candidate = bool(fixable) and (cands.capped or bool(set(cands.eligible) - on_branch)) if found and lane == "deps" else False
     result.triggers = need.triggers(lane, fixable, marker, base_sha, today, new_candidate=new_candidate, force=run.force, ci_red=ci_red,
-                                    restart_after_days=demotion.restart_after_days, baseline=baseline, digest_stale=image.stale(sh.pins, sh.digests))
+                                    restart_after_days=demotion.restart_after_days, baseline=baseline, digest_stale=image.stale(sh.pins, sh.digests), blocked=human)
     # 7 schedule
     immediate = set(result.triggers) & set(need.IMMEDIATE)
     if found is None:

@@ -823,6 +823,7 @@
               "line: verify-failed",
               "pr: closed",
               "pr: marker-lost",
+              "pr: sibling-refresh-failed",
               "pr: stale",
               "skip: no-trigger",
               "skip: not-scheduled",

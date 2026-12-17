@@ -35,7 +35,7 @@ REASONS = (
     "unpredicted: no-version", "unpredicted: rate-limit", "unpredicted: no-lock", "unpredicted: version-unparsable", "unpredicted: time-budget")
 CODES = (*REASONS, "picked: full", "picked: part", "skip: already-present", "skip: empty", "ci: stale", "ci: red-grace", "ci: red-final",
          "line: base-red", "line: base-moved", "line: no-branch", "line: outside-window", "line: eol", "line: excluded", "line: human-commit", "line: held",
-         "line: write-conflict", "line: unsupported-lock", "line: verify-failed", "pr: closed", "pr: marker-lost", "pr: stale", "skip: no-trigger",
+         "line: write-conflict", "line: unsupported-lock", "line: verify-failed", "pr: closed", "pr: marker-lost", "pr: stale", "pr: sibling-refresh-failed", "skip: no-trigger",
          "skip: not-scheduled", "skip: unchanged", "noop", "dry-run", "failed", "findings: gradle-unresolved")
 LOCK_CODE = re.compile(r"line: unsupported-lock \((npm|python|java)\)")
 
