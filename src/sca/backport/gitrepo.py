@@ -20,6 +20,10 @@ CONFIG = ["-c", "core.autocrlf=false", "-c", "core.quotepath=false", "-c", "comm
           "-c", "maintenance.auto=false"]
 
 
+class GitError(RuntimeError):
+    """A ``git`` call failed."""
+
+
 class Git:
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
@@ -27,7 +31,7 @@ class Git:
     def raw(self, *args: str, input: bytes | None = None, check: bool = True, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         done = subprocess.run(["git", *CONFIG, *args], cwd=self.path, env={**ENV, **(env or {})}, input=input, capture_output=True, check=False)
         if check and done.returncode:
-            raise RuntimeError(f"git {' '.join(args)}: {done.stderr.decode('utf-8', 'replace')[-500:]}")
+            raise GitError(f"git {' '.join(args)}: {done.stderr.decode('utf-8', 'replace')[-500:]}")
         return done
 
     def __call__(self, *args: str) -> str:
@@ -66,7 +70,7 @@ def clone(url: str, path: Path | str, token: str | None = None) -> Git:
     call as an HTTP header, never into the URL or the repo's config."""
     done = subprocess.run(["git", *CONFIG, "clone", "-q", "--no-checkout", str(url), str(path)], env={**ENV, **auth(token)}, check=False, capture_output=True)
     if done.returncode:
-        raise RuntimeError(f"git clone failed: {done.stderr.decode('utf-8', 'replace')[-300:]}")
+        raise GitError(f"git clone failed: {done.stderr.decode('utf-8', 'replace')[-300:]}")
     neutral_attributes(path)
     g = Git(path)
     g("config", "core.autocrlf", "false")
@@ -75,14 +79,14 @@ def clone(url: str, path: Path | str, token: str | None = None) -> Git:
 
 def partial(url: str, token: str | None = None) -> Callable[..., Git]:
     """A bare repo of ``url`` in a scratch directory (removed with it) that fetches the commits and trees (no blobs) of the shas
-    it is given and returns the repo. The ``token`` goes into the environment of the fetch only, as in ``clone``."""
+    it is given (kept as refs, so that a later fetch negotiates and sends only what is new) and returns the repo. The ``token`` goes into the environment of the fetch only, as in ``clone``."""
     g = Git(tempfile.mkdtemp(prefix="sca-plan-"))
     weakref.finalize(g, shutil.rmtree, g.path, ignore_errors=True)
     g("init", "-q", "--bare")
     g("remote", "add", "origin", url)
 
     def fetch(*shas: str) -> Git:
-        g.raw("fetch", "-q", "--filter=blob:none", "--no-tags", "--no-write-fetch-head", "origin", *shas, env=auth(token))
+        g.raw("fetch", "-q", "--filter=blob:none", "--no-tags", "--no-write-fetch-head", "origin", *(f"{sha}:refs/sca/{sha}" for sha in shas), env=auth(token))
         return g
 
     return fetch

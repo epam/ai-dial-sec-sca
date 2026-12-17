@@ -56,9 +56,36 @@ def test_there_are_no_caps_on_files_or_commits():
 
 def test_the_partial_fetch_gives_the_same_candidates_without_blobs():
     w, first, second, merge = merged_world()
-    g = gitrepo.partial(w.url)(w.base["1.2"], merge)
+    g = gitrepo.partial(f"file://{w.url}")(w.base["1.2"], merge)
     assert find(g, w.base["1.2"], merge) == find(w.git, w.base["1.2"], merge)
-    assert g("config", "remote.origin.partialclonefilter") == "blob:none"
+    assert "blob" not in g("cat-file", "--batch-all-objects", "--batch-check").split() and "commit" in g("cat-file", "--batch-all-objects", "--batch-check")
+
+
+def test_a_later_fetch_sends_only_what_is_new():
+    w = World()
+    a = w.dev_commit(files=["package.json"])
+    fetch = gitrepo.partial(f"file://{w.url}")
+    g = fetch(a)
+    before = len(g.lines("cat-file", "--batch-all-objects", "--batch-check"))
+    b = w.dev_commit(files=["pom.xml"])
+    fetch(a, b)
+    assert len(g.lines("cat-file", "--batch-all-objects", "--batch-check")) - before == 2  # the commit and its tree
+    assert len(g.lines("for-each-ref", "refs/sca")) == 2
+
+
+def test_a_dependency_change_that_comes_only_through_a_merge_is_seen():
+    w = World()
+    first = w.dev_commit(files=["src/a.js"])
+    side = w.fake.add_commit("side", [w.root], files=["pom.xml"])
+    merge = w.fake.add_commit("merge", [first, side], files=["pom.xml"])  # the merge brings pom.xml against its first parent
+    assert chain(w.git, w.root, merge)[-1] == (merge, ["pom.xml"]) and find(w.git, w.base["1.2"], merge).eligible == (merge,)
+
+
+def test_a_root_commit_on_the_first_parent_chain_is_left_out():
+    w = World()
+    other = w.fake.add_commit("second root", [], files=["package.json"])  # a history of its own that Dev merged Base into
+    merge = w.fake.add_commit("merge", [other, w.root], files=["README.md"])
+    assert chain(w.git, w.root, merge) == [(merge, ["README.md"])]
 
 
 def test_trailers_name_the_dev_shas():

@@ -23,10 +23,10 @@ class Candidates:
 
 def chain(g: Git, merge_base: str, dev: str) -> list[tuple[str, list[str]]]:
     """The first-parent commits of Dev above ``merge_base``, oldest first, each with the paths it changes against its first parent (a rename is
-    a delete and an add; a commit that changes no path is left out)."""
-    log = g.raw("log", "--first-parent", "--reverse", "--no-renames", "--name-only", "-z", "--format=%x01%H", f"{merge_base}..{dev}").stdout.decode("utf-8", "replace")
+    a delete and an add; a commit that changes no path, and a root commit, are left out)."""
+    log = g.raw("log", "--first-parent", "--reverse", "--no-renames", "--name-only", "--diff-merges=first-parent", "-z", "--format=%x01%H %P", f"{merge_base}..{dev}").stdout.decode("utf-8", "replace")
     rows = [row.split("\0", 1) for row in log.split("\x01")[1:]]
-    return [(sha, rest.removeprefix("\n").split("\0")[:-1]) for sha, rest in rows if rest]
+    return [(head.split()[0], rest.removeprefix("\n").split("\0")[:-1]) for head, rest in rows if rest and len(head.split()) > 1]
 
 
 def find(g: Git, base: str, dev: str) -> Candidates:

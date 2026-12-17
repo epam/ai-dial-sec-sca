@@ -6,6 +6,7 @@ import pytest
 from worlds import OTHER_DAY, TODAY, World, vuln
 
 from sca.backport import state
+from sca.backport.gitrepo import GitError
 from sca.backport.evaluate import CLOSE_PR, NONE, OWN_SCAN, REFRESH_BODY, RUN
 from sca.backport.ghapi import GitHub
 
@@ -221,7 +222,7 @@ def test_one_failing_line_does_not_stop_the_others():
 
     def fetch(base, dev):
         if base == w.base["1.3"]:
-            raise RuntimeError("git fetch: boom")
+            raise GitError("git fetch: boom")
         return w.git
 
     results = w.run(ON_DAY, fetch=fetch)

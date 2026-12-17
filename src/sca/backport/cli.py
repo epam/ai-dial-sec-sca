@@ -122,7 +122,7 @@ def prepare(args: argparse.Namespace, gh: GitHub | None, now: datetime | None, r
     found = findings.fetch(gh, args.repo, args.scan_workflow, args.scan_artifact, args.dev_branch, timedelta(hours=args.scan_max_age_hours), now)
     lines = tuple(args.lines.split(",")) if args.lines else None
     fetch = gitrepo.partial(args.clone_url or f"https://github.com/{args.repo}.git", token)
-    return pol, evaluate.Run(gh, args.repo, pol, found, args.dev_branch, dev, now, lines, args.force, args.app_slug, fetch,
+    return pol, evaluate.Run(gh, args.repo, pol, found, args.dev_branch, dev, now, fetch, lines, args.force, args.app_slug,
                              base_images=lambda base, images, own: baseimage.fill(gh, args.repo, base, images, registry, own)), gh, registry
 
 

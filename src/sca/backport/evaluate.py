@@ -14,7 +14,7 @@ from . import candidates, ci, image, need, state, window
 from .files import NPM_LOCKS, matches
 from .findings import Findings, LineFindings
 from .ghapi import GitHub, GitHubError
-from .gitrepo import Git
+from .gitrepo import Git, GitError
 from .hygiene import LOCKS
 from .locks.parse import LockError, parse
 from .locks.solver import ToolError, npm_major, python_version
@@ -35,10 +35,10 @@ class Run:
     dev_branch: str
     dev_sha: str
     now: datetime
+    fetch: Callable[..., Git]  # (shas) -> the blobless repo of the plan step with their commits (``gitrepo.partial``)
     requested: tuple[str, ...] | None = None  # the ``lines`` input
     force: bool = False
     app_slug: str | None = None  # the App bot identity ``<app-slug>[bot]`` of the fixer's own commits
-    fetch: Callable[..., Git] | None = None  # (shas) -> the blobless repo of the plan step with their commits (``gitrepo.partial``)
     base_digests: Mapping[str, Mapping[str, str]] = field(default_factory=dict)  # per line: registry digests of the FROM tags (image lane)
     pinned: Mapping[str, Mapping[str, str]] = field(default_factory=dict)  # per line: the digest pins of the FROM lines at Base (``image.pinned``)
     base_images: Callable[[str, Mapping[str, str], bool], tuple[dict[str, str], dict[str, str]]] | None = None  # (base sha, released images, own scan) -> (pins, digests), from the Base tree
@@ -122,7 +122,7 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
     for lane in LANES:
         try:
             out.append(evaluate_lane(shared, lane, prs[lane], results[lane], line_tags))
-        except (GitHubError, RegistryError, ValueError, RuntimeError) as error:  # one lane failed: the other is evaluated (N.2)
+        except (GitHubError, RegistryError, ValueError, GitError) as error:  # one lane failed: the other is evaluated (N.2)
             out.append(Result(line, lane, error=str(error)).end("failed"))
     return out
 
@@ -205,7 +205,7 @@ def evaluate_one(run: Run, line: str) -> list[Result]:
     heads, tags, in_window = survey(run.gh, run.repo)
     try:
         return evaluate_line(run, line, line in in_window, heads.get(f"release-{line}"), window.line_tags(tags, line))
-    except (GitHubError, RegistryError, ValueError, RuntimeError) as error:
+    except (GitHubError, RegistryError, ValueError, GitError) as error:
         return failed(line, error)
 
 
@@ -218,7 +218,7 @@ def evaluate(run: Run) -> list[Result]:
     for line in in_window + outside:
         try:
             results += evaluate_line(run, line, line in in_window, heads.get(f"release-{line}"), window.line_tags(tags, line))
-        except (GitHubError, RegistryError, ValueError, RuntimeError) as error:
+        except (GitHubError, RegistryError, ValueError, GitError) as error:
             results += failed(line, error)
     return results
 
