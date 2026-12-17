@@ -308,3 +308,17 @@ def test_the_python_of_the_poetry_and_uv_lockfiles_joins_the_toolchain_unless_th
     assert evaluate.toolchain(tree_gh(same)[0], REPO, "b" * 40, None)["python"] == "3.11"
     bad = {**files, "api/pyproject.toml": '[project]\nrequires-python = "<3.11"\n'}  # nothing satisfies: the run names the constraint
     assert "python" not in evaluate.toolchain(tree_gh(bad)[0], REPO, "b" * 40, None)
+
+
+@pytest.mark.parametrize("job", ["evaluate", "run"])
+def test_the_real_argument_parser_gives_prepare_every_argument_it_reads(job, tmp_path, monkeypatch):
+    from sca.backport import cli
+
+    w = World()
+    w.fake.contents[".github/sca-backport.toml"] = f'enabled = true\nschedule = "{TODAY}"\n'
+    monkeypatch.setenv("GH_TOKEN", "t")
+    monkeypatch.setattr(cli, "GitHub", lambda token: GitHub(token, w.fake))
+    monkeypatch.setattr(cli.job, "execute", lambda j: [])
+    extra = ["--line", "1.2"] if job == "run" else []
+    assert main(["backport", job, "--repo", REPO, "--clone-url", w.url, "--output-dir", str(tmp_path), *extra]) == 0
+    assert json.loads((tmp_path / "outputs.json").read_text())["status"] == "ok"

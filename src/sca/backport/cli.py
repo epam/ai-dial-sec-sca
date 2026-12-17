@@ -45,6 +45,7 @@ def add_inputs(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--scan-max-age-hours", type=float, default=48)
     parser.add_argument("--app-slug", help="slug of the App: its commits are the fixer's own (login <slug>[bot])")
     parser.add_argument("--policy", type=Path, help=f"a local policy file instead of {policy.PATH} at Dev")
+    parser.add_argument("--clone-url", help="where to clone from (default https://github.com/<repo>.git)")
 
 
 def add_evaluate_arguments(parser: argparse.ArgumentParser) -> None:
@@ -61,7 +62,6 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--min-release-age-days", type=int, default=3)
     parser.add_argument("--trivy-version", default=ownscan.PINNED)
     parser.add_argument("--cache-dir", type=Path, help="the Trivy cache with the databases of `sca db`: every Trivy call of the run (own scan, prediction, images) reads this one snapshot")
-    parser.add_argument("--clone-url", help="where to clone from (default https://github.com/<repo>.git)")
 
 
 def add_publish_arguments(parser: argparse.ArgumentParser) -> None:
