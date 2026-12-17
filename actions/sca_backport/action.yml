@@ -198,6 +198,12 @@ runs:
       run: |
         [[ "$MAJOR" =~ ^[0-9]+$ ]] || { echo "bad npm major" >&2; exit 1; }
         npm install -g "npm@$MAJOR"
+    # The Python of the line goes first: pipx binds Poetry and uv to the Python on the PATH
+    - name: Set up the Python of the line
+      if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ fromJSON(inputs.toolchain || '{}').python }}
     - name: Install Poetry
       if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').poetry
       shell: bash
@@ -205,16 +211,11 @@ runs:
         MAJOR: ${{ fromJSON(inputs.toolchain || '{}').poetry }}
       run: |
         [[ "$MAJOR" =~ ^[0-9]+$ ]] || { echo "bad poetry major" >&2; exit 1; }
-        pipx install --force "poetry==$MAJOR.*"
+        pipx install --force --python "$(command -v python)" "poetry==$MAJOR.*"
     - name: Install uv
       if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').uv
       shell: bash
-      run: pipx install --force uv
-    - name: Set up the Python of the line
-      if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').python
-      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-      with:
-        python-version: ${{ fromJSON(inputs.toolchain || '{}').python }}
+      run: pipx install --force --python "$(command -v python)" uv
     - name: Set up Java
       if: inputs.command == 'run' && fromJSON(inputs.toolchain || '{}').java
       uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
