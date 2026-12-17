@@ -134,6 +134,19 @@
         "tier_key": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$(?!\\n)"
+        },
+        "tier_parts": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "base_sha",
+              "base_digests",
+              "fixable_ids"
+            ]
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
@@ -436,7 +449,10 @@
               "unpredicted: gradle-resolution",
               "unpredicted: lock-unparsable",
               "unpredicted: no-version",
-              "unpredicted: rate-limit"
+              "unpredicted: rate-limit",
+              "unpredicted: no-lock",
+              "unpredicted: version-unparsable",
+              "unpredicted: time-budget"
             ]
           },
           "note": {
@@ -560,7 +576,10 @@
               "unpredicted: gradle-resolution",
               "unpredicted: lock-unparsable",
               "unpredicted: no-version",
-              "unpredicted: rate-limit"
+              "unpredicted: rate-limit",
+              "unpredicted: no-lock",
+              "unpredicted: version-unparsable",
+              "unpredicted: time-budget"
             ]
           }
         }
@@ -574,7 +593,9 @@
           "sha",
           "seconds",
           "lockfiles",
-          "failure"
+          "failure",
+          "reused",
+          "used_for_scans"
         ],
         "additionalProperties": false,
         "properties": {
@@ -591,8 +612,15 @@
             "enum": [
               null,
               "unpredicted: gradle-resolution",
-              "unpredicted: rate-limit"
+              "unpredicted: rate-limit",
+              "unpredicted: time-budget"
             ]
+          },
+          "reused": {
+            "type": "boolean"
+          },
+          "used_for_scans": {
+            "type": "boolean"
           }
         }
       }
@@ -648,7 +676,9 @@
             "items": {
               "enum": [
                 "base_sha",
-                "fixable_ids"
+                "base_digests",
+                "fixable_ids",
+                "unknown"
               ]
             }
           }
@@ -728,6 +758,9 @@
               "unpredicted: lock-unparsable",
               "unpredicted: no-version",
               "unpredicted: rate-limit",
+              "unpredicted: no-lock",
+              "unpredicted: version-unparsable",
+              "unpredicted: time-budget",
               "picked: full",
               "picked: part",
               "skip: already-present",

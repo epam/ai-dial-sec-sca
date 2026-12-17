@@ -95,7 +95,7 @@ def test_the_cross_check_names_a_disagreement_and_never_changes_the_verdict(vers
 
 @pytest.mark.parametrize(("files", "reason"), [
     ({"package-lock.json": "{"}, resolve.LOCK_UNPARSABLE),
-    ({"package-lock.json": npm_lock(other="1.0.0")}, resolve.NO_VERSION),  # no entry of the package at Base
+    ({"package-lock.json": npm_lock(other="1.0.0")}, resolve.NO_LOCK),  # no entry of the package at Base
     ({"package-lock.json": json.dumps({"lockfileVersion": 3, "packages": {"": {}, "node_modules/lodash": {"resolved": "https://registry.npmjs.org/l.tgz"}}})}, resolve.NO_VERSION)])
 def test_versions_that_cannot_be_read_make_the_id_unpredicted_with_the_reason(versions, files, reason):
     base, head = versions(files, files)
@@ -106,7 +106,7 @@ def test_versions_that_cannot_be_read_make_the_id_unpredicted_with_the_reason(ve
 
 def test_a_version_the_engine_cannot_order_is_no_version():
     out = resolve.closure([rec(fixed="not-a-version")], resolve.Tree({"lodash": {"1.0.0"}}), resolve.Tree({"lodash": {"1.0.1"}}), set(), set())
-    assert out.unpredicted == {"CVE-1": resolve.NO_VERSION}
+    assert out.unpredicted == {"CVE-1": resolve.VERSION_UNPARSABLE}
 
 
 def test_only_the_deps_ids_with_a_fixed_version_are_judged():
@@ -123,7 +123,7 @@ class Generator:
     def __init__(self, *versions, fail=None):
         self.versions, self.fail, self.trees = list(versions), fail, []
 
-    def __call__(self, tree: Path) -> None:
+    def __call__(self, tree: Path, seconds: float = 60) -> None:
         self.trees.append(tree)
         if self.fail:
             raise Unresolved(self.fail, "boom")
@@ -192,10 +192,10 @@ def test_the_script_generator_names_the_failure_class_of_the_script(tmp_path, mo
         monkeypatch.setattr(resolve, "GENERATOR", script)
         run = resolve.script_generator({"GPR_USERNAME": "me"})
         if reason is None:
-            run(tmp_path)
+            run(tmp_path, 60)
             continue
         with pytest.raises(Unresolved) as error:
-            run(tmp_path)
+            run(tmp_path, 60)
         assert error.value.reason == reason and "GPR=me" in str(error.value)
 
 
@@ -237,8 +237,8 @@ def test_a_line_without_a_lockfile_has_unpredicted_ids_not_a_guessed_leftover(si
     sim.origin.git("checkout", "-q", "development")
     sim.dev("4.17.21")
     doc = sim.run()
-    assert [(c["id"], c["unpredicted"]) for c in doc["closure"]] == [(ID, resolve.NO_VERSION)] and doc["lanes"]["deps"]["closed"] == []
-    assert doc["leftovers"][0]["reason"] == resolve.NO_VERSION and resolve.NO_VERSION in doc["codes"]
+    assert [(c["id"], c["unpredicted"]) for c in doc["closure"]] == [(ID, resolve.NO_LOCK)] and doc["lanes"]["deps"]["closed"] == []
+    assert doc["leftovers"][0]["reason"] == resolve.NO_LOCK and resolve.NO_LOCK in doc["codes"]
 
 
 def gradle_line(sim, generator):
@@ -254,7 +254,8 @@ def test_the_own_scan_of_a_gradle_line_whose_resolution_failed_says_so_instead_o
     gradle_line(sim, Generator(fail=resolve.RATE_LIMIT))
     doc = sim.run()
     assert doc["findings_source"] == "own-scan" and "findings: gradle-unresolved" in doc["codes"]
-    assert [(r["lockfiles"], r["failure"]) for r in doc["resolution"]] == [(0, resolve.RATE_LIMIT)]
+    assert [(r["lockfiles"], r["failure"], r["used_for_scans"]) for r in doc["resolution"]][0] == (0, resolve.RATE_LIMIT, False)
+    assert all(not r["used_for_scans"] for r in doc["resolution"])
 
 
 def test_the_own_scan_of_a_gradle_line_whose_resolution_worked_has_no_code_and_records_the_timing(sim):
@@ -272,3 +273,101 @@ def test_the_toolchain_of_a_gradle_build_in_the_root_names_gradle():
     assert evaluate.toolchain(gh, "o/r", "b" * 40, None) == {"gradle": "true"}
     gh, _ = tree_gh({"gradlew": "", "sub/build.gradle": ""})
     assert evaluate.toolchain(gh, "o/r", "b" * 40, None) == {}
+
+
+# -- the real script, ecosystems, pins, reuse, budget -----------------------------------------------------------------------------------------
+def script_repo(git_repo, gradlew):
+    """A Gradle build with a wrapper and a ``gradlew`` that is ``gradlew`` (the text), committed executable."""
+    git_repo.commit("gradle", GRADLE | {"gradlew": gradlew, "gradle/wrapper/gradle-wrapper.properties": "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.10-bin.zip\n"})
+    git_repo.git("update-index", "--chmod=+x", "gradlew")
+    git_repo.git("commit", "-q", "-m", "exec")
+    return Git(git_repo.path)
+
+
+def script_env(tmp_path):
+    (tmp_path / "jdk").mkdir()
+    return {"JAVA_HOME_21_X64": str(tmp_path / "jdk"), "GRADLE_USER_HOME": str(tmp_path / "gh"), "GRADLE_RETRY_PAUSES": "1 1", "COUNT": str(tmp_path / "count")}
+
+
+needs = pytest.mark.skipif(shutil.which("bash") is None or shutil.which("jq") is None, reason="bash and jq")
+
+
+@needs
+@pytest.mark.parametrize(("text", "attempts", "reason"), [("status code 429 from Maven Central", 3, resolve.RATE_LIMIT), ("Could not resolve io.netty:netty-codec", 1, resolve.GRADLE_FAILED)])
+def test_the_real_script_retries_a_rate_limit_and_names_the_class_and_a_partial_run_credits_no_closure(git_repo, tmp_path, text, attempts, reason):
+    g = script_repo(git_repo, f"#!/bin/sh\necho x >> \"$COUNT\"\nprintf 'io.netty:netty-codec:4.1.108.Final=x\\n' > gradle.lockfile\necho '{text}' >&2\nexit 1\n")
+    gradle = resolve.Gradle(resolve.script_generator(script_env(tmp_path)))
+    head = resolve.read(g, "HEAD", gradle)  # the failed run left a partial lockfile with the fixed version: it is not read
+    assert (tmp_path / "count").read_text().count("x") == attempts and head.failures == {"maven": reason} and head.versions == {}
+    base = resolve.Tree({"io-netty:netty-codec": {"4.1.100.Final"}}, failures={"maven": reason})
+    out = resolve.closure([rec(pkg="io.netty:netty-codec", fixed="4.1.105.Final")], base, head, set(), set())
+    assert out.closed == frozenset() and out.unpredicted == {"CVE-1": reason}
+    assert gradle.runs[0]["failure"] == reason and gradle.runs[0]["lockfiles"] == 0
+
+
+@needs
+def test_the_real_script_with_a_working_gradlew_gives_the_lockfiles(git_repo, tmp_path):
+    g = script_repo(git_repo, "#!/bin/sh\ngraph=${4#*=}\nmkdir -p app \"$graph\"\nprintf 'io.netty:netty-codec:4.1.108.Final=x\\n' > app/gradle.lockfile\necho '{}' > \"$graph/graph-a.json\"\n")
+    found = resolve.Gradle(resolve.script_generator(script_env(tmp_path))).lockfiles(g, "HEAD")
+    assert list(found) == ["app/gradle.lockfile"]
+
+
+@needs
+def test_the_script_is_killed_at_the_budget_and_the_class_is_time_budget(git_repo, tmp_path, monkeypatch):
+    script = tmp_path / "slow.sh"
+    script.write_text("sleep 20\n")
+    monkeypatch.setattr(resolve, "GENERATOR", script)
+    with pytest.raises(Unresolved) as error:
+        resolve.script_generator()(tmp_path, 1)
+    assert error.value.reason == resolve.TIME_BUDGET
+
+
+def test_a_broken_lock_of_one_ecosystem_does_not_make_the_ids_of_the_others_unpredicted(versions):
+    poetry = (DATA / "poetry-2.lock").read_text("utf-8")
+    pair = 'name = "aiohttp"\nversion = "3.14.3"'
+    base, head = versions({"package-lock.json": "{", "poetry.lock": poetry}, {"package-lock.json": "{", "poetry.lock": poetry.replace(pair, pair.replace("3.14.3", "3.14.4"))})
+    out = resolve.closure([rec("CVE-py", pkg="aiohttp", fixed="3.14.4"), rec("CVE-scoped", pkg="@scope/pkg"), rec("CVE-maven", pkg="a:b"), rec("CVE-ambiguous", pkg="lodash")], base, head, set(), set())
+    assert out.closed == {"CVE-py"} and out.unpredicted == {"CVE-scoped": resolve.LOCK_UNPARSABLE, "CVE-ambiguous": resolve.LOCK_UNPARSABLE, "CVE-maven": resolve.NO_LOCK}
+
+
+def test_exact_pins_of_requirements_files_are_resolved_versions_and_nothing_else_is(versions):
+    base, head = versions({"requirements.txt": "flask==1.0\nrequests>=2\nurllib3[socks]==1.26.0 ; python_version > '3'\nDjango==3.*\n# note\n-r other.txt\n", "constraints-dev.txt": "idna==2.0 # c\n"},
+                          {"requirements.txt": "flask==2.0\nrequests>=2\nurllib3[socks]==1.26.5 ; python_version > '3'\nDjango==3.*\n-r other.txt\n", "constraints-dev.txt": "idna==3.1 \\\n"})
+    assert base.versions == {"flask": {"1.0"}, "urllib3": {"1.26.0"}, "idna": {"2.0"}} and head.versions["urllib3"] == {"1.26.5"} and head.versions["idna"] == {"3.1"}
+    records = [rec("C-flask", pkg="flask", fixed="1.5"), rec("C-req", pkg="requests", fixed="2.5"), rec("C-dj", pkg="django", fixed="3.5"), rec("C-url", pkg="urllib3", fixed="1.26.2")]
+    out = resolve.closure(records, base, head, set(), set())
+    assert out.closed == {"C-flask", "C-url"} and out.unpredicted == {"C-req": resolve.NO_LOCK, "C-dj": resolve.NO_LOCK}  # a range or a wildcard is no resolved version
+
+
+def test_commits_with_the_same_build_logic_share_one_resolution_and_another_build_file_does_not(git_repo):
+    g, base = gradle_repo(git_repo)
+    first = git_repo.git("rev-parse", "HEAD")
+    git_repo.commit("code", {"src/App.java": "x\n"})
+    same = git_repo.git("rev-parse", "HEAD")
+    git_repo.commit("props", {"gradle.properties": "v=3\n"})
+    gen = Generator("1", "2", "3")
+    gradle = resolve.Gradle(gen)
+    for rev in (base, first, same, "HEAD", same):
+        gradle.lockfiles(g, rev)
+    assert len(gen.trees) == 3 and [r["reused"] for r in gradle.runs if r["sha"] == same] == [True]  # recorded once, as reused
+
+
+def test_the_budget_of_the_line_caps_every_run_and_a_spent_one_is_time_budget_without_a_run(git_repo):
+    g, base = gradle_repo(git_repo)
+    seen = []
+    gen = Generator("1")
+    gradle = resolve.Gradle(lambda tree, seconds: seen.append(seconds) or gen(tree, seconds), budget=100)
+    gradle.lockfiles(g, base)
+    assert seen == [100]
+    gradle.runs[0]["seconds"] = 100.0  # all of it was used
+    with pytest.raises(Unresolved) as error:
+        gradle.lockfiles(g, "HEAD")
+    assert error.value.reason == resolve.TIME_BUDGET and seen == [100] and gradle.runs[1]["failure"] == resolve.TIME_BUDGET
+    assert resolve.read(g, "HEAD", gradle).failures == {"maven": resolve.TIME_BUDGET}
+
+
+def test_a_scan_that_ran_without_the_generated_lockfiles_is_recorded_and_shown(git_repo):
+    g, base = gradle_repo(git_repo)
+    gradle = resolve.Gradle(Generator(fail=resolve.GRADLE_FAILED))
+    assert gradle.scan_files(g, base) == {} and gradle.scan_files(g, "HEAD") == {} and gradle.scan_files(g, "HEAD") == {}
+    assert [(r["failure"], r["used_for_scans"]) for r in gradle.runs] == [(resolve.GRADLE_FAILED, False), (None, False)]

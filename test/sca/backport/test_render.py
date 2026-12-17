@@ -33,7 +33,7 @@ def document(**over):
         "held": [{"sha": "e" * 40, "until": "2026-12-20"}], "lockfiles": [],
         "prediction": {"scanner": "trivy v0.76.2", "before_ids": ["CVE-2020-1", "GHSA-x"], "after_ids": []},
         "closure": [{"id": "CVE-2020-1", "crosscheck": "agree"}, {"id": "GHSA-x", "crosscheck": "trivy-open"}, {"id": "CVE-2020-5", "crosscheck": "n/a", "unpredicted": "unpredicted: rate-limit"}],
-        "resolution": [], "tier_transitions": [],
+        "resolution": [{"sha": "a" * 40, "seconds": 3.0, "lockfiles": 0, "failure": "unpredicted: rate-limit", "reused": False, "used_for_scans": False}], "tier_transitions": [],
         "ci": {"state": "green", "head_sha": "d" * 40, "base_state": "green"}, "codes": ["demoted: T2", "picked: part"],
         "branch": {"name": "sca-backport/release-1.2", "action": "created", "prev_sha": None, "head_sha": "d" * 40},
         "pr": {"number": None, "url": None, "action": "created", "label": "sca-backport:critical"}, "skipped_inputs": [], "dry_run": False, "planned_writes": [],

@@ -28,8 +28,14 @@ def need(base_sha: str, base_digests: Mapping[str, str], fixable_ids: Sequence[s
     return {**parts, "hash": digest(parts)}
 
 
-def tier_key(base_sha: str, base_digests: Mapping[str, str], lang_ids: Sequence[str], candidates: Sequence[str]) -> str:
-    return digest({"base_sha": base_sha, "base_digests": dict(base_digests), "fixable_ids": sorted(lang_ids), "candidates": sorted(candidates)})
+def tier_parts(base_sha: str, base_digests: Mapping[str, str], lang_ids: Sequence[str]) -> dict[str, str]:
+    """The parts of ``tier_key`` as short hashes (the marker keeps them, so that a changed key says which part changed). The candidates are not
+    part of it (spec 01, section 8): a new dev commit alone does not restart the tiers."""
+    return {k: digest(v)[:12] for k, v in {"base_sha": base_sha, "base_digests": dict(base_digests), "fixable_ids": sorted(lang_ids)}.items()}
+
+
+def tier_key(base_sha: str, base_digests: Mapping[str, str], lang_ids: Sequence[str]) -> str:
+    return digest({"base_sha": base_sha, "base_digests": dict(base_digests), "fixable_ids": sorted(lang_ids)})
 
 
 def priority(records: Sequence[Record], own_scan: bool = False) -> str:

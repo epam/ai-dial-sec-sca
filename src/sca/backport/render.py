@@ -15,19 +15,21 @@ TIERS = {0: "full", 2: "dependencies only", 3: "image only", 4: "stopped (ci: re
 SECTION = re.compile(r"^## .*$", re.MULTILINE)
 
 
-KEEP = ("hash", "tier_key", "base_sha", "level", "fixable_ids", "held")
+KEEP = ("hash", "tier_key", "key_parts", "base_sha", "level", "fixable_ids", "held")
 
 
 def marker(doc: Mapping, keep: Marker | None = None, fields: Sequence[str] = KEEP) -> str:
     """The marker line of ``doc``. ``keep``: the branch is not rewritten (a human commit, tier 4): the old ``fields`` stay (by default the
-    ``hash``, ``tier_key``, ``level``, ``fixable_ids``, ``base_sha`` and ``held``), only ``codes`` and ``leftovers`` are refreshed.
+    ``hash``, ``tier_key`` with its ``key_parts``, ``level``, ``fixable_ids``, ``base_sha`` and ``held``), only ``codes`` and ``leftovers`` are refreshed.
     ``<``, ``>`` and ``&`` are escaped in the JSON so that nothing in it can close the comment or make markup. ValueError when it is too big."""
     items = [{"id": x["id"], "reason": x["reason"]} for x in doc["leftovers"]]
     m = {"v": 2, "hash": doc["need"]["hash"], "tier_key": doc["need"]["tier_key"], "base_sha": doc["base"]["sha"], "findings_source": doc["findings_source"],
          "level": doc["level"], "codes": doc["codes"], "leftovers": items[:KEPT], "leftovers_more": max(0, len(items) - KEPT),
-         "fixable_ids": doc["need"]["fixable_ids"], "held": doc["held"]}
+         "fixable_ids": doc["need"]["fixable_ids"], "held": doc["held"], "key_parts": doc["need"].get("tier_parts")}
     if keep:
-        m |= {k: getattr(keep, k) for k in fields}
+        m |= {k: getattr(keep, k) for k in fields}  # ``key_parts`` go with the ``tier_key`` they describe
+    if not m["key_parts"]:
+        del m["key_parts"]
     text = json.dumps(m, sort_keys=True, separators=(",", ":")).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
     if len(text) > MARKER_LIMIT:
         raise ValueError(f"the PR marker is {len(text)} characters, over the limit of {MARKER_LIMIT}: too many fixable ids to keep it")
@@ -101,6 +103,8 @@ def body(doc: Mapping) -> str:
     pred, ci = doc["prediction"], doc["ci"]
     unknown = [c for c in doc["closure"] if "unpredicted" in c]
     apart = [c for c in doc["closure"] if c["crosscheck"] in ("trivy-open", "trivy-closed")][:20]  # the list is capped, the full one is in backport.json
+    runs = doc["resolution"]
+    failed, blind = sorted({r["failure"] for r in runs if r["failure"]}), sum(not r["used_for_scans"] for r in runs)
     disputes = [c["id"] + " (" + c["crosscheck"] + ")" for c in apart]
     head = [
         "## Summary", "",
@@ -118,6 +122,7 @@ def body(doc: Mapping) -> str:
         f"- Prediction: {pred['scanner']}" if pred["scanner"].startswith("unavailable")
         else f"- Closure by resolved versions: {len(doc['lanes']['deps']['closed'])} of {len(doc['closure'])} fixable ids closed"
              + (f", {len(unknown)} unpredicted" if unknown else ""),
+        *([f"- Gradle resolution: {len(runs)} runs, failed: {', '.join(failed) or 'none'}; {blind} trees scanned without the generated lockfiles"] if failed or blind else []),
         *([f"- Trivy cross-check ({pred['scanner']}) disagrees: {', '.join(disputes)}"] if apart else []),
         f"- PR CI: {ci['state'] or 'not read yet'}", "",
         "## How to rerun", "",

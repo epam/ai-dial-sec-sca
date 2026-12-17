@@ -65,7 +65,7 @@ def execute(j: Job) -> dict:
 def skeleton(j: Job, ev: evaluate.Result | None, *, codes=(), note: str = "", **over: Any) -> dict:
     """The document of a line that did not run the lanes (the evaluation ended it, or it failed)."""
     base = {"repo": j.repo, "line": j.line, "dev_branch": j.run.dev_branch, "base": (ev and ev.base_sha) or "", "dev": j.run.dev_sha,
-            "triggers": ev.triggers if ev else [], "priority": (ev and ev.priority) or "routine", "need": {"hash": "0" * 64, "tier_key": (ev and ev.tier_key) or "0" * 64, "fixable_ids": []} | ((ev and ev.need) or {}),
+            "triggers": ev.triggers if ev else [], "priority": (ev and ev.priority) or "routine", "need": {"hash": "0" * 64, "tier_key": (ev and ev.tier_key) or "0" * 64, "tier_parts": (ev and ev.tier_parts) or {}, "fixable_ids": []} | ((ev and ev.need) or {}),
             "level": 0, "source": (ev and ev.findings_source) or "artifact", "stack": [], "lanes": {"image": {"commits": [], "expected": []}, "deps": {"picks": [], "bumps": [], "closed": []}},
             "acct_leftovers": [], "held": [], "lockfiles": [], "prediction": {"scanner": "unavailable: lanes not run", "before_ids": [], "after_ids": []}, "transitions": [],
             "ci": ev.ci if ev else None, "codes": list(ev.codes if ev else []) + list(codes), "branch": {"name": state.BRANCH.format(line=j.line), "action": "noop", "prev_sha": None, "head_sha": None},
@@ -182,7 +182,7 @@ def build(j: Job, ev: evaluate.Result, run: evaluate.Run, g: Git, scanner: ownsc
     if built.stack:  # closure by resolved versions (RD16); the Trivy diff of Base and the result is its cross-check
         fixable, after = found.fixable("lang"), {f.id for f in scanner.scan(g, head)}
         before = resolve.read(g, base_sha, gradle)
-        clo = resolve.closure(records, before, resolve.read(g, head, None if before.gradle else gradle), base_ids, after)  # a failed Base resolution needs no second one
+        clo = resolve.closure(records, before, resolve.read(g, head, None if before.failures.get("maven") else gradle), base_ids, after)  # a failed Base resolution needs no second one
         pred = {"scanner": f"trivy {j.trivy_version}", "before_ids": [i for i in fixable if i in base_ids], "after_ids": sorted(after & set(fixable))}
     else:  # the deps lane did not run at this tier
         clo, pred = resolve.Closure(frozenset(), {}, {}), {"scanner": "unavailable: no deps lane at this tier", "before_ids": [], "after_ids": []}
@@ -204,7 +204,7 @@ def build(j: Job, ev: evaluate.Result, run: evaluate.Run, g: Git, scanner: ownsc
         ([{"op": "create-pr", "base": f"release-{line}", "head": name, "draft": True, "labels": [labelled]}] if verdict.pr == "created" else
          [{"op": "update-pr", "number": pr.number, "labels": [labelled]}] if verdict.pr == "updated" else [])
     doc = result.document(
-        repo=repo, line=line, dev_branch=run.dev_branch, base=base_sha, dev=dev_sha, triggers=ev.triggers, priority=priority, need={**ev.need, "tier_key": ev.tier_key},
+        repo=repo, line=line, dev_branch=run.dev_branch, base=base_sha, dev=dev_sha, triggers=ev.triggers, priority=priority, need={**ev.need, "tier_key": ev.tier_key, "tier_parts": ev.tier_parts},
         level=level, source=source, stack=stack_ids, lanes={"image": result.image_lane(built.lane, acct), "deps": result.deps_lane(g, built.stack, built.bumps, acct)},
         acct_leftovers=result.leftovers(acct, records), held=result.held(built.stack, built.bumps, tomorrow), lockfiles=result.lockfiles(built.stack, built.bumps), prediction=pred,
         ci=ev.ci, codes=[*codes, *(["dry-run"] if j.dry_run or policy.dry_run else [])], branch=branch, pr=info,
@@ -216,12 +216,12 @@ def build(j: Job, ev: evaluate.Result, run: evaluate.Run, g: Git, scanner: ownsc
 
 def transitions(ev: evaluate.Result, marker: state.Marker | None, start: int) -> list[dict]:
     """The tier moves of the start of a run (8), for the later count of the demotion and ``tier_key`` decisions: from the marker's tier to the
-    one the run starts at, with its cause and the CI state, and, when ``tier_key`` changed, the parts of it the marker lets us compare (``base_sha``
-    and the fixable ids: the marker keeps neither the digests nor the candidates). A ``tier_key`` change is a move also when the tier stays."""
+    one the run starts at, with its cause and the CI state, and, when ``tier_key`` changed, the parts of it that differ from the short hashes the marker keeps
+    (``base_sha``, ``base_digests``, ``fixable_ids``; ``unknown`` for a marker written before the marker kept them). A ``tier_key`` change is a move also when the tier stays."""
     if not marker or (start == marker.level and marker.tier_key == ev.tier_key):
         return []
     changed = marker.tier_key != ev.tier_key
-    parts = [p for p, differs in (("base_sha", marker.base_sha != ev.base_sha), ("fixable_ids", marker.fixable_ids != (ev.need or {}).get("fixable_ids"))) if differs] if changed else []
+    parts = ([p for p in ev.tier_parts if (marker.key_parts or {}).get(p) != ev.tier_parts[p]] if marker.key_parts is not None else ["unknown"]) if changed else []
     cause = "key-changed" if changed else "on-demand" if marker.level == 4 and "on-demand" in ev.triggers else "ci-red"
     return [{"from": marker.level, "to": start, "cause": cause, "ci": ev.ci and ev.ci["state"], "key_parts": parts}]
 
@@ -261,7 +261,7 @@ def frozen(j: Job, ev: evaluate.Result, found, pr, open_pr, marker, mode: str, *
     branch = {"name": state.BRANCH.format(line=j.line), "action": "blocked" if mode == "blocked" else "noop", "prev_sha": tip, "head_sha": tip}
     ids = reconcile.on_branch(commits) if mode != "held" else []
     doc = skeleton(j, ev, codes=codes, level=level, source=source, priority=priority or "routine", stack=ids, acct_leftovers=result.leftovers(acct, records), branch=branch,
-                   pr=info, transitions=list(moves), need={**({"hash": marker.hash, "fixable_ids": list(marker.fixable_ids)} if marker else {"hash": "0" * 64, "fixable_ids": []}), **(ev.need or {}), "tier_key": ev.tier_key or "0" * 64}, held=list(marker.held) if marker else [],
+                   pr=info, transitions=list(moves), need={**({"hash": marker.hash, "fixable_ids": list(marker.fixable_ids)} if marker else {"hash": "0" * 64, "fixable_ids": []}), **(ev.need or {}), "tier_key": ev.tier_key or "0" * 64, "tier_parts": ev.tier_parts or {}}, held=list(marker.held) if marker else [],
                    writes=[{"op": "update-pr", "number": pr.number, "labels": [label_] if label_ else []}] if on_pr else [])
     if not on_pr:
         return doc, None

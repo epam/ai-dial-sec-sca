@@ -116,3 +116,15 @@ def test_invariant_every_in_scope_id_is_closed_expected_or_has_exactly_one_known
     got = {i: "closed" if i in out.closed else "expected" if i in out.expected else out.leftovers[i] for i in ids}
     first, second = oracle(cls, fixed, accepted, state, lane)
     assert got == {"CVE-1": first, "CVE-2": second}
+
+
+def test_unpredicted_replaces_only_the_default_guess_and_the_ids_of_a_package_the_stack_changed():
+    records = [rec("CVE-1"), rec("CVE-2", pkg="a"), rec("CVE-3", pkg="b"), rec("CVE-4", pkg="c"), rec("CVE-5", pkg="d"), rec("CVE-6", pkg="e")]
+    picks = [pick("p1", closes=["CVE-1"]), pick("p2", "hold: min-age", held_ids=["CVE-2"]), pick("p3", "skip: conflict", not_applied=["CVE-3"])]
+    bumps = Bumps([], {"CVE-4": "bump: unsupported-ecosystem"})
+    why = "unpredicted: no-lock"
+    out = account(records, picks=picks, bumps=bumps, unpredicted=dict.fromkeys(("CVE-1", "CVE-2", "CVE-3", "CVE-4", "CVE-5"), why))
+    assert out.leftovers["CVE-1"] == why  # a package a landed pick changed: the versions decide
+    assert out.leftovers["CVE-5"] == why  # the default guess (no-direct-path) gives way
+    assert out.leftovers["CVE-2"] == "hold: min-age" and out.leftovers["CVE-3"] == "not-applied" and out.leftovers["CVE-4"] == "bump: unsupported-ecosystem"
+    assert out.leftovers["CVE-6"] == "no-direct-path"

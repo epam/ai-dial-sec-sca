@@ -6,6 +6,7 @@ with a reason. The Trivy diff is a cross-check per id (``agree``, ``trivy-open``
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -17,14 +18,21 @@ from pathlib import Path
 from sca.rules import VersionError, norm
 from sca.rules.target import safe_for
 
-from .files import matches
+from .files import NPM_LOCKS, matches
 from .findings import Record
 from .gitrepo import Git
 from .locks.parse import LockError, parse
 
-GRADLE_FAILED, LOCK_UNPARSABLE, NO_VERSION, RATE_LIMIT = (f"unpredicted: {x}" for x in ("gradle-resolution", "lock-unparsable", "no-version", "rate-limit"))
+GRADLE_FAILED, LOCK_UNPARSABLE, NO_VERSION, RATE_LIMIT, NO_LOCK, VERSION_UNPARSABLE, TIME_BUDGET = (
+    f"unpredicted: {x}" for x in ("gradle-resolution", "lock-unparsable", "no-version", "rate-limit", "no-lock", "version-unparsable", "time-budget"))
 GENERATOR = Path(__file__).resolve().parents[1] / "gradle" / "generate_lockfiles.sh"  # the script of the action generate_gradle_lockfiles
 LOCKS = ("package-lock.json", "npm-shrinkwrap.json", "poetry.lock", "uv.lock")
+PINS = ("requirements*.txt", "constraints*.txt")  # exact ``==`` pins are the resolved versions of Python packages without a lock (the files Trivy reads)
+PIN = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*==\s*([A-Za-z0-9][A-Za-z0-9._+!-]*)(?:\s*(?:;|#|\\|--hash).*)?\s*")
+ECOSYSTEM = {"npm": "npm", "poetry": "pypi", "uv": "pypi", "gradle": "maven"}  # lock format -> ecosystem
+RESOLUTION_BUDGET = 30 * 60  # seconds of Gradle resolution per line (all its trees); past it the Maven ids are ``unpredicted: time-budget``
+ATTEMPT_TIMEOUT = 15 * 60  # the script's default timeout of one Gradle attempt; the remaining budget caps it
+BUILD_LOGIC = ("*.gradle", "*.gradle.kts", "gradle.properties", "*.versions.toml")  # file names, any directory, besides ``gradle/`` and ``buildSrc/``
 
 
 class Unresolved(RuntimeError):
@@ -35,17 +43,21 @@ class Unresolved(RuntimeError):
         self.reason = reason
 
 
-Generator = Callable[[Path], None]  # a Gradle build directory -> writes its ``gradle.lockfile`` files; raises ``Unresolved``
+Generator = Callable[[Path, float], None]  # a Gradle build directory, the seconds it may take -> writes its ``gradle.lockfile`` files; raises ``Unresolved``
 
 
 def script_generator(env: Mapping[str, str] | None = None) -> Generator:
     """The daily scan's generator (``generate_lockfiles.sh``: ``sca java`` picks the JDK of the wrapper, 3 attempts with pauses on a timeout or a
-    repository outage or rate limit), run with ``env`` (``GPR_*``) and the interpreter of the engine. It says ``gradle-failure: rate-limit`` when the
-    logs of the last attempt show HTTP 429."""
-    def run(tree: Path) -> None:
+    repository outage or rate limit), run with ``env`` (``GPR_*``), the interpreter of the engine and the time it may take (the attempt timeout is
+    capped by it, the whole run is killed at it: ``time-budget``). It says ``gradle-failure: rate-limit`` when the logs of the last attempt show HTTP 429."""
+    def run(tree: Path, seconds: float) -> None:
+        limit = {"GRADLE_ATTEMPT_TIMEOUT": f"{max(1, min(ATTEMPT_TIMEOUT, int(seconds)))}s"}
         with tempfile.TemporaryDirectory(prefix="sca-gradle-graph-") as graph, tempfile.TemporaryDirectory(prefix="sca-gradle-out-") as out:
-            done = subprocess.run(["bash", str(GENERATOR)], cwd=tree, capture_output=True, text=True, check=False,
-                                  env={**os.environ, **(env or {}), "PYTHON": sys.executable, "GRAPH_DIR": f"{graph}/graph", "GITHUB_OUTPUT": f"{out}/output"})
+            try:
+                done = subprocess.run(["bash", str(GENERATOR)], cwd=tree, capture_output=True, text=True, check=False, timeout=max(1, seconds),
+                                      env={**os.environ, **limit, **(env or {}), "PYTHON": sys.executable, "GRAPH_DIR": f"{graph}/graph", "GITHUB_OUTPUT": f"{out}/output"})
+            except subprocess.TimeoutExpired as error:
+                raise Unresolved(TIME_BUDGET, "gradle: the time budget of the line ran out") from error
         if done.returncode:
             rate = done.stdout.strip().endswith("gradle-failure: rate-limit")
             raise Unresolved(RATE_LIMIT if rate else GRADLE_FAILED, f"gradle: {(done.stdout + done.stderr).strip()[-300:]}")
@@ -59,80 +71,122 @@ def has_gradle(g: Git, rev: str) -> bool:
     return "gradlew" in names and bool(names & {"build.gradle", "build.gradle.kts"})
 
 
+def build_key(g: Git, sha: str) -> str:
+    """What the Gradle resolution of a tree depends on, as the git object ids of its build logic (``BUILD_LOGIC`` files, ``gradle/``, ``buildSrc/``):
+    commits with the same key resolve the same. Included builds are not looked for (they are in ``*.gradle`` files, and a change there is a change
+    of these files)."""
+    rows = (line.partition("\t")[::2] for line in g.lines("ls-tree", "-r", "--full-tree", sha))
+    return "\n".join(sorted(f"{info.split()[2]} {path}" for info, path in rows if matches(path, BUILD_LOGIC) or path.startswith(("gradle/", "buildSrc/"))))
+
+
 @dataclass
 class Gradle:
-    """The generated Gradle lockfiles of the commits of one run (once per commit, a failure too), with timing and failure class of each."""
+    """The generated Gradle lockfiles of the trees of one line, once per ``build_key`` (a failure too), with timing and failure class of each run.
+    ``budget``: the seconds all the runs of the line may take."""
     generate: Generator
+    budget: float = RESOLUTION_BUDGET
     cache: dict[str, dict[str, str] | Unresolved] = field(default_factory=dict)
-    runs: list[dict] = field(default_factory=list)  # ``backport.json`` ``resolution``: {sha, seconds, lockfiles, failure}
+    runs: list[dict] = field(default_factory=list)  # ``backport.json`` ``resolution``
     failed: bool = False  # a resolution failed: the scans stop reading generated lockfiles (see ``scan_files``)
-
-    def scan_files(self, g: Git, rev: str) -> dict[str, str]:
-        """The generated lockfiles for a Trivy scan of ``rev``: none once any resolution failed. A tree scanned with lockfiles against a Base
-        scanned without them would show every Gradle id as new (5.5 rule 2); the other way round only hides some."""
-        try:
-            return {} if self.failed else self.lockfiles(g, rev)
-        except Unresolved:
-            self.failed = True
-            return {}
+    noted: set[str] = field(default_factory=set)
 
     def lockfiles(self, g: Git, rev: str) -> dict[str, str]:
         """path -> text of the generated lockfiles of ``rev`` (empty without a Gradle build); raises ``Unresolved``."""
         sha = g("rev-parse", f"{rev}^{{commit}}")
-        if sha not in self.cache:
-            self.cache[sha] = {} if not has_gradle(g, sha) else self.resolve(g, sha)
-        if isinstance(self.cache[sha], Unresolved):
-            raise self.cache[sha]
-        return self.cache[sha]
+        if not has_gradle(g, sha):
+            return {}
+        key, reused = build_key(g, sha), True
+        if key not in self.cache:
+            self.cache[key], reused = self.resolve(g, sha), False
+        found = self.cache[key]
+        if reused and not any(r["sha"] == sha for r in self.runs):
+            self.runs.append({"sha": sha, "seconds": 0.0, "lockfiles": 0 if isinstance(found, Unresolved) else len(found),
+                              "failure": found.reason if isinstance(found, Unresolved) else None, "reused": True, "used_for_scans": not isinstance(found, Unresolved)})
+        if isinstance(found, Unresolved):
+            raise found
+        return found
 
     def resolve(self, g: Git, sha: str) -> dict[str, str] | Unresolved:
         start, found, failure = time.monotonic(), {}, None
-        with tempfile.TemporaryDirectory(prefix="sca-gradle-") as tmp:
-            tree = Path(tmp) / "tree"
-            g("worktree", "add", "-q", "--detach", str(tree), sha)
-            try:
-                self.generate(tree)
-                found = {p.relative_to(tree).as_posix(): p.read_text("utf-8", "replace") for p in sorted(tree.rglob("*.lockfile")) if p.is_file() and not p.is_symlink()}
-            except Unresolved as error:
-                failure = error
-            finally:
-                g("worktree", "remove", "--force", str(tree))
-        self.runs.append({"sha": sha, "seconds": round(time.monotonic() - start, 1), "lockfiles": len(found), "failure": failure.reason if failure else None})
+        left = self.budget - sum(r["seconds"] for r in self.runs)
+        if left <= 0:
+            failure = Unresolved(TIME_BUDGET, "the resolution budget of the line is spent")
+        else:
+            with tempfile.TemporaryDirectory(prefix="sca-gradle-") as tmp:
+                tree = Path(tmp) / "tree"
+                g("worktree", "add", "-q", "--detach", str(tree), sha)
+                try:
+                    self.generate(tree, left)
+                    found = {p.relative_to(tree).as_posix(): p.read_text("utf-8", "replace") for p in sorted(tree.rglob("*.lockfile")) if p.is_file() and not p.is_symlink()}
+                except Unresolved as error:
+                    failure = error
+                finally:
+                    g("worktree", "remove", "--force", str(tree))
+        self.runs.append({"sha": sha, "seconds": round(time.monotonic() - start, 1), "lockfiles": len(found), "failure": failure.reason if failure else None,
+                          "reused": False, "used_for_scans": failure is None})
         return failure or found
+
+    def scan_files(self, g: Git, rev: str) -> dict[str, str]:
+        """The generated lockfiles for a Trivy scan of ``rev``: none once any resolution failed (the scan of such a tree is a run with
+        ``used_for_scans: false`` in the record). A tree scanned with lockfiles against a Base scanned without them would show every Gradle id as
+        new (5.5 rule 2); the other way round only hides some."""
+        try:
+            if self.failed and has_gradle(g, rev):
+                sha = g("rev-parse", f"{rev}^{{commit}}")
+                if sha not in self.noted:
+                    self.noted.add(sha)
+                    self.runs.append({"sha": sha, "seconds": 0.0, "lockfiles": 0, "failure": None, "reused": False, "used_for_scans": False})
+                return {}
+            return self.lockfiles(g, rev)
+        except Unresolved:
+            self.failed = True
+            return {}
 
 
 @dataclass
 class Tree:
-    """The resolved versions of a tree: normalized package -> versions; ``blank``: packages with an entry without a version; ``failure``: why the
-    versions of the tree are not known (a lockfile that does not parse, the Gradle resolution) as an ``unpredicted`` reason."""
+    """The resolved versions of a tree: normalized package -> versions, the ecosystems each package was seen in, the packages with an entry
+    without a version (``blank``) and, per ecosystem (``npm``, ``pypi``, ``maven``), why its versions are not known (``failures``: a lockfile that
+    does not parse, the Gradle resolution) as an ``unpredicted`` reason."""
     versions: dict[str, set[str]] = field(default_factory=dict)
     blank: set[str] = field(default_factory=set)
-    failure: str | None = None
-    gradle: str | None = None
+    failures: dict[str, str] = field(default_factory=dict)
+    seen: dict[str, set[str]] = field(default_factory=dict)
+
+    def add(self, name: str, version: str | None, eco: str, *, local: bool = False) -> None:
+        if version:
+            self.versions.setdefault(norm(name), set()).add(version)
+            self.seen.setdefault(norm(name), set()).add(eco)
+        elif not local:
+            self.blank.add(norm(name))
 
 
 def read(g: Git, rev: str, gradle: Gradle | None = None) -> Tree:
-    """The versions of ``rev``: its supported lockfiles and the Gradle lockfiles generated for it. A lockfile that does not parse sets
-    ``failure`` for the tree; a failed Gradle resolution sets ``gradle``, which applies to Maven coordinates (``group:artifact``)."""
-    tree, files = Tree(), {}
+    """The versions of ``rev``: its supported lockfiles, the exact ``==`` pins of its ``requirements*.txt`` and ``constraints*.txt`` (Python
+    packages without a lock) and the Gradle lockfiles generated for it. A lockfile that does not parse and a failed Gradle resolution set the
+    ``failures`` of their ecosystem."""
+    tree, files, pins = Tree(), {}, []
     for path in g.lines("ls-tree", "-r", "--name-only", rev):
         if matches(path, LOCKS):
             files[path] = g.show(rev, path)
+        elif matches(path, PINS):
+            pins.append(path)
     try:
         files |= gradle.lockfiles(g, rev) if gradle else {}
     except Unresolved as error:
-        tree.gradle = error.reason
+        tree.failures["maven"] = error.reason
     for path, text in files.items():
         try:
             lock = parse(path, text)
         except LockError:
-            tree.failure = LOCK_UNPARSABLE
+            tree.failures["maven" if matches(path, ("*.lockfile",)) else "npm" if matches(path, NPM_LOCKS) else "pypi"] = LOCK_UNPARSABLE
             continue
         for e in lock.entries:
-            if e.version:
-                tree.versions.setdefault(norm(e.name), set()).add(e.version)
-            elif not e.host.startswith("workspace"):
-                tree.blank.add(norm(e.name))
+            tree.add(e.name, e.version, ECOSYSTEM[lock.fmt], local=e.host.startswith("workspace"))
+    for path in pins:
+        for line in g.show(rev, path).splitlines():
+            if found := PIN.fullmatch(line):
+                tree.add(found[1], found[2], "pypi")
     return tree
 
 
@@ -143,20 +197,28 @@ class Closure:
     crosscheck: dict[str, str]  # id -> agree, trivy-open, trivy-closed or n/a
 
 
+def ecosystems(pkg: str, *trees: Tree) -> set[str]:
+    """The ecosystems of a package: where the trees saw it; else from its name, as a record carries no ecosystem: ``group:artifact`` is Maven, an
+    ``@scope/name`` is npm, any other name is npm or Python."""
+    seen = set().union(*(t.seen.get(pkg, set()) for t in trees))
+    return seen or ({"maven"} if ":" in pkg else {"npm"} if pkg.startswith("@") else {"npm", "pypi"})
+
+
 def judge(r: Record, base: Tree, head: Tree) -> bool | str:
     """True: closed; False: open; a reason code: the versions are not known."""
     pkg = norm(r.pkg)
-    if ":" in pkg and (reason := base.gradle or head.gradle):
+    eco = ecosystems(pkg, base, head)
+    if reason := next((t.failures[e] for t in (base, head) for e in sorted(eco) if e in t.failures), None):
         return reason
-    if base.failure or head.failure:
-        return base.failure or head.failure
-    if pkg in base.blank or pkg in head.blank or not base.versions.get(pkg):
+    if pkg in base.blank or pkg in head.blank:
         return NO_VERSION
+    if not base.versions.get(pkg):
+        return NO_LOCK
     try:
         unsafe = lambda versions: [v for v in versions if not safe_for(v, {"fixed": r.fixed})]
         return bool(unsafe(base.versions[pkg])) and not unsafe(head.versions.get(pkg, ()))
     except VersionError:
-        return NO_VERSION
+        return VERSION_UNPARSABLE
 
 
 def closure(records: Collection[Record], base: Tree, head: Tree, before: Collection[str], after: Collection[str]) -> Closure:

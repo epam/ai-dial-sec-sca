@@ -55,6 +55,7 @@ class Result:
     findings_source: str | None = None
     need: dict[str, Any] | None = None
     tier_key: str | None = None
+    tier_parts: dict[str, str] | None = None  # the short hashes of the parts of ``tier_key`` (the marker keeps them)
     ci: dict[str, Any] | None = None
     pr: int | None = None
     base_sha: str | None = None  # the tip of ``release-X.Y`` the evaluation used
@@ -122,7 +123,8 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
     if found:
         result.priority = need.priority(found.records, own_scan=result.findings_source == "own-scan")
         result.need = need.need(base_sha, digests, fixable, cands.eligible, policy.hashed(line))
-        result.tier_key = need.tier_key(base_sha, digests, found.fixable("lang"), cands.eligible)
+        result.tier_key = need.tier_key(base_sha, digests, found.fixable("lang"))
+        result.tier_parts = need.tier_parts(base_sha, digests, found.fixable("lang"))
     on_branch: set[str] = set()
     ci_red = False
     if open_pr:

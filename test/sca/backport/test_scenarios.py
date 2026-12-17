@@ -379,3 +379,27 @@ def test_a_relative_output_dir_works(sim, monkeypatch):
     assert cli.run_job(args, GitHub("t", sim.fake), sim.now, sim.registry, lambda dest: gitrepo.clone(str(sim.origin.path), dest), sim.trivy,
                        lambda ref, platform: image.Scanned(frozenset(), frozenset()), Locks(Npm(), env={})) == 0
     assert (sim.tmp / "rel-out" / "stack.bundle").exists() and json.loads((sim.tmp / "rel-out" / "backport.json").read_text())["pr"]["action"] == "created"
+
+
+def test_a_new_dev_commit_alone_keeps_the_tier_key_and_starts_no_transition(sim):
+    sim.dev("4.17.21")
+    published(sim, sim.run())
+    key = sim.marker().tier_key
+    assert sim.marker().key_parts and set(sim.marker().key_parts) == {"base_sha", "base_digests", "fixable_ids"}
+    sim.dev("4.17.22", message="more")  # a new candidate: the need hash changes, the tier key does not
+    doc = sim.run()
+    assert doc["need"]["tier_key"] == key and doc["tier_transitions"] == [] and doc["level"] == 0
+
+
+def test_only_the_digests_changing_names_base_digests_and_an_old_marker_names_unknown(tmp_path):
+    from types import SimpleNamespace
+
+    from sca.backport import job
+
+    marker = SimpleNamespace(level=0, tier_key="a" * 64, base_sha="b" * 40, key_parts={"base_sha": "1" * 12, "base_digests": "2" * 12, "fixable_ids": "3" * 12})
+    ev = SimpleNamespace(tier_key="c" * 64, tier_parts={"base_sha": "1" * 12, "base_digests": "9" * 12, "fixable_ids": "3" * 12}, ci=None, triggers=[])
+    assert job.transitions(ev, marker, 0) == [{"from": 0, "to": 0, "cause": "key-changed", "ci": None, "key_parts": ["base_digests"]}]
+    old = SimpleNamespace(**{**vars(marker), "key_parts": None})
+    assert job.transitions(ev, old, 0)[0]["key_parts"] == ["unknown"]
+    same = SimpleNamespace(**{**vars(ev), "tier_key": "a" * 64})
+    assert job.transitions(same, marker, 0) == []  # only image or OS ids changed: the key, hence the tier, stays
