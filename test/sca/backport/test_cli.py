@@ -97,7 +97,8 @@ def test_evaluate_writes_one_entry_per_line_and_lane_and_nothing_to_github(tmp_p
     w = World(lines=("1.3", "1.2"))
     w.fake.contents[".github/sca-backport.toml"] = f'enabled = true\nschedule = "{TODAY}"\n'
     args = argparse.Namespace(repo=REPO, lines=None, force=False, dev_branch="development", scan_workflow="sca-scan.yml",
-                              scan_artifact="sca-report", scan_max_age_hours=48, policy=None, app_slug=None, output=tmp_path / "e.json", output_dir=tmp_path)
+                              scan_artifact="sca-report", scan_max_age_hours=48, policy=None, app_slug=None, output=tmp_path / "e.json", output_dir=tmp_path,
+                              clone_url=w.url)
     assert run_evaluate(args, GitHub("t", w.fake), NOW) == 0
     document = json.loads((tmp_path / "e.json").read_text())
     assert [(e["line"], e["lane"], e["effect"], e["triggers"]) for e in document["lines"]] == [
@@ -113,7 +114,7 @@ def test_evaluate_writes_one_entry_per_line_and_lane_and_nothing_to_github(tmp_p
 def args_for(tmp_path, **over):
     base = {"repo": REPO, "lines": None, "force": False, "dev_branch": "development", "scan_workflow": "sca-scan.yml",
             "scan_artifact": "sca-report", "scan_max_age_hours": 48, "policy": None, "app_slug": None,
-            "output": tmp_path / "e.json", "output_dir": tmp_path}
+            "output": tmp_path / "e.json", "output_dir": tmp_path, "clone_url": None}
     return argparse.Namespace(**{**base, **over})
 
 
@@ -171,7 +172,7 @@ def test_evaluate_writes_outputs_json_with_the_matrix_and_the_codes(tmp_path):
     w = World(lines=("1.3", "1.2"))
     w.fake.contents[".github/sca-backport.toml"] = f'enabled = true\nschedule = "{TODAY}"\n[lines."1.3".toolchain]\nnode = "20"\n'
     out = tmp_path / "out"
-    assert run_evaluate(args_for(tmp_path, output=None, output_dir=out), GitHub("t", w.fake), NOW) == 0
+    assert run_evaluate(args_for(tmp_path, output=None, output_dir=out, clone_url=w.url), GitHub("t", w.fake), NOW) == 0
     outputs = outputs_of(out)
     assert outputs["matrix"] == [{"line": "1.3", "toolchain": {"node": "20"}}, {"line": "1.2", "toolchain": {}}]
     assert outputs["codes"] == {"1.3": {"deps": "run", "image": "skip: no-trigger"}, "1.2": {"deps": "run", "image": "skip: no-trigger"}}
@@ -307,3 +308,17 @@ def test_the_python_of_the_poetry_and_uv_lockfiles_joins_the_toolchain_unless_th
     assert evaluate.toolchain(tree_gh(same)[0], REPO, "b" * 40, None)["python"] == "3.11"
     bad = {**files, "api/pyproject.toml": '[project]\nrequires-python = "<3.11"\n'}  # nothing satisfies: the run names the constraint
     assert "python" not in evaluate.toolchain(tree_gh(bad)[0], REPO, "b" * 40, None)
+
+
+@pytest.mark.parametrize("job", ["evaluate", "run"])
+def test_the_real_argument_parser_gives_prepare_every_argument_it_reads(job, tmp_path, monkeypatch):
+    from sca.backport import cli
+
+    w = World()
+    w.fake.contents[".github/sca-backport.toml"] = f'enabled = true\nschedule = "{TODAY}"\n'
+    monkeypatch.setenv("GH_TOKEN", "t")
+    monkeypatch.setattr(cli, "GitHub", lambda token: GitHub(token, w.fake))
+    monkeypatch.setattr(cli.job, "execute", lambda j: [])
+    extra = ["--line", "1.2"] if job == "run" else []
+    assert main(["backport", job, "--repo", REPO, "--clone-url", w.url, "--output-dir", str(tmp_path), *extra]) == 0
+    assert json.loads((tmp_path / "outputs.json").read_text())["status"] == "ok"

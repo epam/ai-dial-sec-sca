@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 from sca.rules import VersionError, compare, norm
 
-from . import bumps, candidates, files, hygiene, image, majors, picks, state
+from . import bumps, files, hygiene, image, majors, picks, state
 from .change import major_of
 from .gradle import Poms, declared
 from .locks.parse import parse as parse_lock
@@ -22,6 +22,9 @@ from .registry import RegistryError
 if TYPE_CHECKING:
     from .gitrepo import Git
     from .policy import Policy
+
+MAX_COMMITS = 500  # an artifact with more commits, or a commit with more files, is refused
+MAX_FILES = 300
 
 
 class Refusal(Exception):
@@ -162,8 +165,8 @@ def read(g: Git, base_sha: str, tip: str) -> list[Commit]:
     """The commits of ``base..tip``, oldest first. More than ``MAX_COMMITS`` are refused before any is read; a merge, or a history that does
     not start on ``base`` and run linear to ``tip``, is refused."""
     shas = g.raw("rev-list", "--reverse", "--topo-order", f"{base_sha}..{tip}").stdout.decode().split()
-    if len(shas) > candidates.MAX_COMMITS:
-        raise Refusal("caps", f"{len(shas)} commits, at most {candidates.MAX_COMMITS}")
+    if len(shas) > MAX_COMMITS:
+        raise Refusal("caps", f"{len(shas)} commits, at most {MAX_COMMITS}")
     if not shas or shas[-1] != tip:
         raise Refusal("history", "no commit above Base")
     raws, entries = objects(g, shas), changes(g, shas)
@@ -191,8 +194,8 @@ def kind(c: Commit) -> str:
 def check_caps(g: Git, commits: Sequence[Commit]) -> None:
     """Check 9: files per commit and blob sizes within the existing caps (the commit cap is ``read``'s, before any commit is read)."""
     for c in commits:
-        if len(c.entries) > candidates.MAX_FILES:
-            raise Refusal("caps", f"{c.sha}: {len(c.entries)} files, at most {candidates.MAX_FILES}")
+        if len(c.entries) > MAX_FILES:
+            raise Refusal("caps", f"{c.sha}: {len(c.entries)} files, at most {MAX_FILES}")
     blobs = sorted({e.new for c in commits for e in c.entries if e.new and e.mode in REGULAR})
     out = g.raw("cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)", input="".join(f"{b}\n" for b in blobs).encode()).stdout
     for line in out.decode().splitlines():

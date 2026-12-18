@@ -5,7 +5,8 @@ from datetime import timedelta
 import pytest
 from worlds import OTHER_DAY, TODAY, World, vuln
 
-from sca.backport import candidates, state
+from sca.backport import state
+from sca.backport.gitrepo import GitError
 from sca.backport.evaluate import CLOSE_PR, NONE, OWN_SCAN, REFRESH_BODY, RUN
 from sca.backport.ghapi import GitHub
 
@@ -137,15 +138,12 @@ def test_a_leftover_dev_commit_with_an_unchanged_hash_skips():
     assert (result.code, result.triggers) == ("skip: unchanged", ["dev-commit"])
 
 
-@pytest.mark.parametrize(("cap", "value"), [("MAX_COMMITS", 0), ("MAX_FILES", 1), (None, None)])
-def test_the_caps_disable_the_skip(monkeypatch, cap, value):
+def test_a_commit_with_many_files_does_not_disable_the_skip():
     w = World()
-    w.dev_commit(files=["pom.xml", "README.md"])
-    if cap:
-        monkeypatch.setattr(candidates, cap, value)
+    w.dev_commit(files=["pom.xml", *(f"docs/{i}.md" for i in range(400))])
     w.branch("1.2")
     w.pr("1.2", body=w.marker("1.2", ids=("CVE-0",)))  # the marker's hash is current, the trigger is a new fixable id
-    assert outcome(w) == (("skip: unchanged", NONE) if cap is None else (None, RUN))
+    assert outcome(w) == ("skip: unchanged", NONE)
 
 
 def test_a_dev_commit_named_on_the_branch_is_not_new():
@@ -221,20 +219,15 @@ def test_a_line_the_lines_input_leaves_out_is_never_closed():
 
 def test_one_failing_line_does_not_stop_the_others():
     w = World(lines=("1.3", "1.2"))
-    w.fake.inject(f"compare/{w.base['1.3']}", 500)
-    results = w.run(ON_DAY)
-    assert (results["1.3"].code, results["1.3"].effect) == ("failed", NONE) and "HTTP 500" in results["1.3"].error
+
+    def fetch(base, dev):
+        if base == w.base["1.3"]:
+            raise GitError("git fetch: boom")
+        return w.git
+
+    results = w.run(ON_DAY, fetch=fetch)
+    assert (results["1.3"].code, results["1.3"].effect) == ("failed", NONE) and "boom" in results["1.3"].error
     assert results["1.2"].effect == RUN
-
-
-def test_a_cap_leaves_the_dev_commit_trigger_open(monkeypatch):
-    w = World()
-    w.dev_commit(files=["pom.xml"])
-    monkeypatch.setattr(candidates, "MAX_COMMITS", 0)
-    w.branch("1.2")
-    w.pr("1.2", body=w.marker("1.2"))  # same ids, current hash
-    result = w.run(ON_DAY)["1.2"]
-    assert (result.effect, result.triggers) == (RUN, ["dev-commit"])
 
 
 def test_base_digests_are_per_line():

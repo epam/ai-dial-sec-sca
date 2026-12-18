@@ -15,7 +15,7 @@ from sim import Sim, package
 from test_picks import Line
 from worlds import NOW, vuln
 
-from sca.backport import bumps, bundle, candidates, files, gitrepo, hygiene, image, picks, publish, verify
+from sca.backport import bumps, bundle, files, gitrepo, hygiene, image, picks, publish, verify
 from sca.backport.policy import Policy
 from sca.backport.publish import PublishGit
 from sca.backport.registry import RegistryError
@@ -509,13 +509,13 @@ def test_the_caps_are_refused(world, case):
     if case == "501 commits":  # one fast-import: empty commits on Base
         message = s[1]["message"].encode()
         stream = b"".join(b"commit refs/heads/many\ncommitter X <x@x> 1700000000 +0000\ndata %d\n%s\n" % (len(message), message)
-                          + (f"from {world.base}\n".encode() if i == 0 else b"") for i in range(candidates.MAX_COMMITS + 1))
+                          + (f"from {world.base}\n".encode() if i == 0 else b"") for i in range(verify.MAX_COMMITS + 1))
         world.git("fast-import", "--quiet", input=stream)
         world.n += 1
         path = world.bundle(world.git("rev-parse", "many"))
     elif case == "301 files":
         lock = world.blob("{}\n")
-        path = world.build([{**s[0], "changes": {**s[0]["changes"], **{f"p{i}/package.json": ("100644", lock) for i in range(candidates.MAX_FILES)}}},
+        path = world.build([{**s[0], "changes": {**s[0]["changes"], **{f"p{i}/package.json": ("100644", lock) for i in range(verify.MAX_FILES)}}},
                             s[1]])
     else:
         path = world.build([s[0], add(world, s[1], "package-lock.json", b"0" * (files.MAX_LOCK_BYTES + 1))])

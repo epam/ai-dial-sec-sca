@@ -86,6 +86,14 @@ def test_retry_rules_of_ghapi_a_rate_limit_is_retried_three_times_any_other_erro
         registry({url: Response(404)}).versions(PYPI, "six")
 
 
+def test_a_rate_limit_wait_above_max_wait_is_not_taken_and_the_call_fails():
+    url, sleeps = "https://pypi.org/pypi/six/json", []
+    late = registry({url: [Response(429, b"", {"retry-after": "301"}), Response(200, b"{}")]}, sleeps)
+    with pytest.raises(RegistryError):
+        late.versions(PYPI, "six")
+    assert sleeps == [] and len(late.transport.calls) == 1
+
+
 def test_a_redirect_is_followed_only_over_https_to_a_registry_host_and_parsed_answers_are_cached():
     url = "https://registry.npmjs.org/x"
     r = registry({url: Response(301, b"", {"location": "https://registry.npmjs.org/y"}), "https://registry.npmjs.org/y": NPM_DOC})

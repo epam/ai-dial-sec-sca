@@ -1,17 +1,17 @@
 """Dev commits that may be picked: the first-parent chain of Dev above the merge-base
-with Base, judged by paths only (no clone), with the caps of the need hash."""
+with Base, read from git (commits and trees; the same chain for the evaluation and for ``backport``)."""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from .files import is_dep
-from .ghapi import GitHub
 
-MAX_COMMITS = 500  # beyond these the need hash is not used to skip (the clone decides)
-MAX_FILES = 300
-PAGE = 100
+if TYPE_CHECKING:
+    from .gitrepo import Git
+
 TRAILER = re.compile(r"\((?:cherry picked from commit|dependency part of commit) ([0-9a-f]{40})\)")
 
 
@@ -19,39 +19,19 @@ TRAILER = re.compile(r"\((?:cherry picked from commit|dependency part of commit)
 class Candidates:
     merge_base: str
     eligible: tuple[str, ...]  # sorted shas of the candidates that touch a dependency file
-    capped: bool  # a cap was exceeded: ``eligible`` is not complete
 
 
-def first_parent_chain(commits: list[dict], merge_base: str, dev: str) -> list[str]:
-    """The shas from Dev down to (not including) the merge-base along ``parents[0]``, oldest first."""
-    parents = {c["sha"]: [p["sha"] for p in c["parents"]] for c in commits}
-    chain, sha = [], dev
-    while sha != merge_base and parents.get(sha):
-        chain.append(sha)
-        sha = parents[sha][0]
-    return chain[::-1]
+def chain(g: Git, merge_base: str, dev: str) -> list[tuple[str, list[str]]]:
+    """The first-parent commits of Dev above ``merge_base``, oldest first, each with the paths it changes against its first parent (a rename is
+    a delete and an add; a commit that changes no path, and a root commit, are left out)."""
+    log = g.raw("log", "--first-parent", "--reverse", "--no-renames", "--name-only", "--diff-merges=first-parent", "-z", "--format=%x01%H %P", f"{merge_base}..{dev}").stdout.decode("utf-8", "replace")
+    rows = [row.split("\0", 1) for row in log.split("\x01")[1:]]
+    return [(head.split()[0], rest.removeprefix("\n").split("\0")[:-1]) for head, rest in rows if rest and len(head.split()) > 1]
 
 
-def find(gh: GitHub, repo: str, base: str, dev: str) -> Candidates:
-    path = f"repos/{repo}/compare/{base}...{dev}"
-    commits, page = [], 1
-    while True:
-        answer = gh.get(f"{path}?per_page={PAGE}&page={page}")
-        merge_base = answer["merge_base_commit"]["sha"]
-        if answer["total_commits"] > MAX_COMMITS:
-            return Candidates(merge_base, (), True)
-        commits += answer["commits"]
-        if not answer["commits"] or len(commits) >= answer["total_commits"]:
-            break
-        page += 1
-    eligible = []
-    for sha in first_parent_chain(commits, merge_base, dev):
-        files = gh.get(f"repos/{repo}/commits/{sha}")["files"]
-        if len(files) >= MAX_FILES:
-            return Candidates(merge_base, tuple(sorted(eligible)), True)
-        if any(is_dep(p) for f in files for p in (f["filename"], f.get("previous_filename", ""))):
-            eligible.append(sha)
-    return Candidates(merge_base, tuple(sorted(eligible)), False)
+def find(g: Git, base: str, dev: str) -> Candidates:
+    merge_base = g("merge-base", base, dev)
+    return Candidates(merge_base, tuple(sorted(sha for sha, paths in chain(g, merge_base, dev) if any(map(is_dep, paths)))))
 
 
 def named(messages: list[str]) -> set[str]:

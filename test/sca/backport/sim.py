@@ -229,7 +229,7 @@ class Sim:
         out = self.tmp / f"out{self.runs}"
         base = {"repo": REPO, "lines": None, "force": False, "dev_branch": "development", "scan_workflow": "sca-scan.yml", "scan_artifact": "sca-report",
                 "scan_max_age_hours": 48, "app_slug": "app", "policy": None, "line": "1.2", "output_dir": out, "dry_run": False,
-                "min_release_age_days": 3, "trivy_version": "v0.0.0", "clone_url": None, "cache_dir": None}
+                "min_release_age_days": 3, "trivy_version": "v0.0.0", "clone_url": str(self.origin.path), "cache_dir": None}
         return argparse.Namespace(**{**base, **over})
 
     def trivy(self, tree: Path) -> dict:
