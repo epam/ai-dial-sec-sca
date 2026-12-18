@@ -160,7 +160,7 @@ def test_3_a_closing_pick_that_conflicts_is_retried_once_with_the_non_closing_co
     picks = picks_of(doc)
     assert (picks[other]["code"], picks[other]["detail"], picks[closing]["code"]) == ("picked: prerequisite", [f"prerequisite of {closing}"], "picked: full")
     assert doc["stack"] == [f"{other}:full", f"{closing}:full"] and picks[other]["closes"] == [] and picks[closing]["closes"] == [ID]
-    assert doc["lanes"]["deps"]["closed"] == [{"id": ID, "stack": [f"{closing}:full"]}] and doc["leftovers"] == []
+    assert doc["lanes"]["deps"]["closed"] == [{"id": ID, "stack": [f"{closing}:full"], "credit": "versions"}] and doc["leftovers"] == []
     assert {"picked: prerequisite", "picked: full"} <= set(doc["codes"])
     published(sim, doc)
     assert "```" not in sim.pr()["body"] and sim.marker().fixable_ids == [ID]

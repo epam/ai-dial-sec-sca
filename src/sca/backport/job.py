@@ -222,8 +222,10 @@ def build(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
         own = picks.lockfiles(g, base_sha, last, python)[0] if last else []
         built.stack.lockfiles = own + [x for x in picks.lockfiles(g, base_sha, python=python)[0] if x["path"] not in {y["path"] for y in own}]
     head = g("rev-parse", "HEAD")
+    steps = {p.new_sha: p.stack_id for p in (built.stack.picks if built.stack else ()) if p.new_sha} | {b.new_sha: b.stack_id for b in built.bumps.bumps if b.new_sha}
+    credited = resolve.credit(g, records, clo.closed, base_sha, [(steps[c], c) for c in g.lines("rev-list", "--reverse", f"{base_sha}..HEAD") if c in steps]) if clo.closed else None
     acct = account.account(lane, records, clo.closed, built.stack.picks if built.stack else (), built.bumps, built.expected, built.reasons,
-                           details=built.details, unpredicted=clo.unpredicted, remaining=clo.remaining)
+                           details=built.details, unpredicted=clo.unpredicted, remaining=clo.remaining, credited=credited)
     messages = g.raw("log", "--reverse", "--format=%B%x00", f"{base_sha}..HEAD").stdout.decode("utf-8", "replace").split("\0")
     stack_ids = [] if built.failed else reconcile.stack_of(messages)
     verdict = reconcile.decide(stack_ids, pr, tip, commits, base_sha, run.app_slug)

@@ -386,6 +386,13 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "credit": {
+                    "enum": [
+                      "versions",
+                      "coordinate",
+                      "stack"
+                    ]
                   }
                 },
                 "additionalProperties": false

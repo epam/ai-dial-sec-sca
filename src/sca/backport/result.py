@@ -30,7 +30,7 @@ def deps_lane(g: Git | None, stack: Stack | None, bumps: Bumps, acct: Accounting
               "detail": [str(d) for d in p.detail], "retry_trials": p.retry_trials, "closes_by": p.closes_by if p.new_sha else None} for p in (stack.picks if stack else ())]
     made = [{"package": b.pkg, "from": b.old, "to": b.new, "ecosystem": b.eco, "closes": [i for i in b.ids if i in acct.closed] if b.new_sha else [], "code": b.code or b.leftover or None,
              "commit": b.new_sha, "detail": [str(d) for d in b.detail], "moves": b.moves, "transitive": b.transitive} for b in bumps.bumps]
-    return {"picks": picks, "bumps": made, "closed": [{"id": i, "stack": list(s)} for i, s in sorted(acct.closed.items())]}
+    return {"picks": picks, "bumps": made, "closed": [{"id": i, "stack": list(s), "credit": acct.credit.get(i, "stack")} for i, s in sorted(acct.closed.items())]}
 
 
 def image_lane(lane: Lane, acct: Accounting) -> dict:
