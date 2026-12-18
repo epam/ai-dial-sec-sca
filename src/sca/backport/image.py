@@ -331,6 +331,7 @@ def run(g: Git, rev: str, images: Mapping[str, str], records: Collection[Record]
     ``released``: ``name:tag`` -> the digest the released image was built on (a tag-only ``FROM`` still on it is ``no-fix``);
     ``files``: image -> its Dockerfile where the tree names it (an own scan), else the Dockerfile is discovered."""
     lane, released = Lane(), released or {}
+    pending: list[tuple[str, str, list[str]]] = []  # (Dockerfile, new text, stack): committed once the prediction is known
     paths = tree(g, rev)
     known = [r for r in records if r.fixable and (r.cls == "os" or not r.in_source)]
     groups: dict[str, list[str]] = {}
@@ -371,11 +372,8 @@ def run(g: Git, rev: str, images: Mapping[str, str], records: Collection[Record]
                     edits[s.line] = (render(s, tag, digest), tag, digest)
         ship = runtime(stages, target_stage)
         if edits:
-            (g.path / path).write_bytes(rewrite(text, {n: e[0] for n, e in edits.items()}, stages).encode("utf-8", "surrogateescape"))
             stack = list(dict.fromkeys(f"{path}@{e[2]}" for _, e in sorted(edits.items())))  # an image two FROM lines share counts once
-            g("add", "--", path)
-            g("commit", "-q", "--author", AUTHOR, "-m", message(path, stack))
-            lane.commits.append(Commit(path, stack, g("rev-parse", "HEAD")))
+            pending.append((path, rewrite(text, {n: e[0] for n, e in edits.items()}, stages), stack))
         if ship is None or ship.line not in edits:
             why = outcome.get(ship.line if ship else -1) or ("no-fix" if ship and ship.kind == "external" else "image-unfixed")
             lane.reasons.update(dict.fromkeys(ids, why))
@@ -393,7 +391,7 @@ def run(g: Git, rev: str, images: Mapping[str, str], records: Collection[Record]
             except (RegistryError, OSError, ValueError):
                 scanned = None
         if scanned is None:
-            lane.predicted = False
+            lane.predicted &= not (ids or own_scan)  # nothing to predict for an image without ids
             lane.reasons.update(dict.fromkeys(ids, "image: not-predicted"))
             continue
         for i in ids:
@@ -401,5 +399,11 @@ def run(g: Git, rev: str, images: Mapping[str, str], records: Collection[Record]
                 lane.reasons[i] = "image-unfixed"
             else:
                 lane.expected[i] = (moved,)
-    lane.predicted = lane.predicted and not (own_scan and bool(lane.commits))
+    lane.predicted = lane.predicted and not (own_scan and bool(pending))
+    if not lane.predicted or lane.expected:  # else the prediction is complete and closes no id: a digest refresh is maintenance, no commit, the ids stay ``image-unfixed``
+        for path, text, stack in pending:
+            (g.path / path).write_bytes(text.encode("utf-8", "surrogateescape"))
+            g("add", "--", path)
+            g("commit", "-q", "--author", AUTHOR, "-m", message(path, stack))
+            lane.commits.append(Commit(path, stack, g("rev-parse", "HEAD")))
     return lane

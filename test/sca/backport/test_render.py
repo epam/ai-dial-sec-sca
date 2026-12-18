@@ -125,6 +125,12 @@ def test_the_summary_has_one_row_per_line_and_lane():
     assert "fixable, dev-commit" in rows[0] and "fixable, digest" in rows[1] and "skip: unchanged" in rows[2]
 
 
+def test_a_summary_row_shows_the_triggers_and_every_code_in_recorded_order_and_a_dash_for_none():
+    r = render.row(document(triggers=["on-demand"], codes=["dry-run", "noop", "skip: no-closure"]))
+    assert r[2:4] == ["on-demand", "dry-run, noop, skip: no-closure"]
+    assert render.row(document(triggers=[], codes=[]))[2:4] == ["-", "-"]
+
+
 def test_the_summary_command_reads_backport_files_and_the_evaluate_entries_of_lines_that_ended_there(tmp_path, capsys):
     from sca.cli import main
 
