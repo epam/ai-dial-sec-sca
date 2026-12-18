@@ -1,6 +1,7 @@
 """The in-major bump (6): rewrites that keep the operator per ecosystem, the targeted lock update, the leftovers and the hygiene of bumps."""
 
 import json
+import re
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -15,6 +16,7 @@ from sca.backport import bumps, hygiene, picks, result
 from sca.backport.findings import Record
 from sca.backport.gitrepo import Git
 from sca.backport.gradle import Poms
+from sca.backport.hygiene import gradle_ok
 from sca.backport.locks.solver import Locks
 from sca.backport.policy import DEFAULT_REGISTRIES
 from sca.backport.registry import RegistryError
@@ -56,21 +58,54 @@ def test_edits_of_each_manifest_kind_change_only_the_named_specifier():
     assert out.count("~1.2.0") == 1 and out.index("~1.2.0") > out.index("devDependencies") and bumps.edit_manifest("package.json", both, "x", "~1.0.0", "~1.2.0", "peerDependencies") is None
 
 
-def test_gradle_edits_touch_the_catalog_version_or_the_property_and_never_a_version_shared_with_another_coordinate():
+def edit(files, pkg, to):
+    found = bumps.java_position(files, norm(pkg))
+    return found if isinstance(found, tuple) else (bumps.java_rewrite(found, files, to), found.old, found.covered)
+
+
+def test_a_gradle_position_is_a_catalog_entry_a_property_or_the_literals_and_says_which_coordinates_it_covers():
     catalog = '[versions]\nguava = "31.0-jre"\njackson = "2.15.0"\n[libraries]\nguava = { module = "com.google.guava:guava", version.ref = "guava" }\n' \
               'core = { module = "com.fasterxml.jackson.core:jackson-core", version.ref = "jackson" }\nbind = { module = "com.fasterxml.jackson.core:jackson-databind", version.ref = "jackson" }\n' \
               'lit = "org.x:lit:1.0"\ntab = { group = "org.x", name = "tab", version = "1.1" }\n'
     files = {"gradle/libs.versions.toml": catalog}
-    edited, old = bumps.java_edit(files, norm("com.google.guava:guava"), "31.1-jre")
-    assert old == "31.0-jre" and edited == {"gradle/libs.versions.toml": catalog.replace('guava = "31.0-jre"', 'guava = "31.1-jre"')}
-    assert "shared" in bumps.java_edit(files, norm("com.fasterxml.jackson.core:jackson-databind"), "2.15.4")  # shared ref
-    assert bumps.java_edit(files, norm("org.x:lit"), "1.1")[0]["gradle/libs.versions.toml"].count('lit = "org.x:lit:1.1"') == 1
-    assert 'version = "1.2"' in bumps.java_edit(files, norm("org.x:tab"), "1.2")[0]["gradle/libs.versions.toml"]
+    assert edit(files, "com.google.guava:guava", "31.1-jre") == ({"gradle/libs.versions.toml": catalog.replace('guava = "31.0-jre"', 'guava = "31.1-jre"')}, "31.0-jre", {"com.google.guava:guava"})
+    edited, old, covered = edit(files, "com.fasterxml.jackson.core:jackson-databind", "2.15.4")  # a shared [versions] key: one edit, two coordinates
+    assert old == "2.15.0" and covered == {"com.fasterxml.jackson.core:jackson-core", "com.fasterxml.jackson.core:jackson-databind"} and 'jackson = "2.15.4"' in edited["gradle/libs.versions.toml"]
+    assert edit(files, "org.x:lit", "1.1")[0]["gradle/libs.versions.toml"].count('lit = "org.x:lit:1.1"') == 1
+    assert 'version = "1.2"' in edit(files, "org.x:tab", "1.2")[0]["gradle/libs.versions.toml"]
     build = "dependencies {\n    implementation \"org.a:b:${bVersion}\"\n    implementation \"org.a:c:$shared\"\n    implementation \"org.a:d:$shared\"\n}\n"
     props = {"gradle.properties": "bVersion=1.0\nshared=2.0\n", "build.gradle": build}
-    assert bumps.java_edit(props, norm("org.a:b"), "1.4") == ({"gradle.properties": "bVersion=1.4\nshared=2.0\n"}, "1.0")
-    assert "shared" in bumps.java_edit(props, norm("org.a:c"), "2.4")
-    assert bumps.java_edit({"build.gradle": 'dependencies { implementation "org.a:e:1.0" }\n'}, norm("org.a:e"), "1.1") == "a version literal in a build file"
+    assert edit(props, "org.a:b", "1.4") == ({"gradle.properties": "bVersion=1.4\nshared=2.0\n"}, "1.0", {"org.a:b"})
+    assert edit(props, "org.a:c", "2.4") == ({"gradle.properties": "bVersion=1.0\nshared=2.4\n"}, "2.0", {"org.a:c", "org.a:d"})
+    one_line = {"build.gradle": 'dependencies { implementation "org.a:e:1.0" }\n'}  # not an allowed line: the hygiene would hold the edit
+    assert edit(one_line, "org.a:e", "1.1") == ("bump: unsupported-ecosystem", "a version form the bump does not rewrite")
+    assert edit({"build.gradle": 'dependencies {\n    implementation "org.a:e:1.0"\n}\n'}, "org.a:e", "1.1")[1:] == ("1.0", {"org.a:e"})
+    assert edit({"build.gradle": 'dependencies {\n    implementation "org.a:e:$ver"\n}\next { ver = "1.0" }\n'}, "org.a:e", "1.1")[1].startswith("an ext")
+
+
+def test_a_property_used_beyond_dependency_versions_is_not_edited():
+    files = {"gradle.properties": "v=1.0\n", "build.gradle": 'plugins {\n    id "x.y" version "${v}"\n}\ndependencies {\n    implementation "org.a:b:$v"\n}\n'}
+    assert edit(files, "org.a:b", "1.1") == ("bump: shared-property", "property used outside dependency versions (build.gradle)")
+    tasks = {"gradle.properties": "v=1.0\n", "build.gradle": 'dependencies {\n    implementation "org.a:b:$v"\n}\ntasks.register("t") { println "$v" }\n'}
+    assert edit(tasks, "org.a:b", "1.1")[0] == "bump: shared-property"
+
+
+def test_a_substitution_target_is_a_dependency_reference_of_the_property():
+    files = {"gradle.properties": "g=33.0-jre\n", "build.gradle": "configurations.all {\n    resolutionStrategy {\n        dependencySubstitution {\n"
+             "            substitute module('com.google.guava:guava:31.0.1-jre') using module(\"com.google.guava:guava:${g}\") because 'cve'\n        }\n    }\n}\n"}
+    assert edit(files, "com.google.guava:guava", "33.1-jre")[0] == {"gradle.properties": "g=33.1-jre\n"}
+
+
+def test_literals_in_string_and_map_notation_in_every_build_file_are_rewritten_and_other_versions_left():
+    groovy = "dependencies {\n    implementation 'org.a:lit:1.0'\n    implementation group: 'org.a', name: 'lit', version: '1.0'\n    runtimeOnly 'org.a:lit:1.5'\n}\n"
+    kotlin = 'dependencies {\n    implementation("org.a:lit:1.0")\n    implementation(group = "org.a", name = "lit", version = "1.0")\n}\n'
+    files = {"build.gradle": groovy, "sub/build.gradle.kts": kotlin}
+    edited, old, covered = edit(files, "org.a:lit", "1.2")
+    assert old == "1.0" and covered == {"org.a:lit"} and set(edited) == set(files)
+    assert edited["build.gradle"] == groovy.replace("1.0'", "1.2'") and edited["sub/build.gradle.kts"] == kotlin.replace("1.0", "1.2")
+    assert gradle_ok(groovy, edited["build.gradle"]) and gradle_ok(kotlin, edited["sub/build.gradle.kts"])
+    for path in ("buildSrc/build.gradle", "build-logic/conventions.gradle", "settings.gradle"):
+        assert edit({path: 'dependencies {\n    implementation "org.a:lit:1.0"\n}\n'}, "org.a:lit", "1.1") == ("bump: unsupported-ecosystem", f"literal in build logic ({path})")
 
 
 def rec(id_, pkg="lodash", fixed="1.2.0", installed=("1.0.0",), **kw):
@@ -226,15 +261,68 @@ def test_a_failed_update_a_failed_solver_check_and_an_unknown_source_take_the_bu
     assert g("rev-parse", "HEAD") == stack.head and g("status", "--porcelain") == ""
 
 
-def test_a_gradle_literal_a_shared_property_and_an_upper_bound_are_leftovers_with_a_detail(git_repo):
-    files = {"build.gradle": 'dependencies {\n    implementation "org.a:lit:1.0"\n    implementation "org.a:c:$shared"\n    implementation "org.a:d:$shared"\n}\n',
-             "gradle.properties": "shared=2.0\n", "package.json": '{"dependencies": {"capped": ">=1.0.0 <1.1.0"}}\n'}
-    line = Line(git_repo, files)
-    records = [rec("CVE-1", "org.a:lit", "1.1", ("1.0",)), rec("CVE-2", "org.a:c", "2.4", ("2.0",)), rec("CVE-3", "capped", "1.2.0", ("1.0.0",))]
-    stack, g, out = bump(line, records, FakeRegistry(NOW))
-    assert out.leftovers == {"CVE-1": "bump: unsupported-ecosystem", "CVE-2": "bump: unsupported-ecosystem", "CVE-3": "no-direct-path"}
-    assert out.details["CVE-1"] == "a version literal in a build file" and "shared" in out.details["CVE-2"] and out.details["CVE-3"] == "range upper bound excludes 1.2.0"
+JACKSON = "com.fasterxml.jackson.core:jackson-"
+SHARED = {"gradle.properties": "jv=2.15.0\nother=1.0\n", "build.gradle": f'dependencies {{\n    implementation "{JACKSON}databind:${{jv}}"\n    implementation "{JACKSON}core:${{jv}}"\n'
+          f'    implementation "{JACKSON}annotations:${{jv}}"\n    implementation "org.a:o:${{other}}"\n}}\n'}
+
+
+def published(*names, versions=("2.15.0", "2.15.4", "2.15.6")):
+    return registry({("maven", JACKSON + n): list(versions) for n in names})
+
+
+def test_a_shared_property_moves_once_to_the_highest_target_and_the_commit_names_every_id(git_repo):
+    records = [rec("CVE-1", JACKSON + "databind", "2.15.4", ("2.15.0",)), rec("CVE-2", JACKSON + "core", "2.15.6", ("2.15.0",)), rec("CVE-3", JACKSON + "databind", "2.15.4", ("2.15.0",))]
+    stack, g, out = bump(Line(git_repo, SHARED), records, published("databind", "core", "annotations"))
+    assert [(b.old, b.new, b.code, b.ids) for b in out.bumps] == [("2.15.0", "2.15.6", "", ["CVE-1", "CVE-2", "CVE-3"])] and out.leftovers == {}
+    assert out.bumps[0].moves == [JACKSON + n for n in ("annotations", "core", "databind")]
+    assert shown(g, "gradle.properties") == "jv=2.15.6\nother=1.0\n" and len(g.lines("rev-list", f"{stack.head}..HEAD")) == 1
+    assert "Closes: CVE-1, CVE-2, CVE-3\nMoves: " + f"{JACKSON}annotations, {JACKSON}core, {JACKSON}databind (jv 2.15.0 -> 2.15.6)\n" in g("log", "-1", "--format=%B")
+    assert bumps.message("p", "1", "2", ["CVE-1"], "a, b (jv 1 -> 2)") == "fix(deps): bump p from 1 to 2\n\nCloses: CVE-1\nMoves: a, b (jv 1 -> 2)\n\nBackport-Bump: p@1>2\n" + bumps.LANE
+    assert "Moves" not in bumps.message("p", "1", "2", ["CVE-1"])
+
+
+def test_a_shared_property_stays_when_a_sibling_lacks_the_version_and_names_it(git_repo):
+    records = [rec("CVE-1", JACKSON + "databind", "2.15.4", ("2.15.0",)), rec("CVE-2", JACKSON + "core", "2.15.4", ("2.15.0",))]
+    reg = published("databind", "core")
+    reg.available["maven", JACKSON + "annotations"] = ["2.15.0"]
+    stack, g, out = bump(Line(git_repo, SHARED), records, reg)
+    assert out.leftovers == {"CVE-1": "bump: shared-property", "CVE-2": "bump: shared-property"} and out.details["CVE-1"] == f"{JACKSON}annotations has no 2.15.4"
     assert g("rev-parse", "HEAD") == stack.head
+
+
+def test_a_shared_property_is_not_moved_when_the_registry_cannot_confirm(git_repo):
+    reg = published("databind", "core")
+    reg.versions = lambda eco, pkg: (_ for _ in ()).throw(RegistryError(pkg))
+    stack, g, out = bump(Line(git_repo, SHARED), [rec("CVE-1", JACKSON + "databind", "2.15.4", ("2.15.0",))], reg)
+    assert out.leftovers == {"CVE-1": "bump: shared-property"} and out.details["CVE-1"] == f"registry cannot confirm {JACKSON}annotations" and g("rev-parse", "HEAD") == stack.head
+    assert bumps.siblings_block(None, {"org.a:b"}, "1.0", "1.1") == "registry cannot confirm org.a:b"
+
+
+def test_a_sibling_that_would_change_major_or_family_blocks_the_shared_position():
+    reg = registry({("maven", "org.a:b"): ["1.0-jre", "1.1", "2.0-jre"]})
+    assert bumps.siblings_block(reg, {"org.a:b"}, "1.0-jre", "1.1") == "org.a:b family"
+    assert bumps.siblings_block(reg, {"org.a:b"}, "1.0-jre", "2.0-jre") == "org.a:b major"
+    assert bumps.siblings_block(reg, {"org.a:b"}, "1.0-jre", "9.9-jre") == "org.a:b has no 9.9-jre"
+    assert bumps.siblings_block(reg, {"org.a:b"}, "1.0", "1.1") is None
+
+
+def test_a_property_used_as_a_plugin_version_and_a_literal_in_build_logic_are_leftovers_with_a_detail(git_repo):
+    files = {"gradle.properties": "v=1.0\n", "build.gradle": 'plugins {\n    id "x.y" version "${v}"\n}\ndependencies {\n    implementation "org.a:b:$v"\n}\n',
+             "buildSrc/build.gradle": 'dependencies {\n    implementation "org.a:lit:1.0"\n}\n', "package.json": '{"dependencies": {"capped": ">=1.0.0 <1.1.0"}}\n'}
+    records = [rec("CVE-1", "org.a:b", "1.1", ("1.0",)), rec("CVE-2", "org.a:lit", "1.1", ("1.0",)), rec("CVE-3", "capped", "1.2.0", ("1.0.0",))]
+    stack, g, out = bump(Line(git_repo, files), records, registry({("maven", "org.a:b"): ["1.0", "1.1"], ("maven", "org.a:lit"): ["1.0", "1.1"]}))
+    assert out.leftovers == {"CVE-1": "bump: shared-property", "CVE-2": "bump: unsupported-ecosystem", "CVE-3": "no-direct-path"}
+    assert out.details["CVE-1"] == "property used outside dependency versions (build.gradle)" and out.details["CVE-2"] == "literal in build logic (buildSrc/build.gradle)"
+    assert out.details["CVE-3"] == "range upper bound excludes 1.2.0" and g("rev-parse", "HEAD") == stack.head
+
+
+def test_a_literal_in_two_build_files_is_bumped_in_one_commit_and_another_version_stays(git_repo):
+    files = {"a/build.gradle": "dependencies {\n    implementation 'org.a:lit:1.0'\n}\n", "b/build.gradle.kts": 'dependencies {\n    implementation(group = "org.a", name = "lit", version = "1.0")\n}\n',
+             "c/build.gradle": "dependencies {\n    implementation 'org.a:lit:1.5'\n}\n"}
+    stack, g, out = bump(Line(git_repo, files), [rec("CVE-1", "org.a:lit", "1.1", ("1.0",))], registry({("maven", "org.a:lit"): ["1.0", "1.1", "1.5"]}), allowed=DEFAULT_REGISTRIES)
+    assert [(b.new, b.code) for b in out.bumps] == [("1.1", "")] and out.leftovers == {}
+    assert "'org.a:lit:1.1'" in shown(g, "a/build.gradle") and 'version = "1.1"' in shown(g, "b/build.gradle.kts") and "lit:1.5" in shown(g, "c/build.gradle")
+    assert sorted(g.lines("diff", "--name-only", f"{stack.head}..HEAD")) == ["a/build.gradle", "b/build.gradle.kts"]
 
 
 @pytest.mark.parametrize("bad", ["1.2.4\nsystemProp.x=1", "1.2.4 ", "-1.0", "1.2;rm", "1.2.4\r\nx=1", "x1.0"])
@@ -332,3 +420,103 @@ def test_the_family_filter_accepts_a_later_release_of_the_same_family_only():
     assert bumps.target([mssql], java=True)[0] == "1.0.2-jre11"
     only_jre8 = rec("m", "x:y", "1.0.2-jre8", ("1.0.1-jre11",))
     assert bumps.target([only_jre8], java=True)[0] is None
+
+
+def test_the_replaced_module_of_a_substitution_is_never_a_position_but_its_target_is():
+    text = ("configurations.all {\n    resolutionStrategy {\n        dependencySubstitution {\n            substitute module('org.a:lit:1.0') using module('org.a:lit:1.0') because 'x'\n"
+            "        }\n    }\n}\ndependencies {\n    implementation 'org.a:lit:1.0'\n}\n")
+    edited, old, covered = edit({"build.gradle": text}, "org.a:lit", "1.1")
+    assert old == "1.0" and covered == {"org.a:lit"}
+    assert edited["build.gradle"] == text.replace("using module('org.a:lit:1.0')", "using module('org.a:lit:1.1')").replace("implementation 'org.a:lit:1.0'", "implementation 'org.a:lit:1.1'")
+    only_source = "configurations.all {\n    resolutionStrategy {\n        dependencySubstitution {\n            substitute module('org.a:lit:1.0') using project(':x')\n        }\n    }\n}\n"
+    assert edit({"build.gradle": only_source}, "org.a:lit", "1.1")[0] == "bump: unsupported-ecosystem"
+
+
+def build_tree(*lines):
+    return "dependencies {\n" + "".join(f"    {x}\n" for x in lines) + "}\n"
+
+
+def test_a_property_or_literal_in_the_build_classpath_is_a_use_of_the_build_not_of_the_project():
+    classpath = 'buildscript {\n    dependencies {\n        classpath "org.a:b:$v"\n    }\n}\n' + build_tree('implementation "org.a:b:$v"')
+    assert edit({"gradle.properties": "v=1.0\n", "build.gradle": classpath}, "org.a:b", "1.1") == ("bump: shared-property", "property used outside dependency versions (build.gradle)")
+    lit = 'buildscript {\n    dependencies {\n        classpath "org.a:lit:1.0"\n    }\n}\n'
+    assert edit({"build.gradle": lit}, "org.a:lit", "1.1") == ("bump: unsupported-ecosystem", "a version form the bump does not rewrite")
+    both = {"build.gradle": lit + build_tree('implementation "org.a:lit:1.0"')}
+    assert edit(both, "org.a:lit", "1.1")[0]["build.gradle"] == lit + build_tree('implementation "org.a:lit:1.1"')
+
+
+@pytest.mark.parametrize("script", ['println findProperty("v")', 'def x = project.property("v")', "def x = project.v", 'def x = providers.gradleProperty("v").get()',
+                                    'val v: String by project', build_tree('implementation "org.a:b:$v"')])
+def test_a_property_read_by_a_script_of_the_tree_is_used_beyond_dependency_versions(script):
+    files = {"gradle.properties": "v=1.0\n", "build.gradle": build_tree('implementation "org.a:b:$v"')}
+    assert edit(files, "org.a:b", "1.1")[2] == {"org.a:b"}
+    assert bumps.java_position(files, norm("org.a:b"), {"gradle/x.gradle.kts": script}) == ("bump: shared-property", "property used outside dependency versions (gradle/x.gradle.kts)")
+
+
+def test_a_property_defined_twice_and_a_map_notation_reference():
+    files = {"gradle.properties": "v=1.0\n", "sub/gradle.properties": "v=1.0\n", "build.gradle": build_tree('implementation group: "org.a", name: "b", version: "$v"')}
+    assert edit(files, "org.a:b", "1.1") == ("bump: shared-property", "property defined in several gradle.properties")
+    assert edit({**files, "sub/gradle.properties": ""}, "org.a:b", "1.1")[0] == {"gradle.properties": "v=1.1\n"}
+    kotlin = {"gradle.properties": "p=1.0\n", "build.gradle.kts": 'dependencies {\n    implementation("org.a:b:$p")\n    implementation(group = "org.a", name = "c", version = "${p}")\n}\n'}
+    assert edit(kotlin, "org.a:b", "1.1") == ({"gradle.properties": "p=1.1\n"}, "1.0", {"org.a:b", "org.a:c"})
+
+
+def test_a_platform_coordinate_of_a_shared_position_is_marked_in_the_moves():
+    bom = "com.fasterxml.jackson:jackson-bom"
+    core = {"gradle.properties": "jackson_core_version=2.21.5\n", "build.gradle": build_tree(
+        'api("com.fasterxml.jackson.core:jackson-databind:${jackson_core_version}")', 'api platform("%s:${jackson_core_version}")' % bom,
+        'implementation("com.fasterxml.jackson.dataformat:jackson-dataformat-yaml:${jackson_core_version}")')}
+    pos = bumps.java_position(core, norm("com.fasterxml.jackson.core:jackson-databind"))
+    assert bumps.labelled(pos) == ["com.fasterxml.jackson.core:jackson-databind", "com.fasterxml.jackson.dataformat:jackson-dataformat-yaml", f"{bom} (platform)"]
+    assert bumps.moves(pos, "2.21.7").endswith(f"{bom} (platform) (jackson_core_version 2.21.5 -> 2.21.7)")
+
+
+def test_a_package_of_a_shared_position_held_by_new_id_holds_the_whole_position(git_repo):
+    records = [rec("CVE-1", JACKSON + "core", "2.15.4", ("2.15.0",)), rec("CVE-2", JACKSON + "databind", "2.15.4", ("2.15.0",))]
+    stack, g, out = bump(Line(git_repo, SHARED), records, published("databind", "core", "annotations"), held={norm(JACKSON + "databind"): ("CVE-X",)})
+    assert out.leftovers == {"CVE-1": "hold: new-id", "CVE-2": "hold: new-id"} and g("rev-parse", "HEAD") == stack.head and all(b.detail == ("CVE-X",) for b in out.bumps)
+
+
+def test_a_sibling_that_carries_a_new_id_blames_the_shared_bump_and_the_round_after_holds_it(git_repo):
+    line = Line(git_repo, SHARED)
+    g, reg = Git(git_repo.path), published("databind", "core", "annotations")
+    records = [rec("CVE-1", JACKSON + "core", "2.15.4", ("2.15.0",))]
+    sibling = (norm(JACKSON + "annotations"), "2.15.4")
+
+    def build(held):
+        stack = line.run([], reg)
+        made = bumps.run(g, stack, records, Poms(reg), None, reg, None, None, held)
+        return SimpleNamespace(stack=stack, bumps=made, packages={norm(b.pkg): bumps.introduced(b) for b in made.bumps if b.new_sha})
+
+    built, info = hygiene.new_ids(build, lambda b: {"CVE-X": {sibling}} if any(sibling in p for p in b.packages.values()) else {}, set())
+    assert sibling in bumps.introduced(build({}).bumps.bumps[0]) and info.held == {norm(JACKSON + "core"): ("CVE-X",)} and not info.dropped and not built.packages
+
+
+def test_ids_of_packages_that_are_not_still_to_fix_stay_out_of_a_shared_bump(git_repo):
+    now = (("2.15.0", "2.15.0", None),)  # a target the position is at already
+    records = [rec("CVE-A", JACKSON + "annotations", "2.15.0", ("2.15.0",), upgrades=now), rec("CVE-B", JACKSON + "core", "2.15.4", ("2.15.0",)),
+               rec("CVE-D", JACKSON + "databind", "2.15.0", ("2.15.0",), upgrades=now)]
+    stack, g, out = bump(Line(git_repo, SHARED), records, published("databind", "core", "annotations"))
+    assert [(b.ids, b.code) for b in out.bumps] == [(["CVE-B"], "")] and out.leftovers == {"CVE-A": "pending-release", "CVE-D": "pending-release"}
+
+
+def test_a_shared_bump_verifies_with_its_moves_line_and_a_tampered_line_is_refused(git_repo):
+    from dataclasses import replace
+
+    from sca.backport import verify
+    from sca.backport.publish import PublishGit
+
+    records = [rec("CVE-1", JACKSON + "core", "2.15.4", ("2.15.0",)), rec("CVE-2", JACKSON + "databind", "2.15.4", ("2.15.0",))]
+    stack, g, out = bump(Line(git_repo, SHARED), records, published("databind", "core", "annotations"), allowed=DEFAULT_REGISTRIES)
+    (made,) = out.bumps
+    p = PublishGit(git_repo.path)
+    commits = verify.read(p, stack.base, g("rev-parse", "HEAD"))
+    doc = {"lanes": {"deps": {"bumps": [{"package": made.pkg, "from": made.old, "to": made.new, "closes": made.ids, "commit": made.new_sha}]}}}
+    verify.check_bump(p, commits)
+    verify.check_messages(p, doc, commits)
+    assert "Moves: " in commits[0].message
+    for tampered in (commits[0].message.replace("Moves: ", "Moves: evil:x, "), re.sub(r"Moves: .*\n", "", commits[0].message)):
+        bad = [replace(commits[0], message=tampered)]
+        with pytest.raises(verify.Refusal):
+            verify.check_bump(p, bad)
+            verify.check_messages(p, doc, bad)

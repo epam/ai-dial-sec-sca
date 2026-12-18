@@ -355,6 +355,12 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "moves": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
                   }
                 },
                 "additionalProperties": false
@@ -431,6 +437,7 @@
               "accepted",
               "no-direct-path",
               "bump: unsupported-ecosystem",
+              "bump: shared-property",
               "image: unsupported-build",
               "image: no-dockerfile",
               "image: private-registry",
@@ -737,6 +744,7 @@
               "accepted",
               "no-direct-path",
               "bump: unsupported-ecosystem",
+              "bump: shared-property",
               "image: unsupported-build",
               "image: no-dockerfile",
               "image: private-registry",

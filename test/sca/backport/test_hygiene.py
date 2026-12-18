@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from sca.backport.hygiene import gradle_ok, inside, package_ok, pom_ok
+from sca.backport.hygiene import gradle_ok, inside, package_ok, pom_ok, references
 
 GRADLE = """plugins {
     id 'org.springframework.boot' version '3.5.1'
@@ -146,3 +146,34 @@ def test_gradle_properties_used_outside_dependency_lines_in_the_old_tree_cannot_
 def test_hostile_manifests_are_a_failed_allow_list_not_a_crash():
     assert not package_ok("pyproject.toml", "[" * 100000, "", {})
     assert not package_ok("package.json", "", "[" * 100000, {})
+
+
+SUBSTITUTED = """configurations.configureEach {
+    resolutionStrategy {
+        force "com.google.guava:guava:${guava_version}"
+        dependencySubstitution {
+            substitute module('com.google.guava:guava:31.0.1-jre') using module("com.google.guava:guava:${guava_version}") because "CVE"
+        }
+    }
+}
+dependencies {
+    implementation group: 'org.a', name: 'lit', version: '1.0'
+}
+"""
+
+
+def test_a_property_in_a_substitution_target_is_an_inner_reference():
+    assert references(SUBSTITUTED) == ({"guava_version"}, set())
+    assert package_ok("gradle.properties", "guava_version=33.0-jre\n", "guava_version=33.1-jre\n", {"build.gradle": SUBSTITUTED})
+    assert gradle_ok(SUBSTITUTED, SUBSTITUTED.replace('guava:${guava_version}") because', 'guava:33.1-jre") because'))
+
+
+def test_only_the_replacement_of_a_substitution_may_change_its_version():
+    assert not gradle_ok(SUBSTITUTED, SUBSTITUTED.replace("31.0.1-jre", "31.0.2-jre"))
+    assert gradle_ok(SUBSTITUTED, SUBSTITUTED.replace("${guava_version}", "33.1-jre"))
+
+
+def test_a_literal_edit_is_allowed_on_a_dependency_line_in_map_notation_and_held_elsewhere():
+    assert gradle_ok(SUBSTITUTED, SUBSTITUTED.replace("version: '1.0'", "version: '1.2'"))
+    outside = "ext {\n    lib = 'org.a:lit:1.0'\n}\n"
+    assert not gradle_ok(outside, outside.replace("1.0", "1.2"))

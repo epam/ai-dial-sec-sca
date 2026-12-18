@@ -90,7 +90,7 @@ def fixes(doc: Mapping) -> tuple[list[list[str]], int]:
     for b in deps["bumps"]:
         key = f"{b['package']}@{b['from']}>{b['to']}"
         if b["commit"] and key in ids:
-            rows.append([code(b["package"]), code(f"{b['from']} -> {b['to']}"), ", ".join(map(code, ids[key])), "bump"])
+            rows.append([code(b["package"]), code(f"{b['from']} -> {b['to']}"), ", ".join(map(code, ids[key])), "bump" + (f", moves {', '.join(map(code, b['moves']))}" if b.get("moves") else "")])
     return rows, sum(1 for p in deps["picks"] if p["commit"] and f"{p['sha']}:{p['pick']}" not in ids)
 
 

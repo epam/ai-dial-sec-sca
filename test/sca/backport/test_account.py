@@ -10,7 +10,7 @@ from sca.backport.findings import Record
 from sca.backport.picks import Pick
 
 ID_CODES = {"accepted", "blocked", "no-fix", "major-only", "version-unparsable", "not-applied", "pending-release", "no-direct-path",
-            "bump: unsupported-ecosystem", "image-unfixed", "hold: min-age", "hold: new-id", "hold: new-direct-dep", "hold: build-logic", "hold: new-source",
+            "bump: unsupported-ecosystem", "bump: shared-property", "image-unfixed", "hold: min-age", "hold: new-id", "hold: new-direct-dep", "hold: build-logic", "hold: new-source",
             "hold: unsupported-lock", "hold: pm-config", "hold: wrapper", "image: unsupported-build", "image: no-dockerfile", "image: private-registry", "image: not-predicted"}
 
 
