@@ -190,19 +190,22 @@ class Position:
     covered: set[str]
     sites: list[tuple[str, str]]
     name: str = ""  # the property or the catalog ``[versions]`` key, for the message
+    platform: set[str] = field(default_factory=set)  # covered coordinates reached only through ``platform(...)``: their managed versions move too
 
 
 COORD = re.compile(r"""['"]([\w.\-]+:[\w.\-]+):(?:\$\{(\w+)\}|\$(\w+))['"]""")  # a coordinate with a property reference
 LITERAL = (re.compile(r"""['"]([\w.\-]+):([\w.\-]+):(\d[\w.+\-]*)(?=[:'"])"""),
            re.compile(r"""\bgroup\s*[:=]\s*['"]([\w.\-]+)['"]\s*,\s*name\s*[:=]\s*['"]([\w.\-]+)['"]\s*,\s*version\s*[:=]\s*['"](\d[\w.+\-]*)['"]"""))
+MAPREF = re.compile(r"""\bgroup\s*[:=]\s*['"]([\w.\-]+)['"]\s*,\s*name\s*[:=]\s*['"]([\w.\-]+)['"]\s*,\s*version\s*[:=]\s*['"](?:\$\{(\w+)\}|\$(\w+))['"]""")
+PLATFORM = re.compile(r"\b(?:enforcedPlatform|platform)\s*\(")
 BUILD_LOGIC = re.compile(r"(^|/)(buildSrc|build-logic)/|(^|/)settings\.gradle(\.kts)?$")
 UNSUPPORTED = "bump: unsupported-ecosystem"
 
 
-def java_position(files: Mapping[str, str], pkg: str) -> Position | tuple[str, str]:
+def java_position(files: Mapping[str, str], pkg: str, scripts: Mapping[str, str] | None = None) -> Position | tuple[str, str]:
     """The position of the version of the Gradle dependency whose normalized key is ``pkg``: a ``[versions]`` entry or a library entry of a
     catalog, a ``gradle.properties`` property, else the version literals of the coordinate in the build files (6, rule 1); else
-    ``(leftover code, detail)``."""
+    ``(leftover code, detail)``. ``scripts``: the other Gradle scripts of the tree, read only for uses of a property beyond dependency versions."""
     for path, text in files.items():
         if not path.endswith(".versions.toml"):
             continue
@@ -226,24 +229,30 @@ def java_position(files: Mapping[str, str], pkg: str) -> Position | tuple[str, s
             return Position(old, covered, [(path, site)], ref) if re.search(site, text) else (UNSUPPORTED, "the version is not where the catalog says")
     build = {p: t for p, t in files.items() if p.endswith((".gradle", ".gradle.kts"))}
     uses: dict[str, set[str]] = {}
-    outside: dict[str, str] = {}  # property -> a file that uses it beyond dependency versions: a plugin version, a task, a script
-    for path, text in build.items():
-        lines = text.splitlines()
-        for line, ok in zip(lines, hygiene.allowed_lines(lines)):
-            found = [(m[2] or m[3], m[1]) for m in COORD.finditer(line)]
+    outside: dict[str, str] = {}  # property -> a file that uses it beyond dependency versions: a plugin version, a build classpath, a task, a script
+    platform, direct = set(), set()
+    scanned = {**build, **(scripts or {})}  # a coordinate in a script is no position, so its property is shared with a script
+    for path, text in scanned.items():
+        for line, ok in dependency_lines(text):
+            found = [(m[2] or m[3], m[1]) for m in COORD.finditer(line)] + [(m[3] or m[4], f"{m[1]}:{m[2]}") for m in MAPREF.finditer(line)]
             for prop in {a or b for a, b in hygiene.REFERENCE.findall(line)}:
-                if ok and any(p == prop for p, _ in found):
+                if ok and path in build and any(p == prop for p, _ in found):
                     uses.setdefault(prop, set()).update(c for p, c in found if p == prop)
+                    (platform if PLATFORM.search(line) else direct).update(c for p, c in found if p == prop)
                 else:
                     outside.setdefault(prop, path)
     for prop, coords in sorted(uses.items()):
         if pkg not in map(norm, coords):
             continue
-        if prop in outside:
-            return "bump: shared-property", f"property used outside dependency versions ({outside[prop]})"
-        for path, text in files.items():
-            if posixpath.basename(path) == "gradle.properties" and (found := re.search(rf"(?m)^\s*{re.escape(prop)}\s*=\s*(\S+)\s*$", text)):
-                return Position(found[1], coords, [(path, rf"(?m)^(\s*{re.escape(prop)}\s*=\s*){re.escape(found[1])}(\s*)$")], prop)
+        read = rf"""\b(?:findProperty|property|gradleProperty|getProperty)\s*\(\s*['"]{re.escape(prop)}['"]|\bproject\.{re.escape(prop)}\b|\b{re.escape(prop)}\b[^\n=]*\bby\s+project\b"""
+        if used := next((path for path, text in scanned.items() if re.search(read, text)), outside.get(prop)):
+            return "bump: shared-property", f"property used outside dependency versions ({used})"
+        defined = [(path, found) for path, text in files.items() if posixpath.basename(path) == "gradle.properties" and (found := re.search(rf"(?m)^\s*{re.escape(prop)}\s*=\s*(\S+)\s*$", text))]
+        if len(defined) > 1:
+            return "bump: shared-property", "property defined in several gradle.properties"
+        if defined:
+            (path, found), = defined
+            return Position(found[1], coords, [(path, rf"(?m)^(\s*{re.escape(prop)}\s*=\s*){re.escape(found[1])}(\s*)$")], prop, platform - direct)
         return UNSUPPORTED, "an ext or extra variable, not a gradle.properties property"
     seen = [(path, m[1], m[2], m[3]) for path, text in build.items() for part in dependency_parts(text) for pattern in LITERAL for m in pattern.finditer(part) if norm(f"{m[1]}:{m[2]}") == pkg]
     old = lowest_of(v for *_, v in seen)
@@ -258,10 +267,17 @@ def java_position(files: Mapping[str, str], pkg: str) -> Position | tuple[str, s
         rf"""(\bgroup\s*[:=]\s*['"]{re.escape(g)}['"]\s*,\s*name\s*[:=]\s*['"]{re.escape(a)}['"]\s*,\s*version\s*[:=]\s*['"]){re.escape(old)}(['"])""")])
 
 
+def dependency_lines(text: str) -> list[tuple[str, bool]]:
+    """Each line of a build file with whether it is an allowed line (``dependencies {}``, ``force`` pins, substitution targets) outside
+    ``buildscript {}``: the classpath of the build itself is no dependency version of the project."""
+    lines = text.splitlines()
+    return list(zip(lines, (a and not b for a, b in zip(hygiene.allowed_lines(lines), hygiene.inside(lines, ("buildscript",))))))
+
+
 def dependency_parts(text: str) -> list[str]:
-    """The text of the allowed lines (``dependencies {}``, ``force`` pins, substitution targets) of a build file, without the replaced module of
-    a ``substitute module(...)``: where a version literal may be a position (6, rule 1)."""
-    return [p for line, ok in zip(text.splitlines(), hygiene.allowed_lines(text.splitlines())) if ok for p in RE_SUBSTITUTED.split(line)]
+    """The text of the dependency lines of a build file, without the replaced module of a ``substitute module(...)``: where a version literal
+    may be a position (6, rule 1)."""
+    return [p for line, ok in dependency_lines(text) if ok for p in RE_SUBSTITUTED.split(line)]
 
 
 def java_rewrite(position: Position, files: Mapping[str, str], to: str) -> dict[str, str]:
@@ -271,7 +287,7 @@ def java_rewrite(position: Position, files: Mapping[str, str], to: str) -> dict[
         text, sub = texts.get(path, files[path]), lambda part: re.sub(site, lambda m: m[1] + to + m[2], part)  # noqa: B023
         if path.endswith((".gradle", ".gradle.kts")):  # a literal: on the allowed lines only, never in the replaced module of a substitution
             lines = text.splitlines(True)
-            for n, ok in enumerate(hygiene.allowed_lines(text.splitlines())):
+            for n, (_, ok) in enumerate(dependency_lines(text)):
                 if ok:
                     lines[n] = "".join(p if i % 2 else sub(p) for i, p in enumerate(re.split(f"({RE_SUBSTITUTED.pattern})", lines[n])))
             text = "".join(lines)
@@ -281,9 +297,19 @@ def java_rewrite(position: Position, files: Mapping[str, str], to: str) -> dict[
     return texts
 
 
+def labelled(position: Position) -> list[str]:
+    """The coordinates a position covers, sorted; one reached only through ``platform(...)`` is marked, its managed versions move too."""
+    return [f"{c} (platform)" if c in position.platform else c for c in sorted(position.covered)]
+
+
+def introduced(bump: Bump) -> set[tuple[str, str]]:
+    """The ``(normalized package, version)`` pairs a bump commit introduces: its package and every coordinate its shared position moves."""
+    return {(norm(c.removesuffix(" (platform)")), bump.new) for c in [bump.pkg, *bump.moves]}
+
+
 def moves(position: Position, to: str) -> str:
     """The ``Moves:`` value of a shared position: the coordinates it covers and what moves them; empty for one coordinate."""
-    return f"{', '.join(sorted(position.covered))} ({position.name or 'version'} {position.old} -> {to})" if len(position.covered) > 1 else ""
+    return f"{', '.join(labelled(position))} ({position.name or 'version'} {position.old} -> {to})" if len(position.covered) > 1 else ""
 
 
 def siblings_block(registry, covered: set[str], old: str, to: str) -> str | None:
@@ -423,6 +449,7 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
                 if detail:
                     out.details[i] = detail
 
+    scripts = majors.gradle_scripts(g, "HEAD")
     taken: set[str] = set()  # packages a shared position took along with another one
     for key in sorted(groups):
         if key in taken:
@@ -456,17 +483,27 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
         name = decls[0].name if decls else next(k for k in declared(jvm).versions if norm(k) == key)
         eco = "npm" if decls and ecosystem(decls[0].path) == "npm" else "python" if decls else "java"
         bump = Bump(name, eco, old_head or "unknown", to, ids)
-        if held and (key in held or "*" in held):
-            bump.code, bump.detail = "hold: new-id", held.get(key) or held["*"]
+        pos = java_position(jvm, key, scripts) if eco == "java" else None
+        covers = [key, *map(norm, pos.covered)] if isinstance(pos, Position) else [key]  # a package of the position held by ``new-id`` holds all of it
+        hold = next(((held.get(k) or held.get("*") or ()) for k in covers if held and (k in held or "*" in held)), None)
+        if hold is not None:
+            bump.code, bump.detail = "hold: new-id", hold
         else:
-            pos = java_position(jvm, key) if eco == "java" else None
             if isinstance(pos, tuple):
                 bump.leftover, bump.detail = pos[0], (pos[1],)
             elif pos and len(pos.covered) > 1:  # shared: the packages of the position go in one commit to the highest target, all or none (rule 2, 3)
-                mates = {k: t for k in sorted(groups) if k != key and k in map(norm, pos.covered) and (t := target(groups[k], java=True)[0])}
+                base_jvm = majors.jvm_files(g, base)
+
+                def fresh(k: str, t: str) -> bool:  # still to fix: no id left over yet, the target above the position, not resolved by Base already
+                    try:
+                        return not any(r.id in out.leftovers for r in groups[k]) and compare(t, pos.old) > 0 and not ((b := java_version(base_jvm, k)) and compare(b, t) >= 0)
+                    except VersionError:
+                        return False
+
+                mates = {k: t for k in sorted(groups) if k != key and k in map(norm, pos.covered) and (t := target(groups[k], java=True)[0]) and fresh(k, t)}
                 taken |= mates.keys()
                 ids = bump.ids = sorted(set(ids).union(*({r.id for r in groups[k]} for k in mates)))
-                bump.new, bump.moves = newest([to, *mates.values()]), sorted(pos.covered)
+                bump.new, bump.moves = newest([to, *mates.values()]), labelled(pos)
                 if block := siblings_block(registry, pos.covered, pos.old, bump.new):
                     bump.leftover, bump.detail = "bump: shared-property", (block,)
             elif registry:  # the target must be published; else the lowest published version that is safe for every record

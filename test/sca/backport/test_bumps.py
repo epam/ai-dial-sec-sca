@@ -1,6 +1,7 @@
 """The in-major bump (6): rewrites that keep the operator per ecosystem, the targeted lock update, the leftovers and the hygiene of bumps."""
 
 import json
+import re
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -76,7 +77,9 @@ def test_a_gradle_position_is_a_catalog_entry_a_property_or_the_literals_and_say
     props = {"gradle.properties": "bVersion=1.0\nshared=2.0\n", "build.gradle": build}
     assert edit(props, "org.a:b", "1.4") == ({"gradle.properties": "bVersion=1.4\nshared=2.0\n"}, "1.0", {"org.a:b"})
     assert edit(props, "org.a:c", "2.4") == ({"gradle.properties": "bVersion=1.0\nshared=2.4\n"}, "2.0", {"org.a:c", "org.a:d"})
-    assert edit({"build.gradle": 'dependencies { implementation "org.a:x:1.0" }\n'}, "org.a:e", "1.1") == ("bump: unsupported-ecosystem", "a version form the bump does not rewrite")
+    one_line = {"build.gradle": 'dependencies { implementation "org.a:e:1.0" }\n'}  # not an allowed line: the hygiene would hold the edit
+    assert edit(one_line, "org.a:e", "1.1") == ("bump: unsupported-ecosystem", "a version form the bump does not rewrite")
+    assert edit({"build.gradle": 'dependencies {\n    implementation "org.a:e:1.0"\n}\n'}, "org.a:e", "1.1")[1:] == ("1.0", {"org.a:e"})
     assert edit({"build.gradle": 'dependencies {\n    implementation "org.a:e:$ver"\n}\next { ver = "1.0" }\n'}, "org.a:e", "1.1")[1].startswith("an ext")
 
 
@@ -427,3 +430,93 @@ def test_the_replaced_module_of_a_substitution_is_never_a_position_but_its_targe
     assert edited["build.gradle"] == text.replace("using module('org.a:lit:1.0')", "using module('org.a:lit:1.1')").replace("implementation 'org.a:lit:1.0'", "implementation 'org.a:lit:1.1'")
     only_source = "configurations.all {\n    resolutionStrategy {\n        dependencySubstitution {\n            substitute module('org.a:lit:1.0') using project(':x')\n        }\n    }\n}\n"
     assert edit({"build.gradle": only_source}, "org.a:lit", "1.1")[0] == "bump: unsupported-ecosystem"
+
+
+def build_tree(*lines):
+    return "dependencies {\n" + "".join(f"    {x}\n" for x in lines) + "}\n"
+
+
+def test_a_property_or_literal_in_the_build_classpath_is_a_use_of_the_build_not_of_the_project():
+    classpath = 'buildscript {\n    dependencies {\n        classpath "org.a:b:$v"\n    }\n}\n' + build_tree('implementation "org.a:b:$v"')
+    assert edit({"gradle.properties": "v=1.0\n", "build.gradle": classpath}, "org.a:b", "1.1") == ("bump: shared-property", "property used outside dependency versions (build.gradle)")
+    lit = 'buildscript {\n    dependencies {\n        classpath "org.a:lit:1.0"\n    }\n}\n'
+    assert edit({"build.gradle": lit}, "org.a:lit", "1.1") == ("bump: unsupported-ecosystem", "a version form the bump does not rewrite")
+    both = {"build.gradle": lit + build_tree('implementation "org.a:lit:1.0"')}
+    assert edit(both, "org.a:lit", "1.1")[0]["build.gradle"] == lit + build_tree('implementation "org.a:lit:1.1"')
+
+
+@pytest.mark.parametrize("script", ['println findProperty("v")', 'def x = project.property("v")', "def x = project.v", 'def x = providers.gradleProperty("v").get()',
+                                    'val v: String by project', build_tree('implementation "org.a:b:$v"')])
+def test_a_property_read_by_a_script_of_the_tree_is_used_beyond_dependency_versions(script):
+    files = {"gradle.properties": "v=1.0\n", "build.gradle": build_tree('implementation "org.a:b:$v"')}
+    assert edit(files, "org.a:b", "1.1")[2] == {"org.a:b"}
+    assert bumps.java_position(files, norm("org.a:b"), {"gradle/x.gradle.kts": script}) == ("bump: shared-property", "property used outside dependency versions (gradle/x.gradle.kts)")
+
+
+def test_a_property_defined_twice_and_a_map_notation_reference():
+    files = {"gradle.properties": "v=1.0\n", "sub/gradle.properties": "v=1.0\n", "build.gradle": build_tree('implementation group: "org.a", name: "b", version: "$v"')}
+    assert edit(files, "org.a:b", "1.1") == ("bump: shared-property", "property defined in several gradle.properties")
+    assert edit({**files, "sub/gradle.properties": ""}, "org.a:b", "1.1")[0] == {"gradle.properties": "v=1.1\n"}
+    kotlin = {"gradle.properties": "p=1.0\n", "build.gradle.kts": 'dependencies {\n    implementation("org.a:b:$p")\n    implementation(group = "org.a", name = "c", version = "${p}")\n}\n'}
+    assert edit(kotlin, "org.a:b", "1.1") == ({"gradle.properties": "p=1.1\n"}, "1.0", {"org.a:b", "org.a:c"})
+
+
+def test_a_platform_coordinate_of_a_shared_position_is_marked_in_the_moves():
+    bom = "com.fasterxml.jackson:jackson-bom"
+    core = {"gradle.properties": "jackson_core_version=2.21.5\n", "build.gradle": build_tree(
+        'api("com.fasterxml.jackson.core:jackson-databind:${jackson_core_version}")', 'api platform("%s:${jackson_core_version}")' % bom,
+        'implementation("com.fasterxml.jackson.dataformat:jackson-dataformat-yaml:${jackson_core_version}")')}
+    pos = bumps.java_position(core, norm("com.fasterxml.jackson.core:jackson-databind"))
+    assert bumps.labelled(pos) == ["com.fasterxml.jackson.core:jackson-databind", "com.fasterxml.jackson.dataformat:jackson-dataformat-yaml", f"{bom} (platform)"]
+    assert bumps.moves(pos, "2.21.7").endswith(f"{bom} (platform) (jackson_core_version 2.21.5 -> 2.21.7)")
+
+
+def test_a_package_of_a_shared_position_held_by_new_id_holds_the_whole_position(git_repo):
+    records = [rec("CVE-1", JACKSON + "core", "2.15.4", ("2.15.0",)), rec("CVE-2", JACKSON + "databind", "2.15.4", ("2.15.0",))]
+    stack, g, out = bump(Line(git_repo, SHARED), records, published("databind", "core", "annotations"), held={norm(JACKSON + "databind"): ("CVE-X",)})
+    assert out.leftovers == {"CVE-1": "hold: new-id", "CVE-2": "hold: new-id"} and g("rev-parse", "HEAD") == stack.head and all(b.detail == ("CVE-X",) for b in out.bumps)
+
+
+def test_a_sibling_that_carries_a_new_id_blames_the_shared_bump_and_the_round_after_holds_it(git_repo):
+    line = Line(git_repo, SHARED)
+    g, reg = Git(git_repo.path), published("databind", "core", "annotations")
+    records = [rec("CVE-1", JACKSON + "core", "2.15.4", ("2.15.0",))]
+    sibling = (norm(JACKSON + "annotations"), "2.15.4")
+
+    def build(held):
+        stack = line.run([], reg)
+        made = bumps.run(g, stack, records, Poms(reg), None, reg, None, None, held)
+        return SimpleNamespace(stack=stack, bumps=made, packages={norm(b.pkg): bumps.introduced(b) for b in made.bumps if b.new_sha})
+
+    built, info = hygiene.new_ids(build, lambda b: {"CVE-X": {sibling}} if any(sibling in p for p in b.packages.values()) else {}, set())
+    assert sibling in bumps.introduced(build({}).bumps.bumps[0]) and info.held == {norm(JACKSON + "core"): ("CVE-X",)} and not info.dropped and not built.packages
+
+
+def test_ids_of_packages_that_are_not_still_to_fix_stay_out_of_a_shared_bump(git_repo):
+    now = (("2.15.0", "2.15.0", None),)  # a target the position is at already
+    records = [rec("CVE-A", JACKSON + "annotations", "2.15.0", ("2.15.0",), upgrades=now), rec("CVE-B", JACKSON + "core", "2.15.4", ("2.15.0",)),
+               rec("CVE-D", JACKSON + "databind", "2.15.0", ("2.15.0",), upgrades=now)]
+    stack, g, out = bump(Line(git_repo, SHARED), records, published("databind", "core", "annotations"))
+    assert [(b.ids, b.code) for b in out.bumps] == [(["CVE-B"], "")] and out.leftovers == {"CVE-A": "pending-release", "CVE-D": "pending-release"}
+
+
+def test_a_shared_bump_verifies_with_its_moves_line_and_a_tampered_line_is_refused(git_repo):
+    from dataclasses import replace
+
+    from sca.backport import verify
+    from sca.backport.publish import PublishGit
+
+    records = [rec("CVE-1", JACKSON + "core", "2.15.4", ("2.15.0",)), rec("CVE-2", JACKSON + "databind", "2.15.4", ("2.15.0",))]
+    stack, g, out = bump(Line(git_repo, SHARED), records, published("databind", "core", "annotations"), allowed=DEFAULT_REGISTRIES)
+    (made,) = out.bumps
+    p = PublishGit(git_repo.path)
+    commits = verify.read(p, stack.base, g("rev-parse", "HEAD"))
+    doc = {"lanes": {"deps": {"bumps": [{"package": made.pkg, "from": made.old, "to": made.new, "closes": made.ids, "commit": made.new_sha}]}}}
+    verify.check_bump(p, commits)
+    verify.check_messages(p, doc, commits)
+    assert "Moves: " in commits[0].message
+    for tampered in (commits[0].message.replace("Moves: ", "Moves: evil:x, "), re.sub(r"Moves: .*\n", "", commits[0].message)):
+        bad = [replace(commits[0], message=tampered)]
+        with pytest.raises(verify.Refusal):
+            verify.check_bump(p, bad)
+            verify.check_messages(p, doc, bad)

@@ -115,6 +115,11 @@ def jvm_files(g: Git, rev: str) -> dict[str, str]:
     return {p: g.show(rev, p) for p in g.lines("ls-tree", "-r", "--name-only", rev) if JVM_FILE.search(p)}
 
 
+def gradle_scripts(g: Git, rev: str) -> dict[str, str]:
+    """The Gradle scripts of ``rev`` that ``jvm_files`` leaves out (``apply from:``): read to find the uses of a property beyond dependency versions."""
+    return {p: g.show(rev, p) for p in g.lines("ls-tree", "-r", "--name-only", rev) if p.endswith((".gradle", ".gradle.kts")) and not JVM_FILE.search(p)}
+
+
 def diff(g: Git, sha: str, paths: list[str], poms: Poms, base: str | None = None) -> Diff:
     """The direct-dependency changes of commit ``sha`` against its first parent; ``paths`` are its changed dependency files. ``base``: the tree
     whose declarations decide ``removed`` (the Base of the line, 5.5 rule 7); without it every removed declaration counts."""

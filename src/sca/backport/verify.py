@@ -326,7 +326,7 @@ def manifest_texts(g: Git, rev: str, key: str, to: str) -> tuple[str, list[bumps
     decls, jvm = bumps.declarations(g, tree, key, rev), majors.jvm_files(g, rev)
     if not decls:
         name = next((k for k in declared(jvm).versions if norm(k) == key), None)
-        found = bumps.java_position(jvm, key) if name else ("", "no declaration")
+        found = bumps.java_position(jvm, key, majors.gradle_scripts(g, rev)) if name else ("", "no declaration")
         if isinstance(found, tuple):
             raise Refusal("bump", f"{key}: {found[1]}")
         return name, decls, bumps.java_rewrite(found, jvm, to)
@@ -367,7 +367,7 @@ def check_bump(g: Git, commits: Sequence[Commit]) -> None:
         if name != pkg or resolved != (None if unknown else old):
             raise Refusal("bump", f"{c.sha}: {pkg}@{old}, the manifests declare {name}@{resolved}")
         moved = re.search(r"(?m)^Moves: (.+)$", c.message)
-        if (moved[1] if moved else "") != ("" if decls else bumps.moves(bumps.java_position(majors.jvm_files(g, rev), key), to)):
+        if (moved[1] if moved else "") != ("" if decls else bumps.moves(bumps.java_position(majors.jvm_files(g, rev), key, majors.gradle_scripts(g, rev)), to)):
             raise Refusal("bump", f"{c.sha}: the Moves line is not the coordinates of the position of {pkg}")
         edits, locks = {p: t for p, t in texts.items() if t != g.show(rev, p)}, {d.lock for d in decls if d.lock}
         if unknown and edits:

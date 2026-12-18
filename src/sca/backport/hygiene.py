@@ -27,7 +27,7 @@ from .files import (
     wrapper_ok,
 )
 from .gitrepo import Git
-from .gradle import parse_xml
+from .gradle import RE_SUBSTITUTED, parse_xml
 from .locks.parse import NPM, LockError, new_sources, parse
 from .majors import MANIFESTS, specs
 from .majors import diff as declared_diff
@@ -83,9 +83,12 @@ def inside(lines: list[str], names: tuple[str, ...] = GRADLE_BLOCKS) -> list[boo
 
 
 def mask(line: str) -> str:
-    for pattern in VERSION_STRING:
-        line = pattern.sub(r"\1V", line)
-    return line
+    """``line`` with its version strings masked, except those of the replaced module of a ``substitute module(...)``."""
+    def one(part: str) -> str:
+        for pattern in VERSION_STRING:
+            part = pattern.sub(r"\1V", part)
+        return part
+    return "".join(p if i % 2 else one(p) for i, p in enumerate(re.split(f"({RE_SUBSTITUTED.pattern})", line)))
 
 
 def references(text: str) -> tuple[set[str], set[str]]:

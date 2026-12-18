@@ -168,6 +168,11 @@ def test_a_property_in_a_substitution_target_is_an_inner_reference():
     assert gradle_ok(SUBSTITUTED, SUBSTITUTED.replace('guava:${guava_version}") because', 'guava:33.1-jre") because'))
 
 
+def test_only_the_replacement_of_a_substitution_may_change_its_version():
+    assert not gradle_ok(SUBSTITUTED, SUBSTITUTED.replace("31.0.1-jre", "31.0.2-jre"))
+    assert gradle_ok(SUBSTITUTED, SUBSTITUTED.replace("${guava_version}", "33.1-jre"))
+
+
 def test_a_literal_edit_is_allowed_on_a_dependency_line_in_map_notation_and_held_elsewhere():
     assert gradle_ok(SUBSTITUTED, SUBSTITUTED.replace("version: '1.0'", "version: '1.2'"))
     outside = "ext {\n    lib = 'org.a:lit:1.0'\n}\n"
