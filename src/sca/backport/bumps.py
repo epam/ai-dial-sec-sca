@@ -51,6 +51,7 @@ class Bump:
     files: list[str] = field(default_factory=list)
     code: str = ""  # empty: applied; else ``hold: ...``, ``skip: lock``, ``revert: solver`` (section 11, as is)
     detail: tuple = ()
+    moves: list[str] = field(default_factory=list)  # a shared position: the coordinates it moves (empty for one coordinate)
     until: str = ""  # ``hold: min-age``: the day it is old enough, empty when unknown
     new_sha: str | None = None
     leftover: str = ""  # the code its ids get when no commit was made (``bump: unsupported-ecosystem``, ``no-direct-path``), with ``detail``
@@ -465,7 +466,7 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
                 mates = {k: t for k in sorted(groups) if k != key and k in map(norm, pos.covered) and (t := target(groups[k], java=True)[0])}
                 taken |= mates.keys()
                 ids = bump.ids = sorted(set(ids).union(*({r.id for r in groups[k]} for k in mates)))
-                bump.new = newest([to, *mates.values()])
+                bump.new, bump.moves = newest([to, *mates.values()]), sorted(pos.covered)
                 if block := siblings_block(registry, pos.covered, pos.old, bump.new):
                     bump.leftover, bump.detail = "bump: shared-property", (block,)
             elif registry:  # the target must be published; else the lowest published version that is safe for every record

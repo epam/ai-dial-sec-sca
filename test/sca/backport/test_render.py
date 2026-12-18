@@ -225,3 +225,23 @@ def test_a_bump_links_only_the_ids_the_closure_closed_and_the_others_stay_leftov
     assert lane["bumps"][0]["closes"] == ["CVE-1"]
     left = result.leftovers(acct, [])
     assert left == [{"id": "CVE-2", "package": "", "reason": "partial: still-resolved", "where": [{"path": "b/package-lock.json", "module": "b", "version": "4.17.15"}]}]
+
+
+def test_the_coordinates_a_shared_position_moves_reach_the_record_the_schema_and_the_pr_body():
+    import jsonschema
+
+    from sca.backport import result
+    from sca.backport.account import Accounting
+    from sca.backport.bumps import Bump, Bumps
+
+    bumps = Bumps([Bump("g:a", "java", "1.0", "1.2", ["CVE-1"], new_sha="b" * 40, moves=["g:a", "g:b"]), Bump("g:c", "java", "1.0", "1.1", ["CVE-2"], new_sha="c" * 40)])
+    lane = result.deps_lane(None, None, bumps, Accounting({"CVE-1": ("g:a@1.0>1.2",), "CVE-2": ("g:c@1.0>1.1",)}, {}, {}))
+    assert [b["moves"] for b in lane["bumps"]] == [["g:a", "g:b"], []]
+    schema = json.loads((Path(__file__).parents[3] / "schema" / "backport.schema.json").read_text())
+    item = schema["properties"]["lanes"]["properties"]["deps"]["properties"]["bumps"]["items"]
+    validator = jsonschema.Draft202012Validator(item)
+    assert not list(validator.iter_errors(lane["bumps"][0])) and list(validator.iter_errors({**lane["bumps"][0], "moves": [1]}))
+    doc = document()
+    doc["lanes"]["deps"] = lane
+    rows, _ = render.fixes(doc)
+    assert [r[3] for r in rows] == ["bump, moves `g:a`, `g:b`", "bump"]

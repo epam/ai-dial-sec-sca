@@ -271,6 +271,7 @@ def test_a_shared_property_moves_once_to_the_highest_target_and_the_commit_names
     records = [rec("CVE-1", JACKSON + "databind", "2.15.4", ("2.15.0",)), rec("CVE-2", JACKSON + "core", "2.15.6", ("2.15.0",)), rec("CVE-3", JACKSON + "databind", "2.15.4", ("2.15.0",))]
     stack, g, out = bump(Line(git_repo, SHARED), records, published("databind", "core", "annotations"))
     assert [(b.old, b.new, b.code, b.ids) for b in out.bumps] == [("2.15.0", "2.15.6", "", ["CVE-1", "CVE-2", "CVE-3"])] and out.leftovers == {}
+    assert out.bumps[0].moves == [JACKSON + n for n in ("annotations", "core", "databind")]
     assert shown(g, "gradle.properties") == "jv=2.15.6\nother=1.0\n" and len(g.lines("rev-list", f"{stack.head}..HEAD")) == 1
     assert "Closes: CVE-1, CVE-2, CVE-3\nMoves: " + f"{JACKSON}annotations, {JACKSON}core, {JACKSON}databind (jv 2.15.0 -> 2.15.6)\n" in g("log", "-1", "--format=%B")
     assert bumps.message("p", "1", "2", ["CVE-1"], "a, b (jv 1 -> 2)") == "fix(deps): bump p from 1 to 2\n\nCloses: CVE-1\nMoves: a, b (jv 1 -> 2)\n\nBackport-Bump: p@1>2\n" + bumps.LANE
