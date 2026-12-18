@@ -573,6 +573,12 @@ def test_a_transitive_package_moves_by_the_lock_only_update_with_no_manifest_cha
     assert result.deps_lane(None, None, out, SimpleNamespace(closed={}))["bumps"][0]["transitive"] is True
 
 
+def test_an_unaffected_instance_in_another_major_does_not_block_the_update(git_repo):
+    r = lib_runner(tree_lock("1.2.0", nested="2.0.0"))
+    _, _, out = bump(transitive_line(git_repo, nested="2.0.0"), [rec("CVE-1", "lib")], locks=Locks(r, env={}))
+    assert out.bumps[0].new_sha and out.leftovers == {}
+
+
 def test_a_lock_with_an_instance_no_parent_admits_is_put_back_and_the_parent_is_named(git_repo):
     r = lib_runner(tree_lock("1.2.0", nested="1.0.0"))  # the hoisted lib moves; the one under holder is pinned to 1.0.0
     stack, g, out = bump(transitive_line(git_repo, nested="1.0.0"), [rec("CVE-1", "lib")], locks=Locks(r, env={}))
@@ -655,3 +661,16 @@ def test_a_transitive_bump_verifies_and_a_lock_only_commit_for_a_declared_packag
         with pytest.raises(verify.Refusal):
             verify.check_bump(p, bad)
             verify.check_messages(p, doc, bad)
+
+
+def test_a_transitive_commit_that_also_edits_a_manifest_is_refused(git_repo):
+    from sca.backport import verify
+    from sca.backport.publish import PublishGit
+
+    stack, g, out = bump(transitive_line(git_repo), [rec("CVE-1", "lib")], locks=Locks(lib_runner(tree_lock("1.2.0")), env={}))
+    (git_repo.path / "package.json").write_text(parent_manifest().replace("^1.0.0", "^1.0.1"), "utf-8")
+    g("add", "-A")
+    g("commit", "-q", "--amend", "--no-edit")
+    p = PublishGit(git_repo.path)
+    with pytest.raises(verify.Refusal):
+        verify.check_bump(p, verify.read(p, stack.base, g("rev-parse", "HEAD")))

@@ -646,18 +646,23 @@ def land(g: Git, bump: Bump, prev: str, locks: Locks | None, lockfiles: list[str
 
 def transitive(g: Git, bump: Bump, recs: list[Record], found: dict[str, list[str]], locks: Locks | None, show, poms: Poms, sources, age) -> None:
     """The lock-only bump of a package no manifest declares (6): in each lockfile that holds it, the targeted update of that package alone (the
-    parents' ranges stay, nothing is written to a manifest). The lockfile stands when every entry of the package is safe for its own major and
-    keeps its major, else it is put back and its parent is named; with no lockfile standing the ids are ``parent-range``. A tool error is
+    parents' ranges stay, nothing is written to a manifest). The lockfile stands when no entry is still affected, none left its major and the
+    affected ones are safe, else it is put back and its parent is named; with no lockfile standing the ids are ``parent-range``. A tool error is
     ``skip: lock``, except uv's "requirements are unsatisfiable" (the end of its ``No solution found`` text, the part ``brief`` keeps): the ranges of the parents exclude the target, ``parent-range`` with that text."""
     prev, key, why, took = g("rev-parse", "HEAD"), norm(bump.pkg), [], {}
     if not locks:
         return
 
-    def safe(version: str, majors_before: set) -> bool:
+    installed = {v for r in recs for v in r.installed}
+
+    def unsafe(version: str, olds: list[str]) -> bool:
+        """Still affected (a version the records name), in a major it did not have, or in the major of an affected entry and not safe; an entry of
+        another major that was never affected is ignored."""
         try:
-            return major_of(version) in majors_before and all(safe_for(version, {"fixed": r.fixed}) for r in recs if r.fixed)
+            hit = {major_of(o) for o in olds if o in installed}
+            return version in installed or major_of(version) not in {major_of(o) for o in olds} or (major_of(version) in hit and not all(safe_for(version, {"fixed": r.fixed}) for r in recs if r.fixed))
         except VersionError:
-            return False
+            return True
 
     for lock, olds in found.items():
         reason = locks.update(g.path, lock, bump.pkg, bump.new, show, transitive=True)
@@ -671,7 +676,7 @@ def transitive(g: Git, bump: Bump, recs: list[Record], found: dict[str, list[str
             news = [e.version for e in parse(lock, text).entries if e.version and norm(e.name) == key]
         except LockError as error:
             return reset(g, bump, prev, "skip: lock", (lock, str(error)))
-        if bad := [v for v in news if not safe(v, {major_of(o) for o in olds})]:
+        if bad := [v for v in news if unsafe(v, olds)]:
             blame = next((f"{p}@{pv} requires {rng}" for p, pv, rng, at in requirers(lock, text, bump.pkg) if at in (*bad, "")), f"{bump.pkg}@{bad[0]}")
             why.append(blame)
             g("checkout", "-q", "HEAD", "--", lock)
