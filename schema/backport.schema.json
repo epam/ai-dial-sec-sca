@@ -361,6 +361,9 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "transitive": {
+                    "type": "boolean"
                   }
                 },
                 "additionalProperties": false
@@ -436,6 +439,7 @@
               "version-unparsable",
               "accepted",
               "no-direct-path",
+              "parent-range",
               "bump: unsupported-ecosystem",
               "bump: shared-property",
               "image: unsupported-build",
@@ -743,6 +747,7 @@
               "version-unparsable",
               "accepted",
               "no-direct-path",
+              "parent-range",
               "bump: unsupported-ecosystem",
               "bump: shared-property",
               "image: unsupported-build",

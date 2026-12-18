@@ -362,6 +362,9 @@ def check_bump(g: Git, commits: Sequence[Commit]) -> None:
             ok = False
         if not ok:
             raise Refusal("bump", f"{c.sha}: {old!r} to {to!r} is not a version above in the same major")
+        if f"\n{bumps.LOCK_ONLY}\n" in c.message:
+            check_lock_only(g, c, key, old, to)
+            continue
         name, decls, texts = manifest_texts(g, rev, key, to)
         resolved = bumps.lowest_of(filter(None, [bumps.resolved(g, rev, d) for d in decls] + [bumps.java_version(majors.jvm_files(g, rev), key)]))
         if name != pkg or resolved != (None if unknown else old):
@@ -379,6 +382,20 @@ def check_bump(g: Git, commits: Sequence[Commit]) -> None:
                 raise Refusal("bump", f"{c.sha}: {e.path!r} is not the rewrite of the {pkg} declaration or its lockfile")
         if missing := set(edits) - {e.path for e in c.entries}:
             raise Refusal("bump", f"{c.sha}: the {pkg} declaration of {sorted(missing)[0]!r} is not rewritten")
+
+
+def check_lock_only(g: Git, c: Commit, key: str, old: str, to: str) -> None:
+    """A bump of a package no manifest declares (``bumps.transitive``): only lockfiles that held the package change, and ``from``/``to`` are the
+    lowest versions of it in those lockfiles before and after the commit."""
+    rev = c.parents[0]
+    tree = set(g.raw("ls-tree", "-r", "-z", "--name-only", rev).stdout.decode("utf-8", "surrogateescape").split("\0")) - {""}
+    paths = [e.path for e in c.entries]
+    if bumps.declarations(g, tree, key, rev) or bumps.java_version(majors.jvm_files(g, rev), key) is not None:
+        raise Refusal("bump", f"{c.sha}: {key} is declared by a manifest, the lock-only layout is for packages none declares")
+    before, after = bumps.locked(g, rev, paths, key), bumps.locked(g, c.sha, paths, key)
+    lowest = lambda found: bumps.lowest_of(v for versions in found.values() for v in versions)
+    if set(before) != set(paths) or (lowest(before), lowest(after)) != (old, to):
+        raise Refusal("bump", f"{c.sha}: the commit does not change only lockfiles that hold {key}, from {old} to {to}")
 
 
 def patch_tag(old: str, new: str) -> bool:
@@ -497,7 +514,7 @@ def check_messages(g: Git, doc: Mapping, commits: Sequence[Commit]) -> None:
                 raise Refusal("message", f"{c.sha}: the ids of the message are not the closed and the leftover ids of the document")
             pkg, _, change = ids[0].rpartition("@")
             moved = re.search(r"(?m)^Moves: (.+)$", c.message)
-            text = bumps.message(pkg, *change.partition(">")[::2], wanted, moved[1] if moved else "")
+            text = bumps.message(pkg, *change.partition(">")[::2], wanted, moved[1] if moved else "", f"\n{bumps.LOCK_ONLY}\n" in c.message)
         if c.message != g.raw("stripspace", input=text.encode("utf-8", "surrogateescape")).stdout.decode("utf-8", "surrogateescape"):
             raise Refusal("message", f"{c.sha}: the message is not the one the {k} producer writes")
 

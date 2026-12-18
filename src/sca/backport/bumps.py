@@ -3,7 +3,9 @@ target with the operator of the specifier kept (npm, Poetry, uv, pip requirement
 follows by the targeted update of ``locks``, one commit per package with the trailer ``Backport-Bump``. The commit then passes the
 hygiene of a pick (``hygiene.judge``: majors, new sources, ``min-age`` ...) and the solver check, or it is taken out again. What cannot be
 bumped is a leftover with its code: ``pending-release``, ``no-direct-path``, ``major-only``, ``bump: unsupported-ecosystem``, ``bump: shared-property`` (the
-shared-rules reasons ``no-fix`` and ``version-unparsable`` come from the target)."""
+shared-rules reasons ``no-fix`` and ``version-unparsable`` come from the target). A package no manifest declares, that the npm, Poetry or uv lockfiles
+hold, gets the targeted lock update alone after the direct bumps (``transitive``): the lockfile stands when every entry of it is safe in its own major, else
+its ids are ``parent-range``."""
 
 from __future__ import annotations
 
@@ -24,12 +26,13 @@ from .files import ecosystem, is_dep, matches
 from .findings import Record
 from .gitrepo import Git
 from .gradle import RE_SUBSTITUTED, Poms, declared
-from .locks.parse import LockError, parse
+from .locks.parse import LockError, parse, requirers
 from .locks.solver import Locks
 from .picks import Stack
 from .registry import RegistryError
 
 LANE = "Backport-lane: deps"
+LOCK_ONLY = "Lock-only (transitive)"  # the line of the message of a bump that changes lockfiles only
 AUTHOR = "sca-backport <sca-backport@users.noreply.github.com>"
 REASONS = {NO_FIXED_VERSION: "no-fix", NEEDS_MAJOR: "major-only", VERSION_UNPARSABLE: "version-unparsable"}
 SUPPORTED = ("package.json", "pyproject.toml", "requirements*.txt", "constraints*.txt")
@@ -37,6 +40,7 @@ LOCK_NAMES = {"package.json": ("package-lock.json", "npm-shrinkwrap.json"), "pyp
 REGISTRY = {"npm": "npm", "python": "pypi", "java": "maven"}
 CLAUSE = re.compile(r"(?P<op>\^|~=|~|===|==|>=|<=|!=|>|<|=)?(?P<sp>\s*)(?P<v>v?)(?P<ver>\d[\w.+\-]*|[xX*])")
 UPPER = ("<", "<=", "!=")
+LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json", "poetry.lock", "uv.lock")
 SECTIONS = ("dependencies", "devDependencies", "optionalDependencies")
 VERSION = re.compile(r"[0-9][A-Za-z0-9.+_-]*")
 
@@ -54,7 +58,8 @@ class Bump:
     moves: list[str] = field(default_factory=list)  # a shared position: the coordinates it moves (empty for one coordinate)
     until: str = ""  # ``hold: min-age``: the day it is old enough, empty when unknown
     new_sha: str | None = None
-    leftover: str = ""  # the code its ids get when no commit was made (``bump: unsupported-ecosystem``, ``no-direct-path``), with ``detail``
+    leftover: str = ""  # the code its ids get when no commit was made (``bump: unsupported-ecosystem``, ``no-direct-path``, ``parent-range``), with ``detail``
+    transitive: bool = False  # no manifest declares it: the commit is the lockfiles only; ``old``/``new`` are the lowest versions in the lockfiles it changed
 
     @property
     def stack_id(self) -> str:
@@ -424,6 +429,19 @@ def resolved(g: Git, rev: str, d: Decl) -> str | None:
     return None if low in (None, "0") else low
 
 
+def locked(g: Git, rev: str, paths, key: str) -> dict[str, list[str]]:
+    """The versions of the package ``key`` per supported lockfile of ``paths`` at ``rev`` (only the lockfiles that hold it)."""
+    out = {}
+    for path in sorted(p for p in paths if matches(p, LOCKFILES)):
+        try:
+            found = [e.version for e in parse(path, g.show(rev, path)).entries if e.version and norm(e.name) == key]
+        except LockError:
+            continue
+        if found:
+            out[path] = found
+    return out
+
+
 # ---------------------------------------------------------------- the run
 
 
@@ -451,6 +469,7 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
 
     scripts = majors.gradle_scripts(g, "HEAD")
     taken: set[str] = set()  # packages a shared position took along with another one
+    later: dict[str, str] = {}  # packages no manifest declares: the lock-only bumps come after the direct ones (a bumped parent has moved the range)
     for key in sorted(groups):
         if key in taken:
             continue
@@ -463,7 +482,10 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
             continue
         if not decls and gradle is None:
             pom = any(norm(k) == key for k in declared({p: t for p, t in jvm.items() if p.endswith("pom.xml")}).versions)
-            leave(ids, "bump: unsupported-ecosystem" if pom else "no-direct-path", "declared in a pom.xml" if pom else "")
+            if not pom and locked(g, "HEAD", tree, key):
+                later[key] = to
+            else:
+                leave(ids, "bump: unsupported-ecosystem" if pom else "no-direct-path", "declared in a pom.xml" if pom else "")
             continue
         kinds = {ecosystem(d.path) for d in decls} | ({"java"} if gradle is not None else set())
         if kinds & dead or any(not matches(d.path, SUPPORTED) for d in decls):
@@ -527,6 +549,20 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
             out.bumps.append(bump)
         if not bump.new_sha:
             leave(ids, why(bump), "; ".join(map(str, bump.detail)) if not bump.code else "")
+    for key, to in later.items():
+        ids, found = sorted({r.id for r in groups[key]}), locked(g, "HEAD", tree, key)
+        if (old := lowest_of(v for vs in found.values() for v in vs)) and compare(old, to) >= 0:
+            continue  # the picks took it
+        name = next(e.name for p in found for e in parse(p, g.show("HEAD", p)).entries if norm(e.name) == key)
+        bump = Bump(name, "npm" if matches(next(iter(found)), LOCKFILES[:2]) else "python", old or "unknown", to, ids, transitive=True)
+        if held and (key in held or "*" in held):
+            bump.code, bump.detail = "hold: new-id", held.get(key) or held.get("*") or ()
+        else:
+            transitive(g, bump, groups[key], found, locks, show, poms, sources, age)
+        if bump.new_sha or bump.code or bump.leftover:
+            out.bumps.append(bump)
+        if not bump.new_sha:
+            leave(ids, why(bump), "; ".join(map(str, bump.detail)) if not bump.code else "")
     for bump in out.bumps:
         if bump.new_sha:
             for i in bump.ids:
@@ -534,9 +570,11 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
     return out
 
 
-def message(pkg: str, old: str, new: str, ids: list[str], moved: str = "") -> str:
-    """The message of a bump commit (``publish`` checks the published one against it); ``moved``: the ``Moves:`` line of a shared position."""
-    return f"fix(deps): bump {pkg} from {old} to {new}\n\nCloses: {', '.join(ids)}\n" + (f"Moves: {moved}\n" if moved else "") + f"\nBackport-Bump: {pkg}@{old}>{new}\n{LANE}"
+def message(pkg: str, old: str, new: str, ids: list[str], moved: str = "", transitive: bool = False) -> str:
+    """The message of a bump commit (``publish`` checks the published one against it); ``moved``: the ``Moves:`` line of a shared position;
+    ``transitive``: the line ``LOCK_ONLY``."""
+    return (f"fix(deps): bump {pkg} from {old} to {new}\n\nCloses: {', '.join(ids)}\n" + (f"Moves: {moved}\n" if moved else "") + (f"{LOCK_ONLY}\n" if transitive else "")
+            + f"\nBackport-Bump: {pkg}@{old}>{new}\n{LANE}")
 
 
 def why(bump: Bump) -> str:
@@ -552,10 +590,7 @@ def apply(g: Git, bump: Bump, decls: list[Decl], jvm: dict[str, str], pos: Posit
     """Rewrite the declarations, run the targeted update, commit, and judge the commit; a failed step resets to the previous HEAD and
     sets ``bump.code`` (or leaves ``new_sha`` empty when there was nothing to do: no path)."""
     prev, texts = g("rev-parse", "HEAD"), {}
-
-    def undo(code: str, detail: tuple = ()) -> None:
-        g("reset", "-q", "--hard", prev)
-        bump.code, bump.detail = code, detail
+    undo = lambda code, detail=(): reset(g, bump, prev, code, detail)
 
     if pos:
         texts = java_rewrite(pos, jvm, bump.new)
@@ -581,18 +616,69 @@ def apply(g: Git, bump: Bump, decls: list[Decl], jvm: dict[str, str], pos: Posit
         for d in decls:
             if d.lock and (why := locks.update(g.path, d.lock, d.name, bump.new, show, (d.path, texts[d.path]))):
                 return undo("skip: lock", (d.lock, why))
+    land(g, bump, prev, locks, [d.lock for d in decls if d.lock], show, poms, sources, age, moves(pos, bump.new) if pos else "")
+
+
+def reset(g: Git, bump: Bump, prev: str, code: str, detail: tuple = ()) -> None:
+    """Take the bump out again: back to ``prev`` with the code (empty: there was nothing to do)."""
+    g("reset", "-q", "--hard", prev)
+    bump.code, bump.detail = code, detail
+
+
+def land(g: Git, bump: Bump, prev: str, locks: Locks | None, lockfiles: list[str], show, poms: Poms, sources, age, moved: str = "") -> None:
+    """Commit the tree as the bump, judge the commit (hygiene) and check the solver on ``lockfiles``; a failed step takes the bump out again."""
+    undo = lambda code, detail=(): reset(g, bump, prev, code, detail)
     g("add", "-A")
     if g.raw("diff", "--cached", "--quiet", check=False).returncode == 0:
         return undo("")
     bump.files = g.lines("diff", "--cached", "--name-only", "--no-renames")
-    g("commit", "-q", "--author", AUTHOR, "-m", message(bump.pkg, bump.old, bump.new, bump.ids, moves(pos, bump.new) if pos else ""))
+    g("commit", "-q", "--author", AUTHOR, "-m", message(bump.pkg, bump.old, bump.new, bump.ids, moved, bump.transitive))
     sha = g("rev-parse", "HEAD")
     files = g.lines("diff", "--name-only", "--no-renames", f"{sha}^1", sha)
     if hold := hygiene.judge(g, sha, files, majors.diff(g, sha, [f for f in files if is_dep(f)], poms), sources, age):
         bump.until = hold.until
         return undo(f"hold: {hold.code}", hold.detail)
-    if locks:
-        for d in decls:
-            if d.lock and (reason := locks.check(g.path, d.lock, show)):
-                return undo("revert: solver", (d.lock, reason))
+    for lock in lockfiles if locks else ():
+        if reason := locks.check(g.path, lock, show):
+            return undo("revert: solver", (lock, reason))
     bump.new_sha = sha
+
+
+def transitive(g: Git, bump: Bump, recs: list[Record], found: dict[str, list[str]], locks: Locks | None, show, poms: Poms, sources, age) -> None:
+    """The lock-only bump of a package no manifest declares (6): in each lockfile that holds it, the targeted update of that package alone (the
+    parents' ranges stay, nothing is written to a manifest). The lockfile stands when every entry of the package is safe for its own major and
+    keeps its major, else it is put back and its parent is named; with no lockfile standing the ids are ``parent-range``. A tool error is
+    ``skip: lock``, except uv's "requirements are unsatisfiable" (the end of its ``No solution found`` text, the part ``brief`` keeps): the ranges of the parents exclude the target, ``parent-range`` with that text."""
+    prev, key, why, took = g("rev-parse", "HEAD"), norm(bump.pkg), [], {}
+    if not locks:
+        return
+
+    def safe(version: str, majors_before: set) -> bool:
+        try:
+            return major_of(version) in majors_before and all(safe_for(version, {"fixed": r.fixed}) for r in recs if r.fixed)
+        except VersionError:
+            return False
+
+    for lock, olds in found.items():
+        reason = locks.update(g.path, lock, bump.pkg, bump.new, show, transitive=True)
+        if reason and "unsatisfiable" not in reason:
+            return reset(g, bump, prev, "skip: lock", (lock, reason))
+        if reason:
+            why.append(reason)
+            continue
+        text = (g.path / lock).read_text("utf-8")
+        try:
+            news = [e.version for e in parse(lock, text).entries if e.version and norm(e.name) == key]
+        except LockError as error:
+            return reset(g, bump, prev, "skip: lock", (lock, str(error)))
+        if bad := [v for v in news if not safe(v, {major_of(o) for o in olds})]:
+            blame = next((f"{p}@{pv} requires {rng}" for p, pv, rng, at in requirers(lock, text, bump.pkg) if at in (*bad, "")), f"{bump.pkg}@{bad[0]}")
+            why.append(blame)
+            g("checkout", "-q", "HEAD", "--", lock)
+        elif g.raw("diff", "--quiet", "--", lock, check=False).returncode:
+            took[lock] = (olds, news)
+    if not took:
+        bump.leftover, bump.detail = ("parent-range", (why[0],)) if why else ("", ())
+        return
+    bump.old, bump.new = (lowest_of(v for olds, _ in took.values() for v in olds), lowest_of(v for _, news in took.values() for v in news))
+    land(g, bump, prev, locks, list(took), show, poms, sources, age)
