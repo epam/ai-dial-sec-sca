@@ -80,8 +80,11 @@ def fixes(doc: Mapping) -> tuple[list[list[str]], int]:
             for stack_id in item["stack"]:
                 expected.setdefault(stack_id, []).append(item["id"])
         return [[code(s.partition("@")[0]), code("@" + s.partition("@")[2][:19]), ", ".join(map(code, i)), "image"] for s, i in expected.items()], 0
-    deps, ids = lane["deps"], {}
+    deps, ids, whole = lane["deps"], {}, []
     for item in deps["closed"]:
+        if item.get("credit") == "stack":  # no step could be credited: the ids belong to the stack as a whole
+            whole.append(item["id"])
+            continue
         for stack_id in item["stack"]:
             ids.setdefault(stack_id, []).append(item["id"])
     rows = []
@@ -93,7 +96,9 @@ def fixes(doc: Mapping) -> tuple[list[list[str]], int]:
         key = f"{b['package']}@{b['from']}>{b['to']}"
         if b["commit"] and key in ids:
             rows.append([code(b["package"]), code(f"{b['from']} -> {b['to']}"), ", ".join(map(code, ids[key])), "bump" + (f", moves {', '.join(map(code, b['moves']))}" if b.get("moves") else "")])
-    return rows, sum(1 for p in deps["picks"] if p["commit"] and f"{p['sha']}:{p['pick']}" not in ids)
+    if whole:
+        rows.append(["the deps commits", "", ", ".join(map(code, whole)), "whole deps stack"])
+    return rows, sum(1 for p in deps["picks"] if p["commit"] and f"{p['sha']}:{p['pick']}" not in ids and not whole)
 
 
 def where(x: Mapping) -> str:

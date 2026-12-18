@@ -266,7 +266,7 @@ def test_the_coordinates_a_shared_position_moves_reach_the_record_the_schema_and
     from sca.backport.bumps import Bump, Bumps
 
     bumps = Bumps([Bump("g:a", "java", "1.0", "1.2", ["CVE-1"], new_sha="b" * 40, moves=["g:a", "g:b"]), Bump("g:c", "java", "1.0", "1.1", ["CVE-2"], new_sha="c" * 40)])
-    lane = result.deps_lane(None, None, bumps, Accounting({"CVE-1": ("g:a@1.0>1.2",), "CVE-2": ("g:c@1.0>1.1",)}, {}, {}))
+    lane = result.deps_lane(None, None, bumps, Accounting({"CVE-1": ("g:a@1.0>1.2",), "CVE-2": ("g:c@1.0>1.1",)}, {}, {}, credit={"CVE-1": "coordinate", "CVE-2": "coordinate"}))
     assert [b["moves"] for b in lane["bumps"]] == [["g:a", "g:b"], []]
     schema = json.loads((Path(__file__).parents[3] / "schema" / "backport.schema.json").read_text())
     item = schema["properties"]["lanes"]["properties"]["deps"]["properties"]["bumps"]["items"]
@@ -276,3 +276,11 @@ def test_the_coordinates_a_shared_position_moves_reach_the_record_the_schema_and
     doc["lanes"]["deps"] = lane
     rows, _ = render.fixes(doc)
     assert [r[3] for r in rows] == ["bump, moves `g:a`, `g:b`", "bump"]
+
+
+def test_ids_no_step_could_be_credited_with_are_one_row_of_the_whole_deps_stack_not_repeated_on_every_step():
+    doc = document()
+    doc["lanes"]["deps"]["closed"] = [{"id": "CVE-2020-1", "stack": [f"{SHA}:part"], "credit": "versions"},
+                                      {"id": "GHSA-x", "stack": [f"{SHA}:part", "lodash@4.17.15>4.17.21"], "credit": "stack"}]
+    rows, pure = render.fixes(doc)
+    assert [(r[2], r[3]) for r in rows if r[3] == "whole deps stack"] == [("`GHSA-x`", "whole deps stack")] and "`GHSA-x`" not in rows[0][2] and pure == 0

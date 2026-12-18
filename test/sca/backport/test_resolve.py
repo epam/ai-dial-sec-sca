@@ -564,3 +564,34 @@ def test_the_lfs_steps_and_the_generator_share_one_deadline(git_repo):
     if subprocess.run(["git", "lfs", "version"], capture_output=True, check=False).returncode == 0:
         gradle.lockfiles(g, "HEAD")
         assert 0 < seen[0] < 100  # what the LFS steps used is not left to Gradle
+
+
+def credited(git_repo, base, steps, ids=("CVE-1",), pkg="lodash"):
+    """The credit of ``ids`` over the commits of ``steps`` (each the files of one commit) on a Base with the files ``base``."""
+    git_repo.commit("base", base)
+    b = git_repo.git("rev-parse", "HEAD")
+    shas = []
+    for i, files in enumerate(steps):
+        git_repo.commit(f"step {i}", files)
+        shas.append((f"s{i}:full", git_repo.git("rev-parse", "HEAD")))
+    return resolve.credit(Git(git_repo.path), [rec(i, pkg) for i in ids], ids, b, shas)
+
+
+def test_a_lock_only_step_is_credited_by_the_versions_its_lockfile_resolves(git_repo):
+    out = credited(git_repo, {"package-lock.json": npm_lock(lodash="4.17.15")}, [{"other": "x\n"}, {"package-lock.json": npm_lock(lodash="4.17.21")}, {"other": "y\n"}])
+    assert out == {"CVE-1": ("s1:full",)}
+
+
+def test_the_first_step_after_which_no_unsafe_version_is_resolved_gets_the_credit(git_repo):
+    out = credited(git_repo, {"package-lock.json": npm_lock(lodash="4.17.15")},
+                   [{"package-lock.json": npm_lock(lodash="4.17.16")}, {"package-lock.json": npm_lock(lodash="4.17.21")}, {"package-lock.json": npm_lock(lodash="4.17.22")}])
+    assert out == {"CVE-1": ("s1:full",)}
+
+
+def test_a_step_that_leaves_one_of_several_unsafe_versions_is_not_credited(git_repo):
+    old = {"package-lock.json": npm_lock(lodash=["4.17.15", "4.17.16"])}
+    assert credited(git_repo, old, [{"package-lock.json": npm_lock(lodash=["4.17.21", "4.17.16"])}, {"package-lock.json": npm_lock(lodash="4.17.21")}]) == {"CVE-1": ("s1:full",)}
+
+
+def test_a_maven_package_is_not_credited_by_versions_the_caller_falls_back(git_repo):
+    assert credited(git_repo, {"build.gradle": "plugins {}\n"}, [{"build.gradle": "plugins { }\n"}], pkg="io.netty:netty-codec") == {}

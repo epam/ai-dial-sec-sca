@@ -326,3 +326,30 @@ def closure(records: Collection[Record], base: Tree, head: Tree, before: Collect
             decided = True
         crosscheck[vid] = "n/a" if decided is None or vid not in before else "agree" if decided == (vid not in after) else "trivy-open" if decided else "trivy-closed"
     return Closure(frozenset(closed), unpredicted, crosscheck, open_at)
+
+
+def credit(g: Git, records: Collection[Record], closed: Collection[str], base_sha: str, steps: Collection[tuple[str, str]]) -> dict[str, tuple[str, ...]]:
+    """The first step (a stack id, its commit; in stack order) after whose commit no lockfile of the tree resolves the package of the closed id to an unsafe
+    version (9 rule 1). The lockfiles are read at every commit; Gradle ones are not generated per step, so a Maven package, a package with a failure
+    or a pin that is gone at a step has no credit here (the caller falls back)."""
+    base, trees = read(g, base_sha), [(stack_id, read(g, sha)) for stack_id, sha in steps]
+    out = {}
+    for vid in closed:
+        recs = [r for r in records if r.id == vid and r.cls == "lang" and r.in_source and r.fixable and r.fixed]
+        for stack_id, tree in trees:
+            try:
+                if all(_safe_at(r, base, tree) for r in recs):
+                    out[vid] = (stack_id,)
+                    break
+            except (VersionError, LookupError):
+                break
+    return out
+
+
+def _safe_at(r: Record, base: Tree, tree: Tree) -> bool:
+    """Whether no version ``tree`` resolves for the package of ``r`` is unsafe; LookupError where the versions of the step are not known."""
+    pkg = norm(r.pkg)
+    eco = ecosystems(pkg, base, tree)
+    if "maven" in eco or pkg in tree.blank or any(e in tree.failures for e in eco) or (base.pinned_only(pkg) and not tree.versions.get(pkg)):
+        raise LookupError(pkg)
+    return all(safe_for(v, {"fixed": r.fixed}) for v in tree.versions.get(pkg, ()))

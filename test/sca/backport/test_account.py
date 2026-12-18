@@ -139,3 +139,26 @@ def test_unpredicted_replaces_only_the_default_guess_and_the_ids_of_a_package_th
     assert out.leftovers["CVE-5"] == why  # the default guess (no-direct-path) gives way
     assert out.leftovers["CVE-2"] == "hold: min-age" and out.leftovers["CVE-3"] == "not-applied" and out.leftovers["CVE-4"] == "bump: unsupported-ecosystem"
     assert out.leftovers["CVE-6"] == "no-direct-path"
+
+
+def test_a_closed_id_is_credited_by_versions_else_to_the_steps_of_its_package_else_to_the_whole_stack_and_says_which():
+    records = [rec("CVE-1"), rec("CVE-2", "b"), rec("CVE-3", "c")]
+    picks = [pick("p1", closes=["CVE-2"]), pick("p2", lock_only=True)]
+    out = account("deps", records, closed={"CVE-1", "CVE-2", "CVE-3"}, picks=picks, credited={"CVE-1": ("p2:full",)})
+    assert out.closed == {"CVE-1": ("p2:full",), "CVE-2": ("p1:full",), "CVE-3": ("p1:full", "p2:full")}
+    assert out.credit == {"CVE-1": "versions", "CVE-2": "coordinate", "CVE-3": "stack"}
+
+
+def test_a_leftover_of_a_pick_names_the_pick_and_its_code_in_its_note():
+    p1 = pick("a" * 40, "skip: conflict", not_applied=["CVE-1"])
+    p2 = pick("b" * 40, "hold: new-id", held_ids=["CVE-1", "CVE-2"])
+    out = account("deps", [rec("CVE-1"), rec("CVE-2", "b"), rec("CVE-3", "c")], picks=[p1, p2])
+    assert out.leftovers["CVE-1"] == "not-applied" and out.details["CVE-1"] == f"{'a' * 12} skip: conflict; {'b' * 12} hold: new-id"
+    assert out.details["CVE-2"] == f"{'b' * 12} hold: new-id" and "CVE-3" not in out.details  # no step, no note
+
+
+def test_a_leftover_of_a_bump_names_package_versions_and_code_and_a_text_the_bump_has_is_kept():
+    tried = Bump("other", "npm", "1", "2", ["CVE-2"], code="hold: new-source")
+    kept = Bump("dep", "npm", "1", "2", ["CVE-3"], code="hold: min-age")
+    out = account("deps", [rec("CVE-2", "other"), rec("CVE-3", "dep")], bumps=Bumps([tried, kept], {"CVE-2": "hold: new-source", "CVE-3": "hold: min-age"}, {"CVE-3": "nx@1 requires 1"}))
+    assert out.details == {"CVE-2": "other 1 -> 2 hold: new-source", "CVE-3": "nx@1 requires 1"}
