@@ -27,7 +27,7 @@ from .findings import Record
 from .gitrepo import Git
 from .gradle import RE_SUBSTITUTED, Poms, declared
 from .locks.parse import LockError, parse, requirers
-from .locks.solver import Locks
+from .locks.solver import UNSATISFIABLE, Locks
 from .picks import Stack
 from .registry import RegistryError
 
@@ -385,6 +385,19 @@ def target(recs: list[Record], java: bool = False) -> tuple[str | None, str]:
     return None, next((r for r in reasons if r), "no-fix")
 
 
+def published(registry, eco: str, name: str, to: str, old: str, recs: list[Record]) -> str | None:
+    """The target must be published: ``to``, else the lowest published version in the major that is safe for every record (``None``: no-fix). A
+    registry that cannot tell leaves the target standing."""
+    kind = REGISTRY[eco]
+    try:
+        if to in registry.versions(kind, name):
+            return to
+        return next((v for v in registry.fix_versions(kind, name, to, old) if all(safe_for(v, {"fixed": r.fixed}) for r in recs if r.fixed)
+                     and (eco != "java" or family(v) == family(to))), None)
+    except (LookupError, RegistryError):
+        return to
+
+
 def lock_of(tree: set[str], path: str) -> str | None:
     names, folder = LOCK_NAMES.get(posixpath.basename(path), ()), posixpath.dirname(path)
     while True:
@@ -528,18 +541,11 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
                 bump.new, bump.moves = newest([to, *mates.values()]), labelled(pos)
                 if block := siblings_block(registry, pos.covered, pos.old, bump.new):
                     bump.leftover, bump.detail = "bump: shared-property", (block,)
-            elif registry:  # the target must be published; else the lowest published version that is safe for every record
-                kind = REGISTRY[eco]
-                try:
-                    if to not in registry.versions(kind, name):
-                        safe = [v for v in registry.fix_versions(kind, name, to, old_head or to) if all(safe_for(v, {"fixed": r.fixed}) for r in groups[key] if r.fixed)
-                                and (eco != "java" or family(v) == family(to))]
-                        if not safe:
-                            leave(ids, "no-fix")
-                            continue
-                        bump.new = safe[0]
-                except (LookupError, RegistryError):  # the registry cannot tell: the target stands
-                    pass
+            elif registry:
+                if (found := published(registry, eco, name, to, old_head or to, groups[key])) is None:
+                    leave(ids, "no-fix")
+                    continue
+                bump.new = found
             if not valid(bump.new):
                 leave(ids, "version-unparsable")
                 continue
@@ -551,13 +557,19 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
             leave(ids, why(bump), "; ".join(map(str, bump.detail)) if not bump.code else "")
     for key, to in later.items():
         ids, found = sorted({r.id for r in groups[key]}), locked(g, "HEAD", tree, key)
+        if not found:
+            continue  # a direct bump dropped the package: the closure by versions decides (RD16)
         if (old := lowest_of(v for vs in found.values() for v in vs)) and compare(old, to) >= 0:
             continue  # the picks took it
         name = next(e.name for p in found for e in parse(p, g.show("HEAD", p)).entries if norm(e.name) == key)
         bump = Bump(name, "npm" if matches(next(iter(found)), LOCKFILES[:2]) else "python", old or "unknown", to, ids, transitive=True)
         if held and (key in held or "*" in held):
             bump.code, bump.detail = "hold: new-id", held.get(key) or held.get("*") or ()
+        elif (chosen := published(registry, bump.eco, name, to, old or to, groups[key]) if registry else to) is None:
+            leave(ids, "no-fix")
+            continue
         else:
+            bump.new = chosen
             transitive(g, bump, groups[key], found, locks, show, poms, sources, age)
         if bump.new_sha or bump.code or bump.leftover:
             out.bumps.append(bump)
@@ -644,15 +656,28 @@ def land(g: Git, bump: Bump, prev: str, locks: Locks | None, lockfiles: list[str
     bump.new_sha = sha
 
 
+def changed(before: str, after: str, lock: str, key: str) -> tuple[list[str], list[str]]:
+    """The versions of ``key`` in the entries ``after`` the update lacks in ``before`` (removed) and the other way round (added): what the commit moved."""
+    old, new = ({e.key for e in parse(lock, text).entries if e.version and norm(e.name) == key} for text in (before, after))
+    return [k[1] for k in old - new], [k[1] for k in new - old]
+
+
+def blame(lock: str, text: str, name: str, bad: list[str], to: str) -> str:
+    """``<parent>@<version> requires <range>`` of the parent that holds an unsafe entry, the one whose range excludes ``to`` first; else the entry."""
+    rows = [r for r in requirers(lock, text, name) if r[3] in (*bad, "")]
+    parent = next((r for r in rows if not any(admits(v, to) for v, _ in r[2])), rows[0] if rows else None)
+    return f"{parent[0]}@{parent[1]} requires {' | '.join(v + (f' ; {m}' if m else '') for v, m in parent[2])}" if parent else f"{name}@{bad[0]}"
+
+
 def transitive(g: Git, bump: Bump, recs: list[Record], found: dict[str, list[str]], locks: Locks | None, show, poms: Poms, sources, age) -> None:
     """The lock-only bump of a package no manifest declares (6): in each lockfile that holds it, the targeted update of that package alone (the
-    parents' ranges stay, nothing is written to a manifest). The lockfile stands when no entry is still affected, none left its major and the
-    affected ones are safe, else it is put back and its parent is named; with no lockfile standing the ids are ``parent-range``. A tool error is
-    ``skip: lock``, except uv's "requirements are unsatisfiable" (the end of its ``No solution found`` text, the part ``brief`` keeps): the ranges of the parents exclude the target, ``parent-range`` with that text."""
-    prev, key, why, took = g("rev-parse", "HEAD"), norm(bump.pkg), [], {}
+    parents' ranges stay, nothing else is written). The lockfile stands when no entry is still affected, none left its major and the affected ones
+    are safe, else it is put back and its parent is named; with no lockfile standing the ids are ``parent-range``. A tool error is ``skip: lock``,
+    except uv's unsatisfiable resolution (the ranges of the parents exclude the target): ``parent-range`` with its text. ``old``/``new`` are the
+    lowest versions the commit removed and added (``verify.check_lock_only`` derives the same)."""
+    prev, key, why, took, to = g("rev-parse", "HEAD"), norm(bump.pkg), [], {}, bump.new
     if not locks:
         return
-
     installed = {v for r in recs for v in r.installed}
 
     def unsafe(version: str, olds: list[str]) -> bool:
@@ -665,25 +690,28 @@ def transitive(g: Git, bump: Bump, recs: list[Record], found: dict[str, list[str
             return True
 
     for lock, olds in found.items():
-        reason = locks.update(g.path, lock, bump.pkg, bump.new, show, transitive=True)
-        if reason and "unsatisfiable" not in reason:
+        reason = locks.update(g.path, lock, bump.pkg, to, show, transitive=True)
+        if reason and not reason.startswith(UNSATISFIABLE):
             return reset(g, bump, prev, "skip: lock", (lock, reason))
         if reason:
             why.append(reason)
             continue
+        if stray := [p for p in g.lines("diff", "--name-only") if p not in found]:
+            return reset(g, bump, prev, "skip: lock", (stray[0], "the update wrote a file other than a lockfile"))
         text = (g.path / lock).read_text("utf-8")
         try:
             news = [e.version for e in parse(lock, text).entries if e.version and norm(e.name) == key]
+            removed, added = changed(g.show("HEAD", lock), text, lock, key)
         except LockError as error:
             return reset(g, bump, prev, "skip: lock", (lock, str(error)))
         if bad := [v for v in news if unsafe(v, olds)]:
-            blame = next((f"{p}@{pv} requires {rng}" for p, pv, rng, at in requirers(lock, text, bump.pkg) if at in (*bad, "")), f"{bump.pkg}@{bad[0]}")
-            why.append(blame)
-            g("checkout", "-q", "HEAD", "--", lock)
-        elif g.raw("diff", "--quiet", "--", lock, check=False).returncode:
-            took[lock] = (olds, news)
+            why.append(blame(lock, text, bump.pkg, bad, to))
+        elif removed and added:
+            took[lock] = (removed, added)
+            continue
+        g("checkout", "-q", "HEAD", "--", lock)
     if not took:
         bump.leftover, bump.detail = ("parent-range", (why[0],)) if why else ("", ())
         return
-    bump.old, bump.new = (lowest_of(v for olds, _ in took.values() for v in olds), lowest_of(v for _, news in took.values() for v in news))
+    bump.old, bump.new = (lowest_of(v for old, _ in took.values() for v in old), lowest_of(v for _, new in took.values() for v in new))
     land(g, bump, prev, locks, list(took), show, poms, sources, age)

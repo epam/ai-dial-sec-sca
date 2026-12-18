@@ -162,72 +162,67 @@ def test_an_unsolvable_mixed_pick_has_no_lock_only_pick_to_revert_and_demotes(gi
 
 # ---------------------------------------------------------------- transitive packages: the lock-only update of the real tools
 
-TRANSITIVE = {  # the package, a fix its parents' ranges admit, and one they exclude (micromatch 4.0.2 needs picomatch ^2.0.5, requests 2.25.0 urllib3 <1.27)
-    "npm": ("picomatch", "2.3.1", "2.99.0"), "poetry": ("urllib3", "1.26.18", "1.27.0"), "uv": ("urllib3", "1.26.18", "1.27.0")}
+TRANSITIVE = {  # per tool: the transitive package, the version the lock holds, a fix its parents' ranges admit, and a published one they exclude
+    "npm": ("picomatch", "2.0.5", "2.3.1", "2.99.0"), "poetry": ("botocore", "1.29.0", "1.29.165", "1.30.0"), "uv": ("botocore", "1.29.0", "1.29.165", "1.30.0")}
+# micromatch 4.0.2 needs picomatch ^2.0.5; boto3 1.26.0 needs botocore >=1.29.0,<1.30.0; debug 2.6.9 needs ms exactly 2.0.0 (fix 2.1.3 is published)
 
 
-def transitive_project(case, work):
-    """``(manifest text, lock text, locked version)``: a lock that holds the transitive package at an old version its parent still admits
-    (the package is declared to get it locked, then no longer declared, the lock kept)."""
-    pkg = TRANSITIVE[case.name][0]
-    old = "2.0.5" if case.name == "npm" else "1.26.5"
-    pin = {"npm": "micromatch@4.0.2", "poetry": "requests==2.25.0", "uv": "requests==2.25.0"}[case.name]
+def tool_run(case, work, *cmd):
+    done = subprocess.run([shutil.which(cmd[0], path=case.env["PATH"]), *cmd[1:]], cwd=work, env=case.env, capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stdout + done.stderr
 
-    def run(*cmd):
-        done = subprocess.run([shutil.which(cmd[0], path=case.env["PATH"]), *cmd[1:]], cwd=work, env=case.env, capture_output=True, text=True, check=False)
-        assert done.returncode == 0, done.stdout + done.stderr
 
+def transitive_project(case, work, pinned):
+    """``(manifest text, lock text, package, locked version, fix)``. ``pinned`` (npm only): ``debug`` 2.6.9, which pins ``ms`` 2.0.0 exactly. Else a lock that
+    holds the transitive package at an old version its parent still admits (declared to get it locked, then no longer declared, the lock kept)."""
+    pkg, old, ok, excluded = TRANSITIVE[case.name]
+    npm_flags = ["--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"]
+    if case.name == "npm" and pinned:
+        (work / "package.json").write_text(json.dumps({"name": "app", "version": "1.0.0", "engines": {"npm": f"{case.major}.x"}, "dependencies": {"debug": "2.6.9"}}), "utf-8")
+        tool_run(case, work, "npm", "install", *npm_flags)
+        return (work / "package.json").read_text("utf-8"), (work / "package-lock.json").read_text("utf-8"), "ms", "2.0.0", "2.1.3"
     if case.name == "npm":
         (work / "package.json").write_text(json.dumps({"name": "app", "version": "1.0.0", "engines": {"npm": f"{case.major}.x"}, "dependencies": {"micromatch": "4.0.2"}}), "utf-8")
-        run("npm", "install", f"{pkg}@{old}", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact")
+        tool_run(case, work, "npm", "install", f"{pkg}@{old}", *npm_flags, "--save-exact")
         for name in ("package.json", "package-lock.json"):  # no longer declared: the lock keeps it as a transitive entry
             data = json.loads((work / name).read_text("utf-8"))
             del (data["dependencies"] if name == "package.json" else data["packages"][""]["dependencies"])[pkg]
             (work / name).write_text(json.dumps(data, indent=2) + "\n", "utf-8")
-        run("npm", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund")
-        assert old in (work / "package-lock.json").read_text("utf-8")
-        return (work / "package.json").read_text("utf-8"), (work / "package-lock.json").read_text("utf-8"), old
+        tool_run(case, work, "npm", "install", *npm_flags)
+        assert f'"version": "{old}"' in (work / "package-lock.json").read_text("utf-8")
+        return (work / "package.json").read_text("utf-8"), (work / "package-lock.json").read_text("utf-8"), pkg, old, ok
     base = PYPROJECT if case.name == "poetry" else UV_PYPROJECT
-    both = base.replace('six = "{six}"', f'requests = "2.25.0"\n{pkg} = "{old}"').replace('"six{six}"', f'"{pin}", "{pkg}=={old}"')
-    (work / "pyproject.toml").write_text(both, "utf-8")
-    keep = ["lock", "--no-update"] if case.name == "poetry" and case.major < 2 else ["lock"]
-    run(case.name, "lock")
-    only = base.replace('six = "{six}"', 'requests = "2.25.0"').replace('"six{six}"', f'"{pin}"')
+    (work / "pyproject.toml").write_text(base.replace('six = "{six}"', f'boto3 = "1.26.0"\n{pkg} = "{old}"').replace('"six{six}"', f'"boto3==1.26.0", "{pkg}=={old}"'), "utf-8")
+    tool_run(case, work, case.name, "lock")
+    only = base.replace('six = "{six}"', 'boto3 = "1.26.0"').replace('"six{six}"', '"boto3==1.26.0"')
     (work / "pyproject.toml").write_text(only, "utf-8")
-    run(case.name, *keep)
+    tool_run(case, work, case.name, *(["lock", "--no-update"] if case.name == "poetry" and case.major < 2 else ["lock"]))
     assert f'name = "{pkg}"\nversion = "{old}"' in (work / case.lock).read_text("utf-8")
-    return only, (work / case.lock).read_text("utf-8"), old
+    return only, (work / case.lock).read_text("utf-8"), pkg, old, ok
 
 
 @pytest.mark.parametrize("fix", ["ok", "excluded"])
 def test_a_transitive_package_moves_by_the_real_tool_within_its_parents_ranges_or_is_parent_range(git_repo, tmp_path, case, fix):
     from test_bumps import bump, rec
 
-    pkg, ok, excluded = TRANSITIVE[case.name]
     work = tmp_path / "work"
     work.mkdir()
-    manifest, lock, old = transitive_project(case, work)
-    line = Line(git_repo, {case.manifest_name: manifest, case.lock: lock})
+    manifest, lock, pkg, old, ok = transitive_project(case, work, pinned=fix == "excluded")
+    excluded = ok if case.name == "npm" else TRANSITIVE[case.name][3]  # npm: the pinned project's own published fix
     fixed = ok if fix == "ok" else excluded
-    record = rec("CVE-1", pkg, fixed, (old,), upgrades=((old, fixed, None),))
-    stack, g, out = bump(line, [record], locks=case.locks())
+    stack, g, out = bump(Line(git_repo, {case.manifest_name: manifest, case.lock: lock}), [rec("CVE-1", pkg, fixed, (old,), upgrades=((old, fixed, None),))], locks=case.locks())
     (made,) = out.bumps
     assert made.transitive and g("status", "--porcelain") == ""
-    if fix == "excluded":  # the parents' ranges exclude the fix: the lock is put back, the parent is named (uv: the resolution has no solution)
+    if fix == "excluded":  # the parents' ranges exclude a published fix: the lock is put back and the parent is named (uv: the text of its resolution error)
         assert (made.new_sha, made.leftover, out.leftovers) == (None, "parent-range", {"CVE-1": "parent-range"}) and g("rev-parse", "HEAD") == stack.head
-        assert pkg in out.details["CVE-1"] or case.name != "uv"
-        if case.name != "uv":
-            assert out.details["CVE-1"].startswith(f"{'micromatch@4.0.2' if case.name == 'npm' else 'requests@2.25.0'} requires ")
+        expected = {"npm": "debug@2.6.9 requires 2.0.0", "poetry": "boto3@1.26.0 requires >=1.29.0,<1.30.0"}.get(case.name)
+        assert out.details["CVE-1"] == expected if expected else out.details["CVE-1"].startswith("unsatisfiable") and pkg in out.details["CVE-1"]
         return
-    assert made.new_sha and out.leftovers == {} and made.old == old
-    assert g("diff", "--name-only", f"{stack.head}..HEAD") == case.lock and shown_text(g, case.manifest_name) == manifest  # the manifest is not written
+    assert made.new_sha and out.leftovers == {} and (made.old, made.transitive) == (old, True)
+    assert g("diff", "--name-only", f"{stack.head}..HEAD") == case.lock and g.show("HEAD", case.manifest_name).replace("\r\n", "\n") == manifest  # the manifest is not written
     versions = [e.version for e in parse(case.lock, g.show("HEAD", case.lock)).entries if e.name == pkg]
     assert versions and all(compare(v, ok) >= 0 and major(v) == major(old) for v in versions) and made.new == min(versions, key=lambda v: tuple(map(int, v.split("."))))
     if case.name == "npm":
         assert pkg not in json.loads(g.show("HEAD", case.lock))["packages"][""].get("dependencies", {})
     if case.name == "uv":
         assert versions == [ok]  # uv takes exactly the target
-
-
-def shown_text(g, path):
-    return g.show("HEAD", path).replace("\r\n", "\n")

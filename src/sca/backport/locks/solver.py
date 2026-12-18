@@ -23,6 +23,7 @@ from .parse import NPM, POETRY, UV, LockError, parse
 Runner = Callable[[list[str], Path, dict[str, str]], tuple[int, str]]
 Reader = Callable[[str], str]  # path in the Base tree -> its text ("" when absent)
 TAIL = 1500
+UNSATISFIABLE = "unsatisfiable"  # the start of the reason of a transitive uv update whose resolution has no solution (``brief`` would cut the proof)
 NEWEST = "newest"  # npm major of lockfileVersion 3: the installed one, when it is 9 or later
 NPM_FLAGS = ["--ignore-scripts", "--no-audit", "--no-fund"]
 SKIP_COPY = (".git", "node_modules", ".venv")
@@ -372,7 +373,7 @@ class Locks:
             cmd = self.commands(fmt, wanted)[0]
             code, out = self.go(cmd, cwd)
         if code:
-            return f"{' '.join(cmd)}: {brief(out)}"
+            return f"{UNSATISFIABLE + ': ' if transitive and fmt == UV and 'unsatisfiable' in out else ''}{' '.join(cmd)}: {brief(out)}"
         if transitive:
             return None
         try:

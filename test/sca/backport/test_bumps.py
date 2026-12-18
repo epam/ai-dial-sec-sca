@@ -529,10 +529,13 @@ def entry(version, **requires):
     return {"version": version, "resolved": f"https://registry.npmjs.org/x-{version}.tgz", "integrity": f"sha512-{version}", **({"dependencies": requires} if requires else {})}
 
 
-def tree_lock(lib="1.0.0", nested=None, other="1.0.0", parent_range="^1.0.0", parent="1.0.0"):
+def tree_lock(lib="1.0.0", nested=None, other="1.0.0", parent_range="^1.0.0", parent="1.0.0", extra=None):
     """npm lock of ``app`` -> ``parent`` -> ``lib``; ``nested``: a second ``lib`` instance under ``holder``, which requires exactly that version."""
     packages = {"": {"name": "app", "dependencies": {"parent": "^1.0.0"}}, "node_modules/parent": entry(parent, lib=parent_range), "node_modules/lib": entry(lib),
-                "node_modules/other": entry(other)}
+                "node_modules/other": entry(other), **(extra or {})}
+    if lib is None:  # the parent no longer depends on the package
+        packages["node_modules/parent"] = entry(parent)
+        del packages["node_modules/lib"]
     if nested:
         packages.update({"node_modules/parent/node_modules/holder": entry("1.0.0", lib=nested), "node_modules/parent/node_modules/holder/node_modules/lib": entry(nested)})
     return json.dumps({"name": "app", "lockfileVersion": 3, "packages": packages}, indent=2) + "\n"
@@ -674,3 +677,93 @@ def test_a_transitive_commit_that_also_edits_a_manifest_is_refused(git_repo):
     p = PublishGit(git_repo.path)
     with pytest.raises(verify.Refusal):
         verify.check_bump(p, verify.read(p, stack.base, g("rev-parse", "HEAD")))
+
+
+def test_a_parent_bump_that_dropped_the_package_leaves_nothing_to_update(git_repo):
+    manifest_text = '{"name": "app", "engines": {"npm": "10.x"}, "dependencies": {"parent": "~1.0.0"}}\n'
+    r = Runner({"npm": "10.9.2"}, {"npm install parent@": lambda cwd: write(cwd, lib=None, parent="1.0.5")})
+    _, _, out = bump(Line(git_repo, {"package.json": manifest_text, LOCK: tree_lock()}), [rec("CVE-1", "lib"), rec("CVE-2", "parent", "1.0.5")], locks=Locks(r, env={}))
+    assert [b.pkg for b in out.bumps] == ["parent"] and out.leftovers == {} and not any(c.startswith("npm update") for c in r.commands())
+
+
+def test_from_and_to_are_the_entries_the_commit_moved_and_verify_derives_the_same(git_repo):
+    from sca.backport import verify
+    from sca.backport.publish import PublishGit
+
+    r = lib_runner(tree_lock("1.0.0", nested="2.1.3"))  # an unaffected hoisted 1.0.0 stays; the affected nested 2.1.0 moves
+    stack, g, out = bump(transitive_line(git_repo, nested="2.1.0"), [rec("CVE-1", "lib", "2.1.3", ("2.1.0",))], locks=Locks(r, env={}))
+    (made,) = out.bumps
+    assert (made.old, made.new, bool(made.new_sha)) == ("2.1.0", "2.1.3", True) and "from 2.1.0 to 2.1.3" in g("log", "-1", "--format=%B", made.new_sha)
+    p = PublishGit(git_repo.path)
+    commits = verify.read(p, stack.base, g("rev-parse", "HEAD"))
+    verify.check_bump(p, commits)
+    verify.check_messages(p, {"lanes": {"deps": {"bumps": [{"package": "lib", "from": made.old, "to": made.new, "closes": made.ids, "commit": made.new_sha}]}}}, commits)
+
+
+def test_an_unaffected_entry_that_moves_too_is_part_of_from_and_to(git_repo):
+    from sca.backport import verify
+    from sca.backport.publish import PublishGit
+
+    r = lib_runner(tree_lock("1.0.1", nested="2.1.3"))
+    stack, g, out = bump(transitive_line(git_repo, nested="2.1.0"), [rec("CVE-1", "lib", "2.1.3", ("2.1.0",))], locks=Locks(r, env={}))
+    (made,) = out.bumps
+    assert (made.old, made.new) == ("1.0.0", "1.0.1")
+    p = PublishGit(git_repo.path)
+    verify.check_bump(p, verify.read(p, stack.base, g("rev-parse", "HEAD")))
+
+
+def test_the_new_id_rule_blames_the_transitive_bump_for_every_entry_it_added_or_changed(git_repo):
+    sub = {"node_modules/sub": entry("3.0.0")}  # a sub-dependency the new version pulls in
+    r = lib_runner(tree_lock("1.2.0", nested="1.2.0", extra=sub))
+    stack, g, out = bump(transitive_line(git_repo, nested="1.0.0"), [rec("CVE-1", "lib")], locks=Locks(r, env={}))
+    assert {("lib", "1.2.0"), ("sub", "3.0.0")} <= hygiene.commit_packages(g, out.bumps[0].new_sha, Poms(FakeRegistry(NOW)))
+
+
+def test_a_target_that_is_not_published_is_the_lowest_published_safe_version_or_no_fix(git_repo):
+    fake = FakeRegistry(NOW)
+    fake.available = {("npm", "lib"): ["1.0.0", "1.1.0", "1.2.0"]}
+    r = lib_runner(tree_lock("1.2.0"))
+    _, _, out = bump(transitive_line(git_repo), [rec("CVE-1", "lib", "1.0.5")], fake, locks=Locks(r, env={}))
+    assert out.bumps[0].new_sha and r.commands()[0].startswith("npm update lib")  # 1.0.5 is unpublished: 1.1.0 is the target, npm moves within ranges
+
+
+def test_a_transitive_target_with_no_published_safe_version_is_no_fix(git_repo):
+    fake = FakeRegistry(NOW)
+    fake.available = {("npm", "lib"): ["1.0.0"]}
+    r = lib_runner(tree_lock("1.2.0"))
+    _, _, out = bump(transitive_line(git_repo), [rec("CVE-1", "lib", "1.5.0")], fake, locks=Locks(r, env={}))
+    assert out.bumps == [] and out.leftovers == {"CVE-1": "no-fix"} and r.commands() == []
+
+
+def test_a_transitive_update_that_writes_a_manifest_is_skip_lock(git_repo):
+    def touches(cwd):
+        write(cwd, lib="1.2.0")
+        (cwd / "package.json").write_text(parent_manifest().replace("^1.0.0", "^1.0.1"), "utf-8")
+
+    r = Runner({"npm": "10.9.2"}, {"npm update lib": touches})
+    stack, g, out = bump(transitive_line(git_repo), [rec("CVE-1", "lib")], locks=Locks(r, env={}))
+    assert (out.bumps[0].code, out.bumps[0].detail[0]) == ("skip: lock", "package.json") and g("rev-parse", "HEAD") == stack.head and g("status", "--porcelain") == ""
+
+
+def test_a_lock_in_a_subdirectory_is_updated_where_it_lives(git_repo):
+    line = Line(git_repo, {"svc/package.json": parent_manifest(), f"svc/{LOCK}": tree_lock(), "src/a.js": "a\n"})
+    r = lib_runner(tree_lock("1.2.0"))
+    _, g, out = bump(line, [rec("CVE-1", "lib")], locks=Locks(r, env={}))
+    assert out.bumps[0].new_sha and g("diff", "--name-only", "HEAD~1", "HEAD") == f"svc/{LOCK}" and any(cwd.name == "svc" for _, cwd, _ in r.calls)
+
+
+def test_a_workspaces_root_lock_with_package_entries_takes_the_update(git_repo):
+    def workspace_lock(lib):
+        packages = json.loads(tree_lock(lib))["packages"]
+        packages[""] = {"name": "app", "workspaces": ["packages/*"]}
+        packages["packages/app"] = {"name": "app-a", "version": "1.0.0", "dependencies": {"parent": "^1.0.0"}}
+        packages["node_modules/app-a"] = {"resolved": "packages/app", "link": True}
+        return json.dumps({"name": "app", "lockfileVersion": 3, "packages": packages}, indent=2) + "\n"
+
+    def update(cwd):
+        (cwd / LOCK).write_text(workspace_lock("1.2.0"), "utf-8")
+
+    files = {"package.json": json.dumps({"name": "app", "engines": {"npm": "10.x"}, "workspaces": ["packages/*"]}), "packages/app/package.json": '{"name": "app-a", "dependencies": {"parent": "^1.0.0"}}',
+             LOCK: workspace_lock("1.0.0")}
+    _, g, out = bump(Line(git_repo, files), [rec("CVE-1", "lib")], locks=Locks(Runner({"npm": "10.9.2"}, {"npm update lib": update}), env={}))
+    assert out.bumps[0].new_sha and out.leftovers == {} and g("diff", "--name-only", "HEAD~1", "HEAD") == LOCK

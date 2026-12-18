@@ -176,21 +176,24 @@ def parse(path: str, text: str) -> Lock:
     raise LockError(f"{path}: no parser (unsupported lockfile)")
 
 
-def requirers(path: str, text: str, name: str) -> list[tuple[str, str, str, str]]:
-    """``(parent, parent version, range, version of ``name`` it resolves to)`` for what requires ``name`` in an npm or Poetry lockfile (the
-    version is empty in Poetry, which has one per name); uv.lock keeps no ranges and gives nothing."""
+def requirers(path: str, text: str, name: str) -> list[tuple[str, str, list[tuple[str, str]], str]]:
+    """``(parent, parent version, [(range, marker)], version of ``name`` it resolves to)`` for what requires ``name`` in an npm (peer ranges
+    included) or Poetry lockfile (the version is empty in Poetry, which has one per name); uv.lock keeps no ranges and gives nothing."""
     out = []
     if matches(path, NPM_LOCKS):
         packages = json.loads(text)["packages"]
         for at, v in packages.items():
-            if rng := {**v.get("optionalDependencies", {}), **v.get("dependencies", {})}.get(name):
+            if rng := {**v.get("peerDependencies", {}), **v.get("optionalDependencies", {}), **v.get("dependencies", {})}.get(name):
                 here = at
                 while (found := f"{here}/node_modules/{name}".lstrip("/")) not in packages and here:  # the nearest node_modules up the tree
                     here = here.rpartition("/node_modules/")[0] if "/node_modules/" in here else ""
-                out.append((v.get("name") or at.rsplit("node_modules/", 1)[-1], v.get("version", ""), rng, packages.get(found, {}).get("version", "")))
+                out.append((v.get("name") or at.rsplit("node_modules/", 1)[-1], v.get("version", ""), [(rng, "")], packages.get(found, {}).get("version", "")))
     elif matches(path, ("poetry.lock",)):
         for p in tomllib.loads(text).get("package", []):
-            out += [(p["name"], p["version"], r.get("version", "*") if isinstance(r, dict) else str(r), "") for n, r in (p.get("dependencies") or {}).items() if norm(n) == norm(name)]
+            for n, r in (p.get("dependencies") or {}).items():
+                if norm(n) == norm(name):  # a string, a table (version, markers) or a list of tables
+                    specs = [(x.get("version", "*"), x.get("markers", "")) if isinstance(x, dict) else (str(x), "") for x in (r if isinstance(r, list) else [r])]
+                    out.append((p["name"], p["version"], specs, ""))
     return out
 
 

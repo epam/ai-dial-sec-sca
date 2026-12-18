@@ -386,16 +386,19 @@ def check_bump(g: Git, commits: Sequence[Commit]) -> None:
 
 def check_lock_only(g: Git, c: Commit, key: str, old: str, to: str) -> None:
     """A bump of a package no manifest declares (``bumps.transitive``): only lockfiles that held the package change, and ``from``/``to`` are the
-    lowest versions of it in those lockfiles before and after the commit."""
+    lowest versions of it the commit removed from and added to those lockfiles (``bumps.changed``)."""
     rev = c.parents[0]
     tree = set(g.raw("ls-tree", "-r", "-z", "--name-only", rev).stdout.decode("utf-8", "surrogateescape").split("\0")) - {""}
     paths = [e.path for e in c.entries]
     if bumps.declarations(g, tree, key, rev) or bumps.java_version(majors.jvm_files(g, rev), key) is not None:
         raise Refusal("bump", f"{c.sha}: {key} is declared by a manifest, the lock-only layout is for packages none declares")
-    before, after = bumps.locked(g, rev, paths, key), bumps.locked(g, c.sha, paths, key)
-    lowest = lambda found: bumps.lowest_of(v for versions in found.values() for v in versions)
-    if set(before) != set(paths) or (lowest(before), lowest(after)) != (old, to):
-        raise Refusal("bump", f"{c.sha}: the commit does not change only lockfiles that hold {key}, from {old} to {to}")
+    try:
+        moved = [bumps.changed(g.show(rev, path), g.show(c.sha, path), path, key) for path in paths]
+    except bumps.LockError:
+        moved = [([], [])]
+    lowest = lambda found: bumps.lowest_of(v for versions in found for v in versions)
+    if not all(r and a for r, a in moved) or (lowest(r for r, _ in moved), lowest(a for _, a in moved)) != (old, to):
+        raise Refusal("bump", f"{c.sha}: the commit does not change only lockfiles that held {key}, from {old} to {to}")
 
 
 def patch_tag(old: str, new: str) -> bool:
