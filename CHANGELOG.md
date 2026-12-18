@@ -2,9 +2,20 @@
 
 ## Unreleased
 
+## v0.13.0
+
+### Added
+
+- Security backport: `sca backport` (`evaluate`, `run`, `publish`, `summary`) and the actions `sca_backport` (read side) and `sca_backport_publish` (write side, as a GitHub App). Per release line of the policy window (`.github/sca-backport.toml`) it keeps up to two draft pull requests: dependencies (picks of development commits, in-major bumps incl. Gradle shared properties, catalog keys and build-script literals, targeted transitive lock updates for npm, Poetry and uv) and image (base image digest bump). An id counts as closed only when the resolved versions of the line no longer have it; the PR marker lists the closed and expected ids. The repository CI builds and gates the PR; the backport records the CI state and does not react to it. See Security backport in the README.
+- Schemas `backport.schema.json`, `backport-publish.schema.json`, `backport-marker.schema.json`.
+
+### Changed
+
+- The `generate_gradle_lockfiles` action runs its steps from `src/sca/gradle/generate_lockfiles.sh` (shared with the backport); same behaviour.
+
 ### Removed
 
-- The old fixer: the actions `sca_fix_plan` and `sca_fix_apply`, the `sca.plan` and `sca.fix` packages and the `sca plan` command. A security backport action replaces them. Released tags keep them. `sca_rules` stays (the scan and the report use it).
+- The old fixer: the actions `sca_fix_plan` and `sca_fix_apply`, the `sca.plan` and `sca.fix` packages and the `sca plan` command. The security backport replaces them. Released tags keep them. `sca_rules` stays (the scan and the report use it).
 
 ## v0.12.0
 
