@@ -595,3 +595,10 @@ def test_a_step_that_leaves_one_of_several_unsafe_versions_is_not_credited(git_r
 
 def test_a_maven_package_is_not_credited_by_versions_the_caller_falls_back(git_repo):
     assert credited(git_repo, {"build.gradle": "plugins {}\n"}, [{"build.gradle": "plugins { }\n"}], pkg="io.netty:netty-codec") == {}
+
+
+def test_an_id_with_no_record_to_judge_is_not_credited_to_the_first_step(git_repo):
+    git_repo.commit("base", {"package-lock.json": npm_lock(lodash="4.17.15")})
+    b = git_repo.git("rev-parse", "HEAD")
+    git_repo.commit("step", {"other": "x\n"})
+    assert resolve.credit(Git(git_repo.path), [], ["CVE-9"], b, [("s0:full", git_repo.git("rev-parse", "HEAD"))]) == {}

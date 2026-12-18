@@ -336,7 +336,7 @@ def credit(g: Git, records: Collection[Record], closed: Collection[str], base_sh
     out = {}
     for vid in closed:
         recs = [r for r in records if r.id == vid and r.cls == "lang" and r.in_source and r.fixable and r.fixed]
-        for stack_id, tree in trees:
+        for stack_id, tree in trees if recs else ():  # no record to judge: no credit by versions
             try:
                 if all(_safe_at(r, base, tree) for r in recs):
                     out[vid] = (stack_id,)
