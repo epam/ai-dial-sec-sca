@@ -332,7 +332,6 @@ def run(g: Git, rev: str, images: Mapping[str, str], records: Collection[Record]
     ``files``: image -> its Dockerfile where the tree names it (an own scan), else the Dockerfile is discovered."""
     lane, released = Lane(), released or {}
     pending: list[tuple[str, str, list[str]]] = []  # (Dockerfile, new text, stack): committed once the prediction is known
-    ran = False  # a scan of a new base succeeded
     paths = tree(g, rev)
     known = [r for r in records if r.fixable and (r.cls == "os" or not r.in_source)]
     groups: dict[str, list[str]] = {}
@@ -389,11 +388,10 @@ def run(g: Git, rev: str, images: Mapping[str, str], records: Collection[Record]
                 raise RegistryError(f"not a valid image reference: {new[:80]!r}")
             try:
                 scanned = scan(new, ship.platform)
-                ran = True
             except (RegistryError, OSError, ValueError):
                 scanned = None
         if scanned is None:
-            lane.predicted = False
+            lane.predicted &= not (ids or own_scan)  # nothing to predict for an image without ids
             lane.reasons.update(dict.fromkeys(ids, "image: not-predicted"))
             continue
         for i in ids:
@@ -401,11 +399,11 @@ def run(g: Git, rev: str, images: Mapping[str, str], records: Collection[Record]
                 lane.reasons[i] = "image-unfixed"
             else:
                 lane.expected[i] = (moved,)
-    if not (ran and lane.predicted and not lane.expected):  # else a digest refresh that closes no id is maintenance: no commit, the ids stay ``image-unfixed``
+    lane.predicted = lane.predicted and not (own_scan and bool(pending))
+    if not lane.predicted or lane.expected:  # else the prediction is complete and closes no id: a digest refresh is maintenance, no commit, the ids stay ``image-unfixed``
         for path, text, stack in pending:
             (g.path / path).write_bytes(text.encode("utf-8", "surrogateescape"))
             g("add", "--", path)
             g("commit", "-q", "--author", AUTHOR, "-m", message(path, stack))
             lane.commits.append(Commit(path, stack, g("rev-parse", "HEAD")))
-    lane.predicted = lane.predicted and not (own_scan and bool(lane.commits))
     return lane

@@ -130,7 +130,7 @@ def test_a_digest_pinned_from_gets_the_current_digest_of_the_same_tag_and_a_patc
     r = FakeRegistry(NOW)
     r.tags["docker.io/library/alpine"] = ["3.21.4-alpine", "3.21.5-alpine", "3.22.0-alpine"]
     r.digests["docker.io/library/alpine", "3.21.5-alpine"] = D2
-    lane = image.run(git, base, {"app": D3}, [], r, no_scan)
+    lane = image.run(git, base, {"app": D3}, [os_rec("CVE-1")], r, no_scan)
     assert (git_repo.path / "Dockerfile").read_bytes().decode() == f"FROM alpine:3.21.5-alpine@{D2}\nRUN true\n"
     assert lane.commits[0].stack_ids == [f"Dockerfile@{D2}"]
 
@@ -459,6 +459,18 @@ def test_a_successful_scan_that_predicts_no_id_makes_no_commit_and_the_ids_stay_
     lane = image.run(git, base, {"app": D3}, [os_rec("CVE-1")], _reg(), lambda ref, platform=None: scanned({"CVE-1"}))
     assert lane.commits == [] and lane.expected == {} and lane.reasons == {"CVE-1": "image-unfixed"} and lane.predicted
     assert git_repo.git("rev-parse", "HEAD") == base and git_repo.git("status", "--porcelain") == ""
+
+
+def test_a_digest_move_of_a_builder_stage_only_makes_no_commit(git_repo):
+    git, base = repo(git_repo, {"Dockerfile": f"FROM node:20@{D3} AS build\nFROM scratch\n"})
+    lane = image.run(git, base, {"app": D3}, [os_rec("CVE-1")], _reg(), no_scan)
+    assert lane.commits == [] and lane.expected == {} and git_repo.git("rev-parse", "HEAD") == base
+
+
+def test_a_moved_runtime_base_with_no_fixable_ids_makes_no_commit(git_repo):
+    git, base = repo(git_repo, {"Dockerfile": "FROM node:20\n"})
+    lane = image.run(git, base, {"app": D3}, [], _reg(), no_scan)
+    assert lane.commits == [] and lane.expected == {} and lane.predicted and git_repo.git("rev-parse", "HEAD") == base
 
 
 def test_a_tag_only_from_still_on_the_released_digest_gets_no_edit_and_no_fix(git_repo):
