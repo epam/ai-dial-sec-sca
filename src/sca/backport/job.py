@@ -336,7 +336,7 @@ def build_deps(t: Tools, ev: evaluate.Result, g: Git, records: list, drop: froze
         s = picks.run(g, base_sha, run.dev_sha, poms, records, locks=j.locks, allowed=run.policy.allowed_registries, age=age, held=held, parents=parents, drop=drop)
         b = bumps.run(g, s, records, poms, j.locks, j.registry, run.policy.allowed_registries, age, held)
         names = {p.sha: hygiene.commit_packages(g, p.sha, poms) for p in s.picks if p.new_sha}
-        names |= {norm(x.pkg): bumps.introduced(x) for x in b.bumps if x.new_sha}
+        names |= {norm(x.pkg): hygiene.commit_packages(g, x.new_sha, poms) if x.transitive else bumps.introduced(x) for x in b.bumps if x.new_sha}
         return SimpleNamespace(stack=s, bumps=b, packages=names, head=g("rev-parse", "HEAD"))
 
     made, _ = hygiene.new_ids(attempt, lambda built: predict.carriers(t.scanner.scan(g, built.head)), out.base_ids)

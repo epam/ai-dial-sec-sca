@@ -23,6 +23,7 @@ from .parse import NPM, POETRY, UV, LockError, parse
 Runner = Callable[[list[str], Path, dict[str, str]], tuple[int, str]]
 Reader = Callable[[str], str]  # path in the Base tree -> its text ("" when absent)
 TAIL = 1500
+UNSATISFIABLE = "unsatisfiable"  # the start of the reason of a transitive uv update whose resolution has no solution (``brief`` would cut the proof)
 NEWEST = "newest"  # npm major of lockfileVersion 3: the installed one, when it is 9 or later
 NPM_FLAGS = ["--ignore-scripts", "--no-audit", "--no-fund"]
 SKIP_COPY = (".git", "node_modules", ".venv")
@@ -339,9 +340,12 @@ class Locks:
         code, out = self.go(cmd, root / PurePosixPath(lock).parent)
         return None if code == 0 else f"{' '.join(cmd)}: {brief(out)}"
 
-    def update(self, root: Path, lock: str, pkg: str, version: str, read: Reader | None = None, manifest: tuple[str, str] | None = None) -> str | None:
+    def update(self, root: Path, lock: str, pkg: str, version: str, read: Reader | None = None, manifest: tuple[str, str] | None = None,
+               transitive: bool = False) -> str | None:
         """The targeted update of ``pkg`` to ``version`` in ``lock`` in place (5.4 table, column Targeted update; allowed for bumps only,
-        section 6); ``None`` on success, else the reason. ``manifest`` = (path, text) of the manifest the bump rewrote: npm's
+        section 6); ``None`` on success, else the reason. ``transitive`` (``pkg`` has no manifest declaration, 6): ``npm update <pkg>`` and Poetry
+        take the newest version the ranges of the parents admit, uv takes ``version``; no manifest is written and the caller judges what the lock
+        holds. ``manifest`` = (path, text) of the manifest the bump rewrote: npm's
         ``--save-exact`` rewrites it (and, in a workspace, others), so every ``package.json`` npm touched is put back, the edited one with its
         new text, and the lock is regenerated lock-only, which keeps the locked version and the operator of the specifier. The lock must
         then have ``version`` of ``pkg``, else the update failed."""
@@ -355,12 +359,12 @@ class Locks:
             wanted = self.tool(fmt, root, lock, read)
         except (LockError, ToolError, OSError) as error:
             return str(error)
-        cmd = {NPM: ["npm", "install", f"{pkg}@{version}", "--package-lock-only", *NPM_FLAGS, "--save-exact"],
+        cmd = {NPM: ["npm", *(["update", pkg] if transitive else ["install", f"{pkg}@{version}"]), "--package-lock-only", *NPM_FLAGS, *([] if transitive else ["--save-exact"])],
                UV: ["uv", "lock", "--upgrade-package", f"{pkg}=={version}"], POETRY: ["poetry", "update", pkg, "--lock"]}[fmt]
         cwd = root / PurePosixPath(lock).parent
         before = manifests(cwd) if fmt == NPM else {}
         code, out = self.go(cmd, cwd)
-        if code == 0 and fmt == NPM:
+        if code == 0 and fmt == NPM and not transitive:
             for path, text in before.items():
                 if path.read_text("utf-8") != text:
                     path.write_text(text, "utf-8", newline="")
@@ -369,7 +373,9 @@ class Locks:
             cmd = self.commands(fmt, wanted)[0]
             code, out = self.go(cmd, cwd)
         if code:
-            return f"{' '.join(cmd)}: {brief(out)}"
+            return f"{UNSATISFIABLE + ': ' if transitive and fmt == UV and 'unsatisfiable' in out else ''}{' '.join(cmd)}: {brief(out)}"
+        if transitive:
+            return None
         try:
             locked = {e.version for e in parse(lock, (root / lock).read_text("utf-8")).entries if norm(e.name) == norm(pkg)}
         except (LockError, OSError) as error:
