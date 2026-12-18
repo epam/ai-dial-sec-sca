@@ -186,6 +186,14 @@
         "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$(?!\\n)"
       }
     },
+    "ids": {
+      "description": "The ids the PR closes (deps) or expects (image), sorted and kept whole; optional, older v4 markers have none. Readers ignore it.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$(?!\\n)"
+      }
+    },
     "held": {
       "type": "array",
       "items": {
