@@ -201,6 +201,7 @@ TAMPER = [
     ("source", lambda m: m.update(findings_source="elsewhere")),
     ("id in ids", lambda m: m["ids"].append("CVE-1 @user")),
     ("ids type", lambda m: m.update(ids="CVE-1")),
+    ("ids null", lambda m: m.update(ids=None)),
     ("extra key", lambda m: m.update(extra=1)),
     ("old version", lambda m: m.update(v=3)),
     ("level", lambda m: m.update(level="full")),

@@ -89,7 +89,7 @@ def parse_marker(body: str | None) -> Marker | None:
         and isinstance(m.get("findings_source"), str) and SOURCE.fullmatch(m["findings_source"])
         and isinstance(m.get("codes"), list) and len(m["codes"]) <= 200 and all(known_code(c) for c in m["codes"])
         and isinstance(m.get("fixable_ids"), list) and all(isinstance(i, str) and ID.fullmatch(i) for i in m["fixable_ids"])
-        and (m.get("ids") is None or isinstance(m["ids"], list) and all(isinstance(i, str) and ID.fullmatch(i) for i in m["ids"]))
+        and ("ids" not in m or isinstance(m["ids"], list) and all(isinstance(i, str) and ID.fullmatch(i) for i in m["ids"]))
         and isinstance(m.get("leftovers"), list) and len(m["leftovers"]) <= 20
         and all(isinstance(x, dict) and set(x) == {"id", "reason"} and isinstance(x["id"], str) and ID.fullmatch(x["id"]) and x["reason"] in REASONS for x in m["leftovers"])
         and integer(m.get("leftovers_more")) and m["leftovers_more"] >= 0
