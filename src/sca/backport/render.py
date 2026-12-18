@@ -202,15 +202,13 @@ def patch(old: str, doc: Mapping, keep: Marker | None, fields: Sequence[str] = K
 
 
 def row(doc: Mapping) -> list[str]:
-    """One row of the job summary from a ``backport.json``: line, lane, trigger or code, PR and branch action, ids closed and expected, leftovers."""
+    """One row of the job summary from a ``backport.json``: line, lane, triggers, all codes in recorded order, PR and branch action, ids closed and expected, leftovers."""
     lane = doc["lanes"].get("deps") or doc["lanes"].get("image") or {}
-    what = ", ".join(doc["triggers"]) if doc["triggers"] else next((c for c in doc["codes"] if c.startswith(("skip", "line", "pr", "noop", "failed"))), "none")
-    return [doc["line"], doc.get("lane", "-"), what, f"{doc['pr']['action']} / {doc['branch']['action']}",
-            str(len(lane.get("closed", ()))), str(len(lane.get("expected", ()))), str(len(doc["leftovers"])),
-            ", ".join(c for c in doc["codes"] if c.startswith(("line:", "pr:", "dry-run", "failed")))]
+    return [doc["line"], doc.get("lane", "-"), ", ".join(doc["triggers"]) or "-", ", ".join(doc["codes"]) or "-", f"{doc['pr']['action']} / {doc['branch']['action']}",
+            str(len(lane.get("closed", ()))), str(len(lane.get("expected", ()))), str(len(doc["leftovers"]))]
 
 
 def summary(docs: Sequence[Mapping]) -> str:
     """The job summary: one row per line and lane."""
     rows = [row(d) for d in sorted(docs, key=lambda d: (d["repo"], tuple(map(int, d["line"].split("."))), d.get("lane", "")))]
-    return "## Security backport\n\n" + table(["line", "lane", "trigger or code", "PR / branch", "closed", "expected", "leftovers", "line codes"], rows, 10 ** 6) + "\n"
+    return "## Security backport\n\n" + table(["line", "lane", "triggers", "codes", "PR / branch", "closed", "expected", "leftovers"], rows, 10 ** 6) + "\n"

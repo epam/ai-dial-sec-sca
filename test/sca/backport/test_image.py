@@ -454,6 +454,13 @@ def test_a_failed_scan_keeps_the_commit_and_gives_not_predicted_and_so_does_an_o
     assert len(own.commits) == 1 and own.expected == {} and not own.predicted
 
 
+def test_a_successful_scan_that_predicts_no_id_makes_no_commit_and_the_ids_stay_image_unfixed(git_repo):
+    git, base = repo(git_repo, {"Dockerfile": "FROM node:20\n"})
+    lane = image.run(git, base, {"app": D3}, [os_rec("CVE-1")], _reg(), lambda ref, platform=None: scanned({"CVE-1"}))
+    assert lane.commits == [] and lane.expected == {} and lane.reasons == {"CVE-1": "image-unfixed"} and lane.predicted
+    assert git_repo.git("rev-parse", "HEAD") == base and git_repo.git("status", "--porcelain") == ""
+
+
 def test_a_tag_only_from_still_on_the_released_digest_gets_no_edit_and_no_fix(git_repo):
     git, base = repo(git_repo, {"Dockerfile": "FROM node:20\n"})
     lane = image.run(git, base, {"app": D3}, [os_rec("CVE-1")], _reg(), no_scan, released={"docker.io/library/node:20": D1})
