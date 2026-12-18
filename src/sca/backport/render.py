@@ -15,16 +15,18 @@ SECTION = re.compile(r"^## .*$", re.MULTILINE)
 SIBLING = re.compile(r"^- Other PR: .*$", re.MULTILINE)
 WHICH = {"deps": "dependencies", "image": "base images"}
 
-KEEP = ("hash", "base_sha", "fixable_ids", "held")
+KEEP = ("hash", "base_sha", "fixable_ids", "held", "ids")
 
 
 def marker(doc: Mapping, keep: Marker | None = None, fields: Sequence[str] = KEEP) -> str:
     """The marker line of ``doc``. ``keep``: the branch is not rewritten (a human commit, a held lane): the old ``fields`` stay (by
-    default the ``hash``, ``fixable_ids``, ``base_sha`` and ``held``), only ``codes`` and ``leftovers`` are refreshed.
+    default the ``hash``, ``fixable_ids``, ``base_sha``, ``held`` and ``ids``), only ``codes`` and ``leftovers`` are refreshed.
     ``<``, ``>`` and ``&`` are escaped in the JSON so that nothing in it can close the comment or make markup. ValueError when it is too big."""
     items = [{"id": x["id"], "reason": x["reason"]} for x in doc["leftovers"]]
+    lanes = doc["lanes"]
+    ids = sorted({x["id"] for x in lanes["deps"]["closed"]} if "deps" in lanes else {x["id"] for x in lanes["image"]["expected"]})
     m = {"v": 4, "lane": doc["lane"], "hash": doc["need"]["hash"], "base_sha": doc["base"]["sha"], "findings_source": doc["findings_source"],
-         "codes": doc["codes"], "leftovers": items[:KEPT], "leftovers_more": max(0, len(items) - KEPT), "fixable_ids": doc["need"]["fixable_ids"]}
+         "codes": doc["codes"], "leftovers": items[:KEPT], "leftovers_more": max(0, len(items) - KEPT), "fixable_ids": doc["need"]["fixable_ids"], "ids": ids}
     if doc["lane"] == "deps":
         m["held"] = doc["held"]
     if keep:

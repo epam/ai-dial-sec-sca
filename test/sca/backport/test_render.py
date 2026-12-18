@@ -166,6 +166,28 @@ def test_the_marker_json_escapes_angle_brackets_and_ampersands():
     assert "\\u003c" not in line or json.loads(line[len("<!-- sca-backport: "):-4])
 
 
+def test_the_marker_carries_the_sorted_ids_of_the_lane_and_an_old_marker_without_ids_parses():
+    line = render.marker(document())
+    m = json.loads(line.removeprefix("<!-- sca-backport: ").removesuffix(" -->"))
+    assert m["ids"] == ["CVE-2020-1", "GHSA-x"] and parse_marker(line).ids == ["CVE-2020-1", "GHSA-x"]
+    check("backport-marker", m)
+    image_doc = image()
+    assert parse_marker(render.marker(image_doc)).ids == ["CVE-2020-2"]
+    empty = document(lanes={"deps": {**document()["lanes"]["deps"], "closed": []}})
+    assert parse_marker(render.marker(empty)).ids == []
+    del m["ids"]
+    old = parse_marker("<!-- sca-backport: " + json.dumps(m) + " -->")
+    assert old and old.ids == [] and old.hash == "1" * 64
+    check("backport-marker", m)
+
+
+def test_ids_stay_out_of_the_need_and_a_kept_marker_keeps_them():
+    a, b = document(), document(lanes={"deps": {**document()["lanes"]["deps"], "closed": []}})
+    assert a["need"] == b["need"] and a["need"]["hash"] == b["need"]["hash"]
+    old = parse_marker(render.marker(a))
+    assert parse_marker(render.patch(render.body(a), b, old)).ids == ["CVE-2020-1", "GHSA-x"]
+
+
 TAMPER = [
     ("reason", lambda m: m["leftovers"].append({"id": "CVE-1", "reason": "see [x](y)"})),
     ("code", lambda m: m["codes"].append("<img>")),
@@ -177,6 +199,8 @@ TAMPER = [
     ("held date", lambda m: m["held"].append({"sha": "a" * 40, "until": "20261220"})),
     ("held date 2", lambda m: m["held"].append({"sha": "a" * 40, "until": "2026-13-40"})),
     ("source", lambda m: m.update(findings_source="elsewhere")),
+    ("id in ids", lambda m: m["ids"].append("CVE-1 @user")),
+    ("ids type", lambda m: m.update(ids="CVE-1")),
     ("extra key", lambda m: m.update(extra=1)),
     ("old version", lambda m: m.update(v=3)),
     ("level", lambda m: m.update(level="full")),

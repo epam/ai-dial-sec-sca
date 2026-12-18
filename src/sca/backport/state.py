@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
@@ -52,6 +52,7 @@ class Marker:
     leftovers_more: int
     fixable_ids: list[str]
     held: list[dict]  # deps only: {"sha", "until"}, a pick or bump held for min-age and the day it is old enough
+    ids: list[str] = field(default_factory=list)  # the ids the PR closes (deps) or expects (image); optional: older v4 markers have none, readers ignore it
 
 
 def strings(value: Any) -> bool:
@@ -82,19 +83,20 @@ def parse_marker(body: str | None) -> Marker | None:
         return None
     lane = m.get("lane") if isinstance(m, dict) else None
     ok = (
-        lane in LANES and set(m) == {"v", *Marker.__dataclass_fields__} - ({"held"} if lane == "image" else set()) and m.get("v") == 4 and integer(m["v"])
+        lane in LANES and {"v", *Marker.__dataclass_fields__} - {"ids"} - ({"held"} if lane == "image" else set()) <= set(m) <= {"v", *Marker.__dataclass_fields__} - ({"held"} if lane == "image" else set()) and m.get("v") == 4 and integer(m["v"])
         and isinstance(m.get("hash"), str) and HEX64.fullmatch(m["hash"])
         and isinstance(m.get("base_sha"), str) and HEX40.fullmatch(m["base_sha"])
         and isinstance(m.get("findings_source"), str) and SOURCE.fullmatch(m["findings_source"])
         and isinstance(m.get("codes"), list) and len(m["codes"]) <= 200 and all(known_code(c) for c in m["codes"])
         and isinstance(m.get("fixable_ids"), list) and all(isinstance(i, str) and ID.fullmatch(i) for i in m["fixable_ids"])
+        and (m.get("ids") is None or isinstance(m["ids"], list) and all(isinstance(i, str) and ID.fullmatch(i) for i in m["ids"]))
         and isinstance(m.get("leftovers"), list) and len(m["leftovers"]) <= 20
         and all(isinstance(x, dict) and set(x) == {"id", "reason"} and isinstance(x["id"], str) and ID.fullmatch(x["id"]) and x["reason"] in REASONS for x in m["leftovers"])
         and integer(m.get("leftovers_more")) and m["leftovers_more"] >= 0
         and (lane == "image" or isinstance(m.get("held"), list) and len(m["held"]) <= 200
              and all(isinstance(x, dict) and set(x) == {"sha", "until"} and isinstance(x["sha"], str) and HELD.fullmatch(x["sha"]) and iso_date(x["until"]) for x in m["held"]))
     )
-    return Marker(**{k: m.get(k, []) if k == "held" else m.get(k) for k in Marker.__dataclass_fields__}) if ok else None
+    return Marker(**{k: m.get(k, []) if k in ("held", "ids") else m.get(k) for k in Marker.__dataclass_fields__}) if ok else None
 
 
 @dataclass(frozen=True)
