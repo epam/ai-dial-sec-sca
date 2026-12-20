@@ -12,6 +12,7 @@ from sca.backport.guard import Guarded
 from sca.backport.verify import InfraError
 from sca.backport.forge import Conflict, Forge, ForgeWriter, Pr
 from sca.backport.forge.github import GitHubForge, GitHubWriter
+from sca.backport.forge.gitlab import GitLabForge, GitLabWriter
 
 NOW = lambda: None  # noqa: E731 - the pause of a verb
 
@@ -20,7 +21,7 @@ def verbs(proto):
     return {n: tuple(inspect.signature(f).parameters) for n, f in vars(proto).items() if callable(f) and not n.startswith("_")}
 
 
-@pytest.mark.parametrize(("proto", "impls"), [(Forge, (GitHubForge, FakeForge)), (ForgeWriter, (GitHubWriter, FakeForge))])
+@pytest.mark.parametrize(("proto", "impls"), [(Forge, (GitHubForge, GitLabForge, FakeForge)), (ForgeWriter, (GitHubWriter, GitLabWriter, FakeForge))])
 def test_the_adapters_have_the_verbs_of_the_port_with_its_parameters(proto, impls):
     for name, params in verbs(proto).items():
         for impl in impls:
@@ -124,4 +125,4 @@ def test_a_created_pr_is_admitted_and_one_that_did_not_come_out_a_draft_is_refus
 
 def test_the_writer_has_no_verb_to_delete_merge_or_mark_ready():
     f, _ = stand()
-    assert not [n for n in ("delete_branch", "delete_ref", "merge_pr", "merge", "ready", "mark_ready", "reopen_pr", "push") if hasattr(GitHubWriter, n) or hasattr(f, n) or hasattr(Guarded, n)]
+    assert not [n for n in ("delete_branch", "delete_ref", "merge_pr", "merge", "ready", "mark_ready", "reopen_pr", "push") if hasattr(GitHubWriter, n) or hasattr(GitLabWriter, n) or hasattr(f, n) or hasattr(Guarded, n)]

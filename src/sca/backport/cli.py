@@ -18,11 +18,11 @@ from sca.lib import dump_json
 from sca.lib.outputs import CONTRACT
 
 from . import baseimage, evaluate, gitrepo, image, job, ownscan, policy, publish, render, resolve
-from .forge import Forge, ForgeError, Setup, github
+from .forge import Forge, ForgeError, Setup, github, gitlab
 from .locks.solver import Locks
 from .registry import Registry
 
-ADAPTERS = {"github": github}  # the hosts: ``--forge`` names one, nothing is detected from the environment
+ADAPTERS = {"github": github, "gitlab": gitlab}  # the hosts: ``--forge`` names one, nothing is detected from the environment
 
 MATRIX = (evaluate.RUN, evaluate.OWN_SCAN, evaluate.REFRESH_BODY, evaluate.CLOSE_PR)  # the effects whose line goes on to ``run``
 JOBS = {
@@ -36,7 +36,7 @@ JOBS = {
 def add_forge(parser: argparse.ArgumentParser, publish: bool = False) -> None:
     """``--forge`` and ``--repo``; every adapter registers the arguments of its own (its identity, its credentials) next to them."""
     parser.add_argument("--forge", required=True, choices=sorted(ADAPTERS), help="the host of the repo")
-    parser.add_argument("--repo", required=True, help="owner/name")
+    parser.add_argument("--repo", required=True, help="the repo of the host: owner/name on GitHub, the project id or path on GitLab")
     for adapter in ADAPTERS.values():
         adapter.add_arguments(parser, publish)
 
