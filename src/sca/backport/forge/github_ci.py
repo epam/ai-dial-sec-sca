@@ -1,23 +1,14 @@
-"""The CI record of a commit (N.8, RD18): the required checks of a branch, from rulesets and classic branch protection, read as check runs and
-commit statuses. Recorded only: nothing in the backport reacts to it."""
+"""The CI record of a commit on GitHub (N.8, RD18): the required checks of a branch, from rulesets and classic branch protection, read as check runs
+and commit statuses. Recorded only: nothing in the backport reacts to it."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 from .ghapi import GitHub, GitHubError
+from .port import GREEN, PENDING, RED, Ci
 
-GREEN, RED, PENDING = "green", "red", "pending"
 RED_RUN = ("failure", "timed_out", "startup_failure")  # cancelled, skipped and neutral are not red
 PASSING_RUN = ("success", "neutral", "skipped", "cancelled")  # anything else completed (action_required, stale) is pending
 RED_STATUS = ("failure", "error")
-
-
-@dataclass(frozen=True)
-class Ci:
-    state: str  # green, red, pending
-    sha: str
-    failed: tuple[dict, ...] = ()  # per failed counted check ``{"name", "step"}``; ``step`` (the first failed step of a GitHub Actions job) only when the jobs API gave it
 
 
 def required(gh: GitHub, repo: str, branch: str) -> set[str]:

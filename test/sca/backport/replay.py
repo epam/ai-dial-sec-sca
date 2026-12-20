@@ -42,7 +42,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import golden
 from sca.backport import cli, evaluate, gitrepo, image, job, ownscan, policy
-from sca.backport.ghapi import GitHub, Response, urllib_transport
+from sca.backport.forge.ghapi import GitHub, Response, urllib_transport
+from sca.backport.forge.github import GitHubForge
 from sca.backport.gitrepo import Git
 from sca.backport.locks import solver
 from sca.backport.locks.solver import Locks
@@ -406,16 +407,16 @@ def run(case: Path, cassette: Cassette, transport_gh: Callable, transport_reg: C
     meta = json.loads((case / "case.json").read_text("utf-8"))
     now = cassette.now
     args = argparse.Namespace(repo=meta["repo"], lines=None, force=False, dev_branch=meta["dev_branch"], scan_workflow="sca-scan.yml", scan_artifact="sca-report",
-                              scan_max_age_hours=48, app_slug=APP, policy=case / "policy.toml", line=meta["line"], clone_url=None)
-    gh = GitHub(token, logged(transport_gh), sleep=lambda _s: None)
+                              scan_max_age_hours=48, app_slug=APP, policy=case / "policy.toml", line=meta["line"])
+    forge = GitHubForge(GitHub(token, logged(transport_gh), sleep=lambda _s: None), meta["repo"], APP)
     registry = Registry(transport_reg, sleep=lambda _s: None, now=lambda: now)
-    pol, state, gh, registry = cli.prepare(args, gh, now, registry)
+    pol, state, forge, registry = cli.prepare(args, forge, now, registry)
     assert isinstance(state, evaluate.Run), "the policy of the case must be enabled"
     planning = tempfile.mkdtemp(prefix="sca-plan-")
     state = dataclasses.replace(state, fetch=lambda *shas: clone(Path(tempfile.mkdtemp(dir=planning))))  # the candidates read the frozen repo, not the network
     entry = pol.lines.get(meta["line"])
     locks = Locks(runner=locks_runner, python=entry.toolchain.get("python") if entry else None)
-    j = job.Job(gh, meta["repo"], meta["line"], state, clone, registry, runner, scan_image, output, locks, dry_run=True)
+    j = job.Job(forge, meta["repo"], meta["line"], state, clone, registry, runner, scan_image, output, locks, dry_run=True)
     with frozen_git(now):
         return job.execute(j)
 

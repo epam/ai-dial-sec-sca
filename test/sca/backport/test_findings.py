@@ -3,16 +3,16 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from worlds import NOW, REPO, World, report, vuln
+from worlds import NOW, REPO, World, forge_of, report, vuln
 
 from sca.backport import findings
-from sca.backport.ghapi import GitHub, GitHubError
+from sca.backport.forge.ghapi import GitHubError
 
 GOLDEN = Path(__file__).resolve().parents[1] / "golden"
 
 
 def fetch(w, hours=48):
-    return findings.fetch(GitHub("t", w.fake), REPO, "sca-scan.yml", "sca-report", "development", timedelta(hours=hours), NOW)
+    return forge_of(w.fake).scan_findings(timedelta(hours=hours), NOW)
 
 
 def test_the_artifact_is_downloaded_without_the_token_and_the_line_records_are_read():

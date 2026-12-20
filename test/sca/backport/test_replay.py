@@ -16,7 +16,7 @@ import replay
 from conftest import GitRepo
 
 from sca.backport import image
-from sca.backport.ghapi import Response
+from sca.backport.forge.ghapi import Response
 from sca.backport.gitrepo import Git
 
 CASES = sorted(p for p in Path(os.environ["SCA_REPLAY_DIR"]).iterdir() if (p / "cassette.json").exists()) if os.environ.get("SCA_REPLAY_DIR") else []

@@ -3,12 +3,11 @@
 from datetime import timedelta
 
 import pytest
-from worlds import OTHER_DAY, TODAY, World, vuln
+from worlds import OTHER_DAY, TODAY, World, forge_of, vuln
 
 from sca.backport import state
 from sca.backport.gitrepo import GitError
 from sca.backport.evaluate import CLOSE_PR, NONE, OWN_SCAN, REFRESH_BODY, RUN
-from sca.backport.ghapi import GitHub
 
 ON_DAY = f'schedule = "{TODAY}"'
 OFF_DAY = f'schedule = "{OTHER_DAY}"'
@@ -242,7 +241,7 @@ def test_only_backport_heads_of_a_line_count_as_open_lines():
     w = World()
     for ref in ("sca-backport/deps/release-1.1", "sca-backport/image/release-1.0", "sca-backport/release-1.4", "sca-backport/deps/release-abc", "sca-backport/deps/release-1.2.3", "other/deps/release-1.0"):
         w.fake.prs.append({"number": len(w.fake.prs) + 1, "state": "open", "head": {"ref": ref}})
-    assert state.open_lines(GitHub("t", w.fake), "example/repo") == ["1.0", "1.1"]
+    assert state.open_lines(forge_of(w.fake)) == ["1.0", "1.1"]
 
 
 STALE = {"age": timedelta(hours=60)}
@@ -342,8 +341,8 @@ def test_a_v3_marker_on_an_open_pr_is_marker_lost_for_the_lane():
 
 
 def test_a_failure_of_one_lane_does_not_fail_the_other(monkeypatch):
-    from sca.backport import ci
-    from sca.backport.ghapi import GitHubError
+    from sca.backport.forge import github_ci as ci
+    from sca.backport.forge.ghapi import GitHubError
 
     w = World(vulns=(vuln("CVE-1"), vuln("CVE-2", cls="os", pkg="libc")))
     for lane in ("deps", "image"):

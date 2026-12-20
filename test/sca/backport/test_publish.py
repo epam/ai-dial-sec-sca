@@ -11,16 +11,16 @@ import json
 import pytest
 from fakes import FakeGitHub
 from sim import APP, READ, Sim, allowed, check
-from worlds import REPO
+from worlds import REPO, forge_of, writer_of
 
 from sca.backport import cli, publish, state
-from sca.backport.ghapi import GitHub
+from sca.backport.forge import github
+from sca.backport.forge.ghapi import GitHub
+from sca.backport.forge.github import GitHubWriter
 from sca.backport.publish import Publish, PublishGit, invalid
 from sca.backport.registry import RegistryError
-from sca.backport.verify import Identity
 from sca.rules import VersionError
 
-APPID = Identity("app", 42)
 NAME = "heads/sca-backport/deps/release-1.2"
 
 
@@ -43,8 +43,9 @@ class Stand:
     def publish(self, **over) -> dict:
         w = self.w
         self.start = start = len(w.fake.calls)
-        args = {"read": GitHub(READ, w.fake, sleep=self.sleeps.append), "write": GitHub(APP, w.fake, sleep=self.sleeps.append), "repo": REPO, "artifact": w.out,
-                "app": APPID, "output": w.tmp / "publish.json", "line": "1.2", "lane": "deps", "registry": w.registry, "now": w.now, "sleep": self.sleeps.append, "clone": lambda dest: PublishGit.clone(str(w.origin.path), dest), **over}
+        read = forge_of(w.fake, READ, sleep=self.sleeps.append)
+        args = {"read": read, "write": writer_of(read, w.fake, APP, self.sleeps.append), "repo": REPO, "artifact": w.out,
+                "output": w.tmp / "publish.json", "line": "1.2", "lane": "deps", "registry": w.registry, "now": w.now, "sleep": self.sleeps.append, "clone": lambda dest: PublishGit.clone(str(w.origin.path), dest), **over}
         out = publish.run(Publish(**args))
         check("backport-publish", out)
         assert json.loads(args["output"].read_text()) == out
@@ -302,7 +303,7 @@ def test_a_rerun_with_signing_on_writes_no_second_commit_branch_pr_or_label(stan
 
 def test_two_parallel_instances_leave_one_branch_write_and_one_pr(stand):
     fake, other = stand.w.fake, {}
-    second = lambda: other.update(publish.run(Publish(GitHub(READ, fake), GitHub(APP, fake), REPO, stand.w.out, APPID, stand.w.tmp / "other.json", "1.2", "deps",  # noqa: E731
+    second = lambda: other.update(publish.run(Publish(forge_of(fake, READ), writer_of(forge_of(fake, READ), fake, APP), REPO, stand.w.out, stand.w.tmp / "other.json", "1.2", "deps",  # noqa: E731
                                                       registry=stand.w.registry, now=stand.w.now, clone=lambda dest: PublishGit.clone(str(stand.w.origin.path), dest), sleep=lambda s: None)))
     fake.before("git/refs", second)  # the other instance runs to its end between this one's commits and its ref call
     out = stand.publish()
@@ -334,7 +335,7 @@ def test_a_tampered_body_is_failed_and_nothing_is_written(stand):
     failed(stand.publish(), "pr-body.md")
     assert stand.writes == []
     stand.edit(pr={**stand.doc["pr"], "label": state.HOLD})  # a label the document may not set
-    body.write_text(publish.render.body(stand.doc))
+    body.write_text(publish.render.body(stand.doc, forge_of(stand.w.fake)))
     failed(stand.publish(), "priority label")
     assert stand.writes == []
 
@@ -348,10 +349,10 @@ def test_a_tree_that_does_not_come_out_as_the_bundles_is_failed_before_any_ref_w
 
 
 def test_a_stale_lease_is_a_write_conflict_and_another_graphql_error_is_failed(stand, monkeypatch):
-    from sca.backport.ghapi import GitHubError
+    from sca.backport.forge.ghapi import GitHubError
     stale = GitHubError(200, "x", "graphql", [{"path": ["updateRefs"], "message": f"Expected {'a' * 40} but ref refs/heads/x is {'b' * 40}"}])
-    assert publish.stale_lease(stale) and not publish.stale_lease(GitHubError(200, "x", "graphql", [{"message": "Ref x is not a fast-forward"}]))
-    assert not publish.stale_lease(GitHubError(422, "x", "u", stale.errors)) and not publish.stale_lease(GitHubError(200, "x", "graphql", ["Expected"]))
+    assert github.stale_lease(stale) and not github.stale_lease(GitHubError(200, "x", "graphql", [{"message": "Ref x is not a fast-forward"}]))
+    assert not github.stale_lease(GitHubError(422, "x", "u", stale.errors)) and not github.stale_lease(GitHubError(200, "x", "graphql", ["Expected"]))
     w = stand.w
     stand.publish()
     w.publish_real()  # the Sim's origin learns the published branch
@@ -438,7 +439,7 @@ def test_a_dry_run_verifies_the_bundle_and_the_write_client_is_never_used(stand,
     seen = []
     real = publish.verify.verify
     monkeypatch.setattr(publish.verify, "verify", lambda *a, **k: seen.append(1) or real(*a, **k))
-    out = stand.publish(dry_run=True, write=GitHub(APP, forbidden))
+    out = stand.publish(dry_run=True, write=GitHubWriter(GitHub(APP, forbidden), forge_of(stand.w.fake)))
     assert seen == [1] and "dry-run" in out["codes"] and out["writes"] == stand.doc["planned_writes"] and stand.writes == []
 
 
@@ -446,7 +447,7 @@ def test_a_verify_refusal_in_a_dry_run_is_reported_as_in_a_real_run(stand, monke
     def refuse(*a, **k):
         raise publish.Refusal("hygiene", "a commit that is none of ours")
     monkeypatch.setattr(publish.verify, "verify", refuse)
-    dry = stand.publish(dry_run=True, write=GitHub(APP, forbidden))
+    dry = stand.publish(dry_run=True, write=GitHubWriter(GitHub(APP, forbidden), forge_of(stand.w.fake)))
     real = stand.publish()
     refused(dry, "hygiene")
     assert dry == real and "dry-run" not in dry["codes"] and stand.writes == []
@@ -460,11 +461,11 @@ def test_the_documents_dry_run_flag_alone_does_not_make_a_dry_run(closing):
 
 def test_without_an_app_token_a_policy_dry_run_publishes_nothing_and_a_real_run_fails_clearly(stand):
     stand.policy("enabled = true\ndry_run = true\n")
-    out = stand.publish(can_write=False, write=GitHub("", stand.w.fake))
+    out = stand.publish(can_write=False, write=writer_of(forge_of(stand.w.fake), stand.w.fake, ""))
     assert "dry-run" in out["codes"] and out["writes"] == stand.doc["planned_writes"] and stand.writes == []
     stand.policy("enabled = true\n")  # the document said dry run, the tip's policy does not
-    out = stand.publish(can_write=False, write=GitHub("", stand.w.fake))
-    assert out["codes"][-1] == "failed" and "no App token" in out["error"] and stand.writes == []
+    out = stand.publish(can_write=False, write=writer_of(forge_of(stand.w.fake), stand.w.fake, ""))
+    assert out["codes"][-1] == "failed" and "no write credential" in out["error"] and stand.writes == []
 
 
 @pytest.mark.parametrize("make", [lambda d: {"codes": [*d["codes"], "failed"]}, lambda d: {"error": "the run broke"}])
@@ -514,9 +515,9 @@ def test_the_pr_is_created_as_a_draft_into_the_release_branch_from_the_backport_
 
 def test_a_body_over_the_limit_is_failed_and_nothing_is_written(stand, monkeypatch):
     body = stand.w.out / "pr-body.md"
-    big = "x" * publish.render.LIMIT + "\n" + body.read_text()
+    big = "x" * 60000 + "\n" + body.read_text()
     body.write_text(big)
-    monkeypatch.setattr(publish.render, "body", lambda doc: big)
+    monkeypatch.setattr(publish.render, "body", lambda doc, forge: big)
     failed(stand.publish(), "over the limit")
     assert stand.writes == []
 
@@ -532,7 +533,7 @@ def test_a_marker_that_is_not_the_documents_is_failed_and_nothing_is_written(sta
 
 
 def test_a_rate_limit_storm_on_writes_stops_after_three_retries_with_a_capped_wait(stand):
-    from sca.backport.ghapi import MAX_WAIT, RETRIES
+    from sca.backport.forge.ghapi import MAX_WAIT, RETRIES
     stand.w.fake.inject("git/blobs", *[429] * 10)
     out = stand.publish()
     assert out["codes"][-1] == "failed" and NAME not in stand.w.fake.refs and stand.w.fake.prs == []
@@ -617,7 +618,7 @@ def test_writes_done_before_a_failure_are_in_publish_json(stand, monkeypatch):
 
 def test_the_line_is_required_and_must_be_the_documents(stand, tmp_path):
     with pytest.raises(SystemExit):
-        cli.main(["backport", "publish", "--artifact-dir", str(tmp_path), "--repo", REPO, "--app-slug", "app", "--app-user-id", "1"])
+        cli.main(["backport", "publish", "--forge", "github", "--artifact-dir", str(tmp_path), "--repo", REPO, "--app-slug", "app", "--app-user-id", "1"])
     refused(stand.publish(line="1.3"), "identity-of-line")
     assert stand.calls == []
 
@@ -664,7 +665,7 @@ def test_the_app_user_id_is_read_from_github_when_not_given_and_outputs_are_writ
 def test_an_unknown_app_user_fails_before_anything_is_written(stand, capsys):
     w = stand.w
     start = len(w.fake.calls)
-    args = argparse.Namespace(artifact_dir=w.root, repo=REPO, app_slug="ghost", app_user_id=None, dev_branch="development", dry_run=False, policy=None,
+    args = argparse.Namespace(forge="github", artifact_dir=w.root, repo=REPO, app_slug="ghost", app_user_id=None, dev_branch="development", dry_run=False, policy=None,
                               output_dir=w.tmp / "o", line="1.2", min_release_age_days=3)
-    assert cli.publish_job(args, GitHub(READ, w.fake), GitHub(APP, w.fake)) == 1 and "ghost[bot]" in capsys.readouterr().err
+    assert cli.publish_job(args, forge_of(w.fake, READ, slug="ghost", user_id=None), writer_of(forge_of(w.fake, READ), w.fake, APP)) == 1 and "ghost[bot]" in capsys.readouterr().err
     assert written(w, start) == []

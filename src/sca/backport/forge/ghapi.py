@@ -1,95 +1,29 @@
-"""GitHub REST and GraphQL over ``urllib``: pagination and the rate-limit backoff. The
-transport is injected, so tests run against a fake and never touch the network."""
+"""GitHub REST and GraphQL over the injected transport: pagination, the redirect of an artifact download and the rate-limit retry. Tests run
+against a fake and never touch the network."""
 
 from __future__ import annotations
 
-import email.utils
 import json
 import re
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
 from typing import Any
 
+from ..transport import BACKOFF, MAX_WAIT, RETRIES, Response, Transport, parse_error, rate_limited, urllib_transport, wait_of  # noqa: F401
+from . import ForgeError
+
 API = "https://api.github.com"
-RETRIES = 3  # a rate-limited answer is retried this many times
 PAGES = 1000  # the pages of one listing read at most
-MAX_WAIT = 300  # seconds: a longer wait is not taken (the App token is held while the run sleeps), the call fails
-BACKOFF = 60  # seconds, times the number of the retry, when GitHub gives no Retry-After
 NEXT = re.compile(r'<([^>]+)>;\s*rel="next"')
 
 
-@dataclass(frozen=True)
-class Response:
-    status: int
-    body: bytes = b""
-    headers: Mapping[str, str] = field(default_factory=dict)
-
-
-Transport = Callable[[str, str, Mapping[str, str], bytes | None], Response]
-
-
-class GitHubError(Exception):
+class GitHubError(ForgeError):
     """A failed call. ``errors`` is the ``errors`` list of the answer (the GraphQL errors with their
     ``type`` and ``path``, or the REST validation errors), so a caller can tell a lease failure."""
 
     def __init__(self, status: int, message: str, url: str, errors: list | None = None) -> None:
         super().__init__(f"{url}: HTTP {status}: {message}")
         self.status, self.errors = status, errors or []
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Redirects are answered as they are: ``GitHub.send`` follows them without the token."""
-
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-
-OPENER = urllib.request.build_opener(NoRedirect)
-
-
-def urllib_transport(method: str, url: str, headers: Mapping[str, str], body: bytes | None) -> Response:
-    request = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
-    try:
-        with OPENER.open(request, timeout=60) as response:
-            return Response(response.status, response.read(), {k.lower(): v for k, v in response.headers.items()})
-    except urllib.error.HTTPError as error:
-        return Response(error.code, error.read(), {k.lower(): v for k, v in error.headers.items()})
-
-
-def parse_error(response: Response) -> tuple[str, list]:
-    """``(message, errors)`` of an error answer; a body that is not a JSON object is the message."""
-    try:
-        data = json.loads(response.body)
-    except ValueError:
-        data = None
-    if isinstance(data, dict):
-        return data.get("message", ""), data.get("errors") or []
-    return response.body.decode(errors="replace")[:200], []
-
-
-def rate_limited(response: Response) -> bool:
-    """429, or a 403 that is a rate limit (``retry-after``, ``x-ratelimit-remaining: 0`` or its message)."""
-    if response.status == 429:
-        return True
-    return response.status == 403 and (
-        "retry-after" in response.headers
-        or response.headers.get("x-ratelimit-remaining") == "0"
-        or "rate limit" in parse_error(response)[0].lower()
-    )
-
-
-def wait_of(response: Response, retry: int, now: float) -> float:
-    """Seconds to wait: ``retry-after`` (seconds or an HTTP date), else until ``x-ratelimit-reset``, else the backoff."""
-    if after := response.headers.get("retry-after"):
-        if after.isdigit():
-            return float(after)
-        return max(0.0, email.utils.parsedate_to_datetime(after).timestamp() - now)
-    if reset := response.headers.get("x-ratelimit-reset"):
-        return max(0.0, float(reset) - now)
-    return BACKOFF * (retry + 1)
 
 
 class GitHub:

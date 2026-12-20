@@ -3,7 +3,8 @@
 import pytest
 
 from sca.backport import reconcile
-from sca.backport.state import Marker, Pr
+from sca.backport.forge import Commit, Pr
+from sca.backport.state import Marker
 
 BASE, OTHER = "b" * 40, "c" * 40
 A, B, C = "a" * 40 + ":full", "d" * 40 + ":part", "lodash@1>2"
@@ -11,7 +12,7 @@ A, B, C = "a" * 40 + ":full", "d" * 40 + ":part", "lodash@1>2"
 
 def commit(ids, login="app[bot]", parent=BASE):
     trailers = "".join(f"(cherry picked from commit {i[:40]})\n" if i.endswith(":full") else f"Backport-Bump: {i}\n" for i in ids)
-    return {"commit": {"message": f"x\n\n{trailers}"}, "author": {"login": login}, "parents": [{"sha": parent}]}
+    return Commit("e" * 40, (parent,), f"x\n\n{trailers}", login == "app[bot]")
 
 
 def pr(state="open", base=BASE):
@@ -41,7 +42,7 @@ TABLE = [  # (stack, pr, tip, commits, branch, pr action, code)
 
 @pytest.mark.parametrize("stack, pull, tip, commits, branch, action, code", TABLE)
 def test_the_branch_and_pr_action(stack, pull, tip, commits, branch, action, code):
-    assert reconcile.decide(stack, pull, tip, commits, BASE, "app") == reconcile.Plan(branch, action, code)
+    assert reconcile.decide(stack, pull, tip, commits, BASE) == reconcile.Plan(branch, action, code)
 
 
 def test_the_stack_ids_of_the_branch_come_from_the_trailers_in_order():

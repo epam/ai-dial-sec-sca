@@ -21,7 +21,6 @@ DATA = Path(__file__).parent / "data"
 GRADLE = {"gradlew": "#!/bin/sh\n", "build.gradle": "plugins {}\n"}
 LOCK = "# generated\nio.netty:netty-codec:{}=runtimeClasspath\nempty=x\n"
 
-
 def rec(id_="CVE-1", pkg="lodash", fixed="4.17.21", **kw):
     return Record(id_, pkg, "lang", "HIGH", False, True, fixed, **kw)
 
@@ -275,9 +274,9 @@ def test_the_toolchain_of_a_gradle_build_in_the_root_names_gradle():
     from test_cli import tree_gh
 
     gh, _ = tree_gh({"gradlew": "", "build.gradle.kts": ""})
-    assert evaluate.toolchain(gh, "o/r", "b" * 40, None) == {"gradle": "true"}
+    assert evaluate.toolchain(gh, "b" * 40, None) == {"gradle": "true"}
     gh, _ = tree_gh({"gradlew": "", "sub/build.gradle": ""})
-    assert evaluate.toolchain(gh, "o/r", "b" * 40, None) == {}
+    assert evaluate.toolchain(gh, "b" * 40, None) == {}
 
 
 # -- the real script, ecosystems, pins, reuse, budget -----------------------------------------------------------------------------------------
@@ -498,7 +497,7 @@ def test_a_tree_without_lfs_files_never_runs_git_lfs(git_repo, monkeypatch):
 
 
 def test_the_token_header_is_scoped_to_the_github_server_only(monkeypatch):
-    from sca.backport import gitrepo
+    from sca.backport.forge import github as gitrepo
 
     only = gitrepo.auth("tok")
     assert only["GIT_CONFIG_COUNT"] == "1" and [k for k in only if k.startswith("GIT_CONFIG_KEY")] == ["GIT_CONFIG_KEY_0"] and only["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"

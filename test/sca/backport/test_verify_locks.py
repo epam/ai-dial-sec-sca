@@ -262,7 +262,7 @@ def test_a_part_pick_keeps_the_dependency_files_of_the_live_ecosystems_only(git_
     tip = bundle.unpack(scratch, tmp_path / "s.bundle", base, dev_sha=dev)
     commits = verify.read(scratch, base, tip)
     assert [e.path for e in commits[0].entries] == ["requirements.txt"]
-    assert verify.verify(scratch, {"lane": "deps", "stack": [f"{dev}:part"], "lockfiles": []}, commits, dev_sha=dev, policy=Policy(),
+    assert verify.verify(scratch, {"lane": "deps", "stack": [f"{dev}:part"], "lockfiles": []}, commits, dev_sha=dev, policy=Policy(), protected=(".github/",),
                          age=hygiene.Age(Aged(), 3, NOW)).commits
 
 

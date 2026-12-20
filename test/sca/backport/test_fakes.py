@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 import pytest
 from fakes import FakeGitHub, FakeRegistry
-from sca.backport.ghapi import GitHub, GitHubError
+from sca.backport.forge.ghapi import GitHub, GitHubError
 
 REPO = "repos/example/repo"
 UPDATE = "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }"

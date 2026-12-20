@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from sca.backport.ghapi import Response
+from sca.backport.forge.ghapi import Response
 from sca.backport.gitrepo import Git
 from sca.backport.registry import Denied, Registry
 

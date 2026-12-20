@@ -3,8 +3,8 @@
 import pytest
 from worlds import BOT, NOW, REPO, TODAY, World
 
-from sca.backport import ci
-from sca.backport.ghapi import GitHub
+from sca.backport.forge import github_ci as ci
+from sca.backport.forge.ghapi import GitHub
 
 ON_DAY = f'schedule = "{TODAY}"'
 

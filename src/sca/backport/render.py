@@ -1,5 +1,5 @@
 """The state a run writes to the PR (RK4): the marker, the last line of the body, and ``pr-body.md`` rendered from ``backport.json``.
-The body stays under ``LIMIT`` characters: the Leftovers table (and, last, the fix tables) are cut with ``N more, see backport.json``."""
+The body stays under the cap of the forge (``Forge.limits``): the Leftovers table (and, last, the fix tables) are cut with ``N more, see backport.json``."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 
+from .forge import Forge
 from .state import MARKER, MARKER_LIMIT, Marker
 
-LIMIT = 60000
 KEPT = 20  # leftovers kept in the marker
 SECTION = re.compile(r"^## .*$", re.MULTILINE)
 SIBLING = re.compile(r"^- Other PR: .*$", re.MULTILINE)
@@ -70,10 +70,10 @@ def table(head: Sequence[str], rows: Sequence[Sequence[object]], room: int) -> s
     return "\n".join(lines)
 
 
-def fixes(doc: Mapping) -> tuple[list[list[str]], int]:
+def fixes(doc: Mapping, forge: Forge) -> tuple[list[list[str]], int]:
     """The rows of the lane's table of fixes (dependencies: package or commit, change, ids closed, source; image: image, digest, ids expected, lane)
     and, for the deps lane, the count of applied picks that close no id."""
-    repo, lane = doc["repo"], doc["lanes"]
+    lane = doc["lanes"]
     if "image" in lane:
         expected: dict[str, list[str]] = {}
         for item in lane["image"]["expected"]:
@@ -91,7 +91,7 @@ def fixes(doc: Mapping) -> tuple[list[list[str]], int]:
     for p in deps["picks"]:
         key = f"{p['sha']}:{p['pick']}"
         if p["commit"] and key in ids:
-            rows.append([code(short(p["subject"], 80)), p["pick"], ", ".join(map(code, ids[key])), f"[{p['sha'][:12]}](https://github.com/{repo}/commit/{p['sha']})"])
+            rows.append([code(short(p["subject"], 80)), p["pick"], ", ".join(map(code, ids[key])), f"[{p['sha'][:12]}]({forge.links.commit_url(p['sha'])})"])
     for b in deps["bumps"]:
         key = f"{b['package']}@{b['from']}>{b['to']}"
         if b["commit"] and key in ids:
@@ -123,14 +123,20 @@ def cause_of(detail: str) -> str:
     return next((x for x in reversed(lines) if x and not x.startswith(BOILERPLATE)), "")
 
 
-def link(repo: str, number: int | None) -> str:
+def link(forge: Forge, number: int | None) -> str:
     """The Summary line that links the other lane's open PR of the line (``pr.sibling``, 10.3)."""
-    return f"- Other PR: [#{number}](https://github.com/{repo}/pull/{number})" if number else "- Other PR: none"
+    return f"- Other PR: [#{number}]({forge.links.pr_url(number)})" if number else "- Other PR: none"
 
 
-def relink(text: str, repo: str, number: int | None) -> str:
+def relink(text: str, forge: Forge, number: int | None) -> str:
     """``text`` (a body) with the sibling line of ``number``: body only, the marker and everything else are as they were."""
-    return SIBLING.sub(lambda _: link(repo, number), text, count=1)
+    return SIBLING.sub(lambda _: link(forge, number), text, count=1)
+
+
+def split(text: str) -> tuple[str, str]:
+    """``(body, marker)`` of a rendered text: the marker is its last line; the body ends with one newline. The forge stores the two as it can."""
+    *rest, last = text.rstrip().splitlines()
+    return "\n".join(rest).rstrip() + "\n", last
 
 
 def ci_line(ci: Mapping) -> str:
@@ -139,10 +145,10 @@ def ci_line(ci: Mapping) -> str:
     return f"- PR CI at this run: {ci['state'] or 'not read yet'}" + (f", Base: {ci['base_state']}" if ci.get("base_state") else "") + (f", failed: {failed}" if failed else "")
 
 
-def body(doc: Mapping) -> str:
+def body(doc: Mapping, forge: Forge) -> str:
     """``pr-body.md`` (RK4): Summary, Security fixes, Leftovers, Verification, How to rerun, then the marker."""
-    lane, rows_, pure = doc["lane"], *fixes(doc)
-    ci = doc["ci"]
+    lane, rows_, pure = doc["lane"], *fixes(doc, forge)
+    ci, cap = doc["ci"], forge.limits().body_cap
     codes = [c for c in doc["codes"] if c.startswith(("line:", "ci:", "pr:", "dry-run", "findings:"))]
     head = [
         "## Summary", "",
@@ -151,7 +157,7 @@ def body(doc: Mapping) -> str:
         f"- Priority: {doc['priority']}",
         f"- Findings: {doc['findings_source']}",
         *([f"- Codes: {', '.join(codes)}"] if codes else []),
-        link(doc["repo"], doc["pr"].get("sibling")),
+        link(forge, doc["pr"].get("sibling")),
         "", "## Security fixes", "",
     ]
     line = marker(doc)
@@ -177,23 +183,23 @@ def body(doc: Mapping) -> str:
     tail = [
         "## Verification", "", *checks, ci_line(ci), "",
         "## How to rerun", "",
-        f"Dispatch the `SCA backport` workflow with `lines` = `{doc['line']}` and `force`. The label `sca-backport:hold` snoozes this PR's lane.", "",
+        f"{forge.links.rerun(doc['line'])} The label `sca-backport:hold` snoozes this PR's lane.", "",
         line,
     ]
     before = "\n".join(head + fixed + ["", "## Leftovers", ""]) + "\n"
     after = "\n" + "\n".join(tail)
     rows = leftover_rows(doc)
-    middle = table(["id", "package", "reason", "note", "where"], rows, LIMIT - len(before) - len(after) - 100) if rows else "None."
-    return capped(before + middle + "\n" + after + "\n")
+    middle = table(["id", "package", "reason", "note", "where"], rows, cap - len(before) - len(after) - 100) if rows else "None."
+    return capped(before + middle + "\n" + after + "\n", cap)
 
 
-def capped(text: str) -> str:
-    if len(text) > LIMIT:
-        raise ValueError(f"the PR body is {len(text)} characters, over the limit of {LIMIT}, and nothing is left to cut")
+def capped(text: str, cap: int) -> str:
+    if len(text) > cap:
+        raise ValueError(f"the PR body is {len(text)} characters, over the limit of {cap}, and nothing is left to cut")
     return text
 
 
-def patch(old: str, doc: Mapping, keep: Marker | None, fields: Sequence[str] = KEEP) -> str:
+def patch(old: str, doc: Mapping, keep: Marker | None, forge: Forge, fields: Sequence[str] = KEEP) -> str:
     """The body of a PR whose branch is not rewritten: the old one with the Leftovers section and the marker replaced."""
     line = marker(doc, keep, fields)
     text = MARKER.sub("", old.rstrip()).rstrip() + "\n"
@@ -201,9 +207,9 @@ def patch(old: str, doc: Mapping, keep: Marker | None, fields: Sequence[str] = K
     start = found[0].start() if found else len(text)
     end = next((m.start() for m in SECTION.finditer(text) if m.start() > start), len(text)) if found else len(text)
     rows = leftover_rows(doc)
-    room = LIMIT - len(text[:start]) - len(text[end:]) - len(line) - 20
+    room = forge.limits().body_cap - len(text[:start]) - len(text[end:]) - len(line) - 20
     section = "## Leftovers\n\n" + (table(["id", "package", "reason", "note", "where"], rows, room) if rows else "None.") + "\n\n"
-    return capped((text[:start] + section + text[end:]).rstrip() + "\n\n" + line + "\n")
+    return capped((text[:start] + section + text[end:]).rstrip() + "\n\n" + line + "\n", forge.limits().body_cap)
 
 
 def row(doc: Mapping) -> list[str]:
