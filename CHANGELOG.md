@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Security backport: the GitLab adapter (`--forge gitlab`, `--repo` = the project id or path, `--gitlab-api`, `--commit-identity`, `--gitlab-bot`, `--gitlab-scan-ref`, `--gitlab-scan-job`; tokens `SCA_GITLAB_READ_TOKEN` for every job and `SCA_GITLAB_WRITE_TOKEN` for `publish`). Reads use REST v4 and git on the clone (`list_tree`, `commit_tree`, `commits_above`, `relation`); the branch is written by a push under a lease (`--force-with-lease`) of commits built by plumbing from the verified trees in a fresh repo, never retried; the merge request is a draft by the `Draft: ` title prefix, which an update never sends again; the CI record is the head pipeline of the merge request. Protected paths are `.gitlab-ci.yml`, `.gitlab/` and the project's `ci_config_path`; the policy file is `.gitlab/sca-backport.toml`. The launch template comes in a later change.
+
 ### Changed
 
 - Security backport: the host sits behind a `Forge` port with one GitHub adapter, no change of behaviour. `--forge github` and `--repo` are now required options of `evaluate`, `run` and `publish` (the actions pass them).

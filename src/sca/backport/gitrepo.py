@@ -21,6 +21,23 @@ CONFIG = ["-c", "core.autocrlf=false", "-c", "core.quotepath=false", "-c", "comm
           "-c", "maintenance.auto=false"]
 
 
+# no hooks, no fsmonitor, every received object checked, no transport unless a call allows one; ``CONFIG`` stays as is
+HARDENED = [*CONFIG, "-c", "core.hooksPath=", "-c", "core.fsmonitor=false", "-c", "transfer.fsckObjects=true", "-c", "protocol.allow=never",
+            "-c", "core.useReplaceRefs=false"]
+
+
+def environment() -> dict[str, str]:
+    """The caller's environment without any ``GIT_*`` variable (config, alternates, index, dirs) or token; no global or system config."""
+    clean = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_") and "TOKEN" not in k.upper()}
+    return {**clean, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+
+
+def hardened(cwd: Path | str, *args: str, input: bytes | None = None, env: Mapping[str, str] | None = None, allow: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+    """One git call with ``HARDENED`` (no hooks, no system or global config, no transport but ``allow``) and ``environment()`` plus ``env``."""
+    config = [*HARDENED, *(a for scheme in allow for a in ("-c", f"protocol.{scheme}.allow=always"))]
+    return subprocess.run(["git", *config, *args], cwd=cwd, env={**environment(), **(env or {})}, input=input, capture_output=True, check=False)
+
+
 class GitError(RuntimeError):
     """A ``git`` call failed."""
 

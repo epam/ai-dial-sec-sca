@@ -1,9 +1,10 @@
-"""No ``git push`` anywhere: the engine's only write path is the GitHub API. A grep over ``src/**/*.py`` and the ``action.yml`` files for a git
-write command in a git command position, and a run of ``publish`` whose scratch clone has no usable remote."""
+"""No ``git push`` anywhere but in the one place that is the write path of a push adapter (the ``write_branch`` of the GitLab writer); GitHub writes through its API. A grep
+over ``src/**/*.py`` and the ``action.yml`` files for a git write command in a git command position, and a run of ``publish`` whose scratch clone has no usable remote."""
 
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 import subprocess
 from pathlib import Path
@@ -19,14 +20,26 @@ ROOT = Path(__file__).resolve().parents[3]
 WRITES = ("push", "send-pack", "receive-pack", "remote-ext")
 # A git write command: ``git ... push`` on one line, or the command as a quoted argument of a ``git`` call list (``["git", "push"]``, ``g.raw("push")``).
 POSITION = re.compile(rf"""\bgit\b[^\n]*?[\s"'](?:{"|".join(WRITES)})\b|[\[(,]\s*["'](?:{"|".join(WRITES)})["']""")
-# word -> reason: a git write word that may appear in a git command position (nothing does today; the reason is the price of adding one)
-ALLOWED: dict[str, str] = {}
+# word -> (file, function): a git write word that may appear in a git command position, and where (the price of adding one is a line here)
+ALLOWED: dict[str, tuple[str, str]] = {"push": ("src/sca/backport/forge/gitlab.py", "write_branch")}
+
+
+def span(file: Path, function: str) -> range:
+    """The lines of the function ``function`` of the Python file (any depth), empty when there is none."""
+    for node in ast.walk(ast.parse(file.read_text("utf-8"))):
+        if isinstance(node, ast.FunctionDef) and node.name == function:
+            return range(node.lineno, node.end_lineno + 1)
+    return range(0)
+
+
+def push_allowed(root: Path, file: Path, number: int, found: str) -> bool:
+    return any(word in found and file.relative_to(root).as_posix() == path and number in span(file, function) for word, (path, function) in ALLOWED.items())
 
 
 def hits(root: Path) -> list[str]:
     files = [*root.joinpath("src").rglob("*.py"), *root.joinpath("actions").rglob("action.yml"), *root.joinpath("gitlab").rglob("*.yml")]
     return [f"{f.relative_to(root)}:{n}: {line.strip()[:100]}" for f in files for n, line in enumerate(f.read_text("utf-8").splitlines(), 1)
-            if (m := POSITION.search(line)) and not any(w in m.group(0) for w in ALLOWED)]
+            if (m := POSITION.search(line)) and not push_allowed(root, f, n, m.group(0))]
 
 
 def test_no_git_write_command_in_src_or_the_action_files():
@@ -39,6 +52,18 @@ def test_the_grep_sees_a_write_in_a_git_command_position(line, tmp_path):
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "x.py").write_text(line + "\n")
     assert len(hits(tmp_path)) == 1
+
+
+def test_a_push_is_allowed_in_the_write_branch_of_the_gitlab_writer_and_nowhere_else(tmp_path):
+    path, function = ALLOWED["push"]
+    file = tmp_path / path
+    file.parent.mkdir(parents=True)
+    file.write_text(f"def {function}(self):\n    return run(repo, \"push\", url)\n\n\ndef other():\n    return run(repo, \"push\", url)\n")
+    assert [h.split(":")[1] for h in hits(tmp_path)] == ["6"]  # the call in ``other`` is a hit, the one in ``write_branch`` is not
+    (tmp_path / "src" / "sca" / "backport" / "forge" / "github.py").write_text(f"def {function}(self):\n    return run(repo, \"push\", url)\n")
+    assert len(hits(tmp_path)) == 2  # the same function of another file is a hit too
+    file.write_text(f"def {function}(self):\n    return run(repo, \"send-pack\", url)\n")
+    assert len(hits(tmp_path)) == 2  # only the push word is allowed
 
 
 @pytest.mark.parametrize("line", ['"""push the button"""', "# the push of a lever", 'name = "pushover"', "git fetch origin main", 'x = ["pull", "fetch"]'])
