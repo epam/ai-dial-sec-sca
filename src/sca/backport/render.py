@@ -133,12 +133,6 @@ def relink(text: str, forge: Forge, number: int | None) -> str:
     return SIBLING.sub(lambda _: link(forge, number), text, count=1)
 
 
-def split(text: str) -> tuple[str, str]:
-    """``(body, marker)`` of a rendered text: the marker is its last line; the body ends with one newline. The forge stores the two as it can."""
-    *rest, last = text.rstrip().splitlines()
-    return "\n".join(rest).rstrip() + "\n", last
-
-
 def ci_line(ci: Mapping) -> str:
     """The Verification line of the CI record (RD18): the state of the PR head and of Base, the failed checks with the first failed step of a job."""
     failed = ", ".join(code(f["name"] + (f" (step: {f['step']})" if f.get("step") else "")) for f in ci.get("failed", ()))

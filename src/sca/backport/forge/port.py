@@ -73,8 +73,7 @@ class Pr:
     head_sha: str | None
     merge_sha: str | None = None
     url: str = ""
-    body: str = ""  # the body without the marker, one final newline
-    marker_line: str | None = None  # the marker as stored (None: none), for the equality with the one to write
+    body: str = ""  # the text as stored, byte for byte (the marker is its last line)
     head: str = ""  # the head branch
     base: str = ""  # the base branch
     same_repo: bool = True  # the head branch is in this repo (not a fork)
@@ -111,6 +110,8 @@ class Forge(Protocol):
         """``text`` without the credentials of this forge."""
 
     def branch_sha(self, name: str) -> str | None: ...
+    def branch_tip(self, name: str) -> str:
+        """The tip of a branch that must be there: the error of the host (a ``ForgeError``) when it is not."""
     def list_branches(self, prefix: str) -> dict[str, str]: ...
     def list_tags(self) -> list[str]: ...
     def read_file(self, ref: str, path: str) -> bytes | None: ...
@@ -150,8 +151,8 @@ class ForgeWriter(Protocol):
         """Create (``prev`` None) or move the branch ``name`` to a new tip: ``commits`` (verified, oldest first) on ``parent`` (whose tree is ``parent_tree``).
         The old tip is a lease (``Conflict("lease")``; ``Conflict("exists")`` when a created branch is already there); a tip that does not descend
         from ``prev`` moves the branch by force. Returns the tip."""
-    def create_draft_pr(self, head: str, base: str, title: str, body: str, marker: str, pause: Callable[[], None]) -> Pr:
+    def create_draft_pr(self, head: str, base: str, title: str, body: str, pause: Callable[[], None]) -> Pr:
         """``Conflict("exists")`` when the PR is already there."""
-    def update_pr(self, number: int, pause: Callable[[], None], *, body: str | None = None, marker: str | None = None, close: bool = False) -> None: ...
+    def update_pr(self, number: int, pause: Callable[[], None], *, body: str | None = None, close: bool = False) -> None: ...
     def set_label(self, number: int, name: str, present: bool, pause: Callable[[], None]) -> None: ...
     def comment(self, number: int, text: str, pause: Callable[[], None]) -> None: ...

@@ -11,7 +11,7 @@ from datetime import datetime
 from urllib.parse import quote
 
 from .. import findings
-from ..state import MARKER, parse_marker
+from ..state import parse_marker
 from . import github_ci
 from .ghapi import GitHub, GitHubError
 from .port import (Ci, Commit, Conflict, ForgeError, Identity, Limits, NotFound, Pr, Setup, Tree)
@@ -64,18 +64,12 @@ def stale_lease(error: GitHubError) -> bool:
 
 
 def pr_of(raw: Mapping, repo: str) -> Pr:
-    """The PR of a ``pulls`` answer: the marker is the last line of the body, which the port's ``body`` does not carry."""
+    """The PR of a ``pulls`` answer; ``body`` is the text as stored, the marker its last line."""
     body = raw.get("body") or ""
-    last = body.rstrip().splitlines()[-1:] or [""]
     head, base = raw.get("head") or {}, raw.get("base") or {}
     return Pr(raw["number"], raw["state"], bool(raw.get("merged_at")), frozenset(l["name"] for l in raw.get("labels", ())), parse_marker(body), head.get("sha"),
-              raw.get("merge_commit_sha"), raw.get("html_url", ""), MARKER.sub("", body.rstrip()).rstrip() + "\n", last[0] if MARKER.fullmatch(last[0]) else None,
+              raw.get("merge_commit_sha"), raw.get("html_url", ""), body,
               head.get("ref") or "", base.get("ref") or "", (head.get("repo") or {}).get("full_name") == repo, bool(raw.get("draft")))
-
-
-def stored(body: str, marker: str | None) -> str:
-    """The body as GitHub holds it: the text, a blank line, the marker as the last line."""
-    return f"{body.rstrip()}\n\n{marker}\n" if marker else body
 
 
 class GitHubForge:
@@ -115,6 +109,9 @@ class GitHubForge:
             if error.status != 404:
                 raise
             return None
+
+    def branch_tip(self, name: str) -> str:
+        return self.gh.get(f"repos/{self.repo}/git/ref/heads/{name}")["object"]["sha"]
 
     def list_branches(self, prefix: str) -> dict[str, str]:
         return {r["ref"].removeprefix("refs/heads/"): r["object"]["sha"] for r in self.gh.pages(f"repos/{self.repo}/git/matching-refs/heads/{prefix}")}
@@ -248,17 +245,17 @@ class GitHubWriter:
             raise
         return tip
 
-    def create_draft_pr(self, head: str, base: str, title: str, body: str, marker: str, pause: Callable[[], None]) -> Pr:
+    def create_draft_pr(self, head: str, base: str, title: str, body: str, pause: Callable[[], None]) -> Pr:
         try:
-            made = self.call(pause, "POST", "pulls", {"title": title, "head": head, "base": base, "body": stored(body, marker), "draft": True})
+            made = self.call(pause, "POST", "pulls", {"title": title, "head": head, "base": base, "body": body, "draft": True})
         except GitHubError as error:
             if error.status == 422 and any("already exists" in str(e.get("message", "")) for e in error.errors if isinstance(e, dict)):
                 raise Conflict("exists", str(error)) from error
             raise
         return Pr(made["number"], "open", False, frozenset(), None, None, url=made.get("html_url") or "")
 
-    def update_pr(self, number: int, pause: Callable[[], None], *, body: str | None = None, marker: str | None = None, close: bool = False) -> None:
-        self.call(pause, "PATCH", f"pulls/{number}", {"state": "closed"} if close else {"body": stored(body, marker)})
+    def update_pr(self, number: int, pause: Callable[[], None], *, body: str | None = None, close: bool = False) -> None:
+        self.call(pause, "PATCH", f"pulls/{number}", {"state": "closed"} if close else {"body": body})
 
     def set_label(self, number: int, name: str, present: bool, pause: Callable[[], None]) -> None:
         if present:
@@ -270,12 +267,19 @@ class GitHubWriter:
         self.call(pause, "POST", f"issues/{number}/comments", {"body": text})
 
 
+REPO_ENV = "GITHUB_REPOSITORY"
+
+
+def default_repo() -> str | None:
+    return os.environ.get(REPO_ENV)
+
+
 def reader(args, publish: bool = False) -> GitHubForge:
     """The read side from the CLI inputs and the environment; ``Setup`` (text, short text for the outputs) when a credential or the repo is missing."""
     token = os.environ.get("GITHUB_TOKEN") if publish else os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if not token:
         raise Setup("set GITHUB_TOKEN (reads)" if publish else "no token, set GH_TOKEN or GITHUB_TOKEN", "no GITHUB_TOKEN")
-    repo = args.repo or os.environ.get("GITHUB_REPOSITORY")
+    repo = args.repo or default_repo()
     if not repo:
         raise Setup("no repo, give --repo or set GITHUB_REPOSITORY", "no repo")
     return GitHubForge(GitHub(token), repo, getattr(args, "app_slug", None), getattr(args, "app_user_id", None), token, None if publish else getattr(args, "clone_url", None),

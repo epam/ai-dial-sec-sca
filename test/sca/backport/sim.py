@@ -107,10 +107,10 @@ class Npm:
             name, version = cmd[2].rsplit("@", 1)
             lock = json.loads((cwd / "package-lock.json").read_text("utf-8"))
             lock["packages"].setdefault(f"node_modules/{name}", {})["version"] = version
-            (cwd / "package-lock.json").write_text(json.dumps(lock, indent=2) + "\n", "utf-8")
+            (cwd / "package-lock.json").write_text(json.dumps(lock, indent=2) + "\n", "utf-8", newline="\n")
             manifest = json.loads((cwd / "package.json").read_text("utf-8"))
             manifest["dependencies"][name] = version
-            (cwd / "package.json").write_text(json.dumps(manifest) + "\n", "utf-8")
+            (cwd / "package.json").write_text(json.dumps(manifest) + "\n", "utf-8", newline="\n")
         return 0, ""
 
 

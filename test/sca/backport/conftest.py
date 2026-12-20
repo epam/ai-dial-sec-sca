@@ -32,7 +32,7 @@ class GitRepo:
                 target.unlink()
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(content)
+                target.write_text(content, newline="\n")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", message, author=author)
         return self.git("rev-parse", "HEAD")

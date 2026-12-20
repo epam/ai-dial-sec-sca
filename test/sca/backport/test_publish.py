@@ -465,7 +465,7 @@ def test_without_an_app_token_a_policy_dry_run_publishes_nothing_and_a_real_run_
     assert "dry-run" in out["codes"] and out["writes"] == stand.doc["planned_writes"] and stand.writes == []
     stand.policy("enabled = true\n")  # the document said dry run, the tip's policy does not
     out = stand.publish(can_write=False, write=writer_of(forge_of(stand.w.fake), stand.w.fake, ""))
-    assert out["codes"][-1] == "failed" and "no write credential" in out["error"] and stand.writes == []
+    assert out["codes"][-1] == "failed" and "no App token" in out["error"] and stand.writes == []
 
 
 @pytest.mark.parametrize("make", [lambda d: {"codes": [*d["codes"], "failed"]}, lambda d: {"error": "the run broke"}])

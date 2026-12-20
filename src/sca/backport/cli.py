@@ -35,7 +35,7 @@ JOBS = {
 
 def add_forge(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--forge", required=True, choices=sorted(ADAPTERS), help="the host of the repo")
-    parser.add_argument("--repo", help="the repo on the host (default: the one the adapter reads from the environment)")
+    parser.add_argument("--repo", help=f"owner/name (default ${github.REPO_ENV})")
 
 
 def add_inputs(parser: argparse.ArgumentParser) -> None:
@@ -295,6 +295,8 @@ def main(argv: Sequence[str] | None = None, prog: str = "sca backport") -> int:
             job_parser.add_argument("paths", nargs="+", type=Path, help="backport.json, publish.json or evaluate.json files, or directories of them")
             job_parser.add_argument("--output-dir", type=Path, help="also write summary.md here (for the step summary of the action)")
     args = parser.parse_args(argv)
+    if getattr(args, "forge", None) and not args.repo:
+        args.repo = ADAPTERS[args.forge].default_repo()
     if args.job == "evaluate":
         return run_evaluate(args)
     if args.job == "run":

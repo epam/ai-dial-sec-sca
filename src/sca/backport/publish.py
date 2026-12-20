@@ -22,6 +22,7 @@ from typing import Any
 from . import bundle, evaluate, gitrepo, hygiene, job, policy, reconcile, render, state, verify
 from .forge import AHEAD, IDENTICAL, Conflict, Forge, ForgeError, ForgeWriter, NotFound, Pr
 from .gitrepo import Git
+from .guard import Guarded
 from .registry import Registry
 from .verify import InfraError, Refusal, Verified
 
@@ -112,6 +113,9 @@ class Publish:
     branch: dict = field(default_factory=dict)
     pr: dict = field(default_factory=dict)
     codes: list[str] = field(default_factory=list)  # codes set on the way that are no failure (``pr: sibling-refresh-failed``)
+
+    def __post_init__(self) -> None:
+        self.write = Guarded(self.write, self.read.limits().protected_paths, self.line, self.lane)  # the trust invariants, whatever the adapter
 
 
 def exit_code(out: Mapping) -> int:
@@ -279,12 +283,10 @@ def proceed(p: Publish, doc: Mapping, pol: policy.Policy, ops: list[str], tip: s
     if not ops:
         return finish(p, doc)
     if not p.can_write:  # the document said dry run, the policy at the tip does not: no write with any other credential
-        raise InfraError("no write credential: the document is a dry run, the policy at the dev tip is not")
+        raise InfraError("no App token: the document is a dry run, the policy at the dev tip is not")
     line = doc["line"]
     if BRANCH_OPS & set(ops):
-        if (now := p.read.branch_sha(f"release-{line}")) is None:
-            raise NotFound(f"no branch release-{line}")
-        if now != doc["base"]["sha"]:
+        if p.read.branch_tip(f"release-{line}") != doc["base"]["sha"]:
             return finish(p, doc, ["line: base-moved"])
     anchor(p, doc, tip)
     if ops == ["close-pr"]:
@@ -465,7 +467,7 @@ def refresh_sibling(p: Publish, number: int | None) -> None:
     if not ours(p, pr := p.read.get_pr(pr.number), p.line, other):
         bad(f"PR {pr.number} is not the backport PR of {p.line} {other}")
     if (text := render.relink(pr.body, p.read, number)) != pr.body:
-        p.write.update_pr(pr.number, paced(p), body=text, marker=pr.marker_line)
+        p.write.update_pr(pr.number, paced(p), body=text)
         p.writes.append({"op": "update-pr", "number": pr.number, "sibling": number})
 
 
@@ -525,16 +527,15 @@ def write_pr(p: Publish, doc: Mapping, body: str, pr: Pr | None, held: bool = Fa
     other priority label removed); a branch that is not rewritten (``blocked``, held by the document or by the PR's label) gets its body
     only. Never ``hold``, ``draft`` or ``state``. Sets ``p.pr``, records each write."""
     line, label = doc["line"], doc["pr"]["label"]
-    text, marker = render.split(body)
     if pr is None:
         try:
-            made = p.write.create_draft_pr(doc["branch"]["name"], f"release-{line}", TITLES[p.lane].format(line=line, dev=p.dev_branch), text, marker, paced(p))
+            made = p.write.create_draft_pr(doc["branch"]["name"], f"release-{line}", TITLES[p.lane].format(line=line, dev=p.dev_branch), body, paced(p))
         except Conflict as error:  # made meanwhile (4.2): update that one
             if error.kind != "exists":
                 raise
             pr = target(p, {**doc, "planned_writes": [{"op": "create-pr"}]}, ["create-pr"])
             if pr is None:
-                raise InfraError("the forge says the PR exists, none is open") from error
+                raise InfraError("GitHub says the PR exists, none is open") from error
         else:
             p.pr = {"number": made.number, "url": made.url or None, "action": "created"}
             p.writes.append({"op": "create-pr", "number": made.number, "labels": []})
@@ -544,8 +545,8 @@ def write_pr(p: Publish, doc: Mapping, body: str, pr: Pr | None, held: bool = Fa
             return
     n, start = pr.number, len(p.writes)
     p.pr = {"number": n, "url": pr.url or None, "action": "none"}  # a rerun finds it done
-    if (pr.body, pr.marker_line) != (text, marker):
-        p.write.update_pr(n, paced(p), body=text, marker=marker)
+    if pr.body != body:
+        p.write.update_pr(n, paced(p), body=body)
         p.writes.append({"op": "update-pr", "number": n})
     if label and not (held or doc["branch"]["action"] == "blocked" or "line: held" in doc["codes"]):
         other = job.label("routine" if label == job.label("critical") else "critical")
