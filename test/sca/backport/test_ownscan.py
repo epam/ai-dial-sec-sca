@@ -31,7 +31,7 @@ def test_own_scan_over_a_recorded_trivy_json_gives_the_ids_of_an_equivalent_arti
         seen.append(sorted(p.relative_to(tree).as_posix() for p in tree.rglob("*") if p.is_file()))
         return GOLDEN
 
-    scan = ownscan.Scanner(runner).scan(Git(git_repo.path), "HEAD")
+    scan = ownscan.Scanner(runner).scan(Git(git_repo.path, protected=()), "HEAD")
     assert seen == [["package-lock.json", "requirements.txt"]]  # only dependency files: no ignore file, no config, no code
     report = {"targets": [], "versions": [{"ref": "1.2.3", "kind": "release", "status": "ok", "targets": [], "vulns": [
         artifact_vuln("CVE-2020-8203", "lodash", "HIGH", "4.17.19", "4.17.15"), artifact_vuln("CVE-2021-23337", "lodash", "HIGH", "4.17.21", "4.17.15"),
@@ -61,7 +61,7 @@ def test_the_result_is_scanned_once_per_commit_and_the_closed_ids_are_the_fixabl
         return {"Results": results}
 
     scanner = ownscan.Scanner(runner)
-    g = Git(git_repo.path)
+    g = Git(git_repo.path, protected=())
     before, after = {f.id for f in scanner.scan(g, base)}, {f.id for f in scanner.scan(g, head)}
     assert sorted(i for i in ("CVE-2020-8203", "CVE-2021-23337", "CVE-2021-44906") if i in before and i not in after) == ["CVE-2020-8203", "CVE-2021-23337"]
     assert after - before == {"CVE-2099-9"}
@@ -130,7 +130,7 @@ POM = """<project><dependencies><dependency><groupId>a</groupId><artifactId>b</a
 
 def test_the_export_strips_repositories_from_poms_and_skips_symlinks(git_repo):
     git_repo.commit("tree", {"pom.xml": POM, "sub/pom.xml": POM, "package-lock.json": "{}"})
-    g = Git(git_repo.path)
+    g = Git(git_repo.path, protected=())
     link = g.raw("hash-object", "-w", "--stdin", input=b"../package-lock.json").stdout.decode().strip()
     g("update-index", "--add", "--cacheinfo", f"120000,{link},linked/package.json")
     git_repo.git("commit", "-q", "-m", "link")

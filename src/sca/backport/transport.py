@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 RETRIES = 3  # a rate-limited answer is retried this many times
-MAX_WAIT = 300  # seconds: a longer wait is not taken (the App token is held while the run sleeps), the call fails
+MAX_WAIT = 300  # seconds: a longer wait is not taken (the write credential is held while the run sleeps), the call fails
 BACKOFF = 60  # seconds, times the number of the retry, when the host gives no Retry-After
 
 

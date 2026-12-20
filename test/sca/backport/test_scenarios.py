@@ -433,7 +433,7 @@ def test_a_failing_line_writes_a_failed_document_and_exits_1(sim):
 
     code, doc, _ = run(no_trivy)  # the after-scan of the deps lane cannot run: the line fails, nothing is skipped silently
     assert code == 1 and doc["codes"] == ["failed"] and "after-scan cannot run" in doc["error"]
-    code, doc, _ = run(clone=lambda dest: gitrepo.clone(str(sim.tmp / "nowhere"), dest))  # a clone that fails is a failed line too
+    code, doc, _ = run(clone=lambda dest: gitrepo.clone(str(sim.tmp / "nowhere"), dest, protected=()))  # a clone that fails is a failed line too
     assert code == 1 and doc["codes"] == ["failed"] and "git clone failed" in doc["error"]
     sim.set_findings([vuln(ID, fixed="4.17.21")], age=timedelta(days=3))  # no findings and no scanner
     assert run(no_trivy)[0] == 1

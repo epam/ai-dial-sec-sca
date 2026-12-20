@@ -121,7 +121,7 @@ def prepare(args: argparse.Namespace, forge: Forge | None, now: datetime | None,
         return pol, None, forge, registry
     found = forge.scan_findings(timedelta(hours=args.scan_max_age_hours), now)
     lines = tuple(args.lines.split(",")) if args.lines else None
-    fetch = gitrepo.partial(*forge.remote(), forge.limits().protected_paths)
+    fetch = gitrepo.partial(*forge.remote(), protected=forge.limits().protected_paths)
     return pol, evaluate.Run(forge, pol, found, args.dev_branch, dev, now, fetch, lines, args.force,
                              base_images=lambda base, images, own: baseimage.fill(forge, base, images, registry, own)), forge, registry
 
@@ -181,7 +181,7 @@ def run_job(args: argparse.Namespace, forge: Forge | None = None, now: datetime 
     gpr = {k: v for k, v in os.environ.items() if k.startswith("GPR_")}
     locks = locks or Locks(python=(entry.toolchain.get("python") if entry else None), env=gpr)
     gradle = gradle or resolve.script_generator(gpr)
-    docs = job.execute(job.Job(forge, args.line, run, clone or (lambda dest: gitrepo.clone(url, dest, auth, forge.limits().protected_paths)), registry,
+    docs = job.execute(job.Job(forge, args.line, run, clone or (lambda dest: gitrepo.clone(url, dest, auth, protected=forge.limits().protected_paths)), registry,
                                runner or ownscan.trivy_runner(args.cache_dir, version=args.trivy_version), scan_image or functools.partial(image.trivy_scan, cache_dir=args.cache_dir), args.output_dir, locks,
                                args.min_release_age_days, args.trivy_version, args.dry_run, gradle, auth))
     for doc in docs:
@@ -219,7 +219,7 @@ def publish_job(args: argparse.Namespace, read: Forge | None = None, write: Any 
     for lane in policy.LANES:  # deps, then image: a failure of one lane leaves the other published
         (args.output_dir / lane).mkdir(parents=True, exist_ok=True)
         outs.append(publish.run(publish.Publish(read, write, args.artifact_dir / lane, args.output_dir / lane / "publish.json",
-                                                args.line, lane, clone=clone or (lambda dest: publish.PublishGit.clone(url, dest, auth, read.limits().protected_paths)), sleep=sleep,
+                                                args.line, lane, clone=clone or (lambda dest: publish.PublishGit.clone(url, dest, auth, protected=read.limits().protected_paths)), sleep=sleep,
                                                 dev_branch=args.dev_branch, dry_run=args.dry_run, can_write=can_write, policy=args.policy, registry=registry or Registry(),
                                                 min_age_days=args.min_release_age_days, now=now or datetime.now(UTC))))
     for out in outs:

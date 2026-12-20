@@ -165,7 +165,7 @@ def properties(w: World, docs: dict[str, dict]) -> None:
 
 def lane_properties(w: World, doc: dict) -> None:
     o = w.sim.origin
-    g = Git(o.path)
+    g = Git(o.path, protected=())
     commits = stack_commits(w, doc)
     w.seen["stack"] |= bool(commits)
     held = {p["sha"] for p in doc["lanes"]["deps"]["picks"] if p["status"] == "held"} if doc["lane"] == "deps" else set()

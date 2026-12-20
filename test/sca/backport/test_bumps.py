@@ -154,7 +154,7 @@ def registry(published=None):
 
 def bump(line, records, registry=None, stack=None, locks=None, **kw):
     stack = stack or line.run()
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     return stack, g, bumps.run(g, stack, list(records), Poms(registry or FakeRegistry(NOW)), locks=locks, registry=registry, **kw)
 
 
@@ -479,7 +479,7 @@ def test_a_package_of_a_shared_position_held_by_new_id_holds_the_whole_position(
 
 def test_a_sibling_that_carries_a_new_id_blames_the_shared_bump_and_the_round_after_holds_it(git_repo):
     line = Line(git_repo, SHARED)
-    g, reg = Git(git_repo.path), published("databind", "core", "annotations")
+    g, reg = Git(git_repo.path, protected=()), published("databind", "core", "annotations")
     records = [rec("CVE-1", JACKSON + "core", "2.15.4", ("2.15.0",))]
     sibling = (norm(JACKSON + "annotations"), "2.15.4")
 
@@ -509,7 +509,7 @@ def test_a_shared_bump_verifies_with_its_moves_line_and_a_tampered_line_is_refus
     records = [rec("CVE-1", JACKSON + "core", "2.15.4", ("2.15.0",)), rec("CVE-2", JACKSON + "databind", "2.15.4", ("2.15.0",))]
     stack, g, out = bump(Line(git_repo, SHARED), records, published("databind", "core", "annotations"), allowed=DEFAULT_REGISTRIES)
     (made,) = out.bumps
-    p = PublishGit(git_repo.path)
+    p = PublishGit(git_repo.path, protected=())
     commits = verify.read(p, stack.base, g("rev-parse", "HEAD"))
     doc = {"lanes": {"deps": {"bumps": [{"package": made.pkg, "from": made.old, "to": made.new, "closes": made.ids, "commit": made.new_sha}]}}}
     verify.check_bump(p, commits)
@@ -654,7 +654,7 @@ def test_a_transitive_bump_verifies_and_a_lock_only_commit_for_a_declared_packag
 
     stack, g, out = bump(transitive_line(git_repo), [rec("CVE-1", "lib")], locks=Locks(lib_runner(tree_lock("1.2.0")), env={}))
     (made,) = out.bumps
-    p = PublishGit(git_repo.path)
+    p = PublishGit(git_repo.path, protected=())
     commits = verify.read(p, stack.base, g("rev-parse", "HEAD"))
     doc = {"lanes": {"deps": {"bumps": [{"package": made.pkg, "from": made.old, "to": made.new, "closes": made.ids, "commit": made.new_sha}]}}}
     verify.check_bump(p, commits)
@@ -674,7 +674,7 @@ def test_a_transitive_commit_that_also_edits_a_manifest_is_refused(git_repo):
     (git_repo.path / "package.json").write_text(parent_manifest().replace("^1.0.0", "^1.0.1"), "utf-8")
     g("add", "-A")
     g("commit", "-q", "--amend", "--no-edit")
-    p = PublishGit(git_repo.path)
+    p = PublishGit(git_repo.path, protected=())
     with pytest.raises(verify.Refusal):
         verify.check_bump(p, verify.read(p, stack.base, g("rev-parse", "HEAD")))
 
@@ -694,7 +694,7 @@ def test_from_and_to_are_the_entries_the_commit_moved_and_verify_derives_the_sam
     stack, g, out = bump(transitive_line(git_repo, nested="2.1.0"), [rec("CVE-1", "lib", "2.1.3", ("2.1.0",))], locks=Locks(r, env={}))
     (made,) = out.bumps
     assert (made.old, made.new, bool(made.new_sha)) == ("2.1.0", "2.1.3", True) and "from 2.1.0 to 2.1.3" in g("log", "-1", "--format=%B", made.new_sha)
-    p = PublishGit(git_repo.path)
+    p = PublishGit(git_repo.path, protected=())
     commits = verify.read(p, stack.base, g("rev-parse", "HEAD"))
     verify.check_bump(p, commits)
     verify.check_messages(p, {"lanes": {"deps": {"bumps": [{"package": "lib", "from": made.old, "to": made.new, "closes": made.ids, "commit": made.new_sha}]}}}, commits)
@@ -708,7 +708,7 @@ def test_an_unaffected_entry_that_moves_too_is_part_of_from_and_to(git_repo):
     stack, g, out = bump(transitive_line(git_repo, nested="2.1.0"), [rec("CVE-1", "lib", "2.1.3", ("2.1.0",))], locks=Locks(r, env={}))
     (made,) = out.bumps
     assert (made.old, made.new) == ("1.0.0", "1.0.1")
-    p = PublishGit(git_repo.path)
+    p = PublishGit(git_repo.path, protected=())
     verify.check_bump(p, verify.read(p, stack.base, g("rev-parse", "HEAD")))
 
 

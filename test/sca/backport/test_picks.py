@@ -39,7 +39,7 @@ class Line:
         return self.repo.commit(message, files, author=author)
 
     def run(self, records=ANY, registry=None, **kw):
-        return picks.run(Git(self.repo.path, (".github/",)), "release", "main", Poms(registry or FakeRegistry(NOW)), list(records), **kw)  # the protected paths of GitHub
+        return picks.run(Git(self.repo.path, protected=(".github/",)), "release", "main", Poms(registry or FakeRegistry(NOW)), list(records), **kw)  # the protected paths of GitHub
 
 
 @pytest.fixture
@@ -57,7 +57,7 @@ def test_full_pick_keeps_author_and_trailer_and_a_part_pick_drops_the_rest(line)
     stack = line.run()
     assert codes(stack) == ["picked: full", "picked: part"]
     assert [p.stack_id for p in stack.picks] == [f"{full}:full", f"{mixed}:part"]
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     first, second = (g("log", "-1", "--format=%B", p.new_sha) for p in stack.picks)
     assert first.endswith(f"(cherry picked from commit {full})\nBackport-lane: deps\nCo-authored-by: Alice <Alice@example.com>")
     assert g("log", "-1", "--format=%an", stack.picks[0].new_sha) == "Alice"
@@ -87,7 +87,7 @@ def test_already_present_by_patch_id_by_trailer_and_by_content(line):
 
 def test_patch_id_and_history(line):
     sha = line.dev("bump", {"package.json": pkg(lodash="^1.1.0")})
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     assert patch_id(g, f"{sha}^1", sha) and patch_id(g, sha, sha) is None
     assert base_history(g, line.root, line.root) == (set(), set())
 
@@ -105,7 +105,7 @@ def test_conflict_in_a_lockfile_only_keeps_the_base_side_and_marks_it(line):
     stack = line.run()
     pick = stack.picks[0]
     assert pick.code == "picked: full" and pick.locks == ["poetry.lock"] and not pick.lock_only
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     assert g("show", "HEAD:poetry.lock") == "lock base" and json.loads(g("show", "HEAD:package.json"))["dependencies"]["lodash"] == "^1.1.0"
     assert pick.stack_id == f"{sha}:full"
 
@@ -125,7 +125,7 @@ def test_conflict_elsewhere_is_skipped_with_the_files_and_no_other_commit_is_a_p
     line.dev("bump six", {"requirements.txt": "six==1.6\n"})
     stack = line.run()
     assert codes(stack) == ["skip: conflict"] and stack.picks[0].detail == ("requirements.txt",)
-    assert Git(line.repo.path)("status", "--porcelain") == ""
+    assert Git(line.repo.path, protected=())("status", "--porcelain") == ""
 
 
 AB = {"requirements.txt": "a==1.0\nb==1.0\n", "package.json": pkg()}
@@ -155,7 +155,7 @@ def test_a_non_closing_commit_before_a_conflicting_closing_pick_is_its_prerequis
     stack = line.run([r for r in ANY if r.pkg == "b"])
     assert attempts == ["bump b", "bump a", "bump b", "bump a", "bump b"] and codes(stack) == ["picked: prerequisite", "picked: full"]  # the last two: the final build of the kept set
     assert stack.picks[0].detail == (f"prerequisite of {closing}",) and stack.picks[0].stack_id == f"{pre}:full" and stack.picks[0].closes == []
-    assert Git(line.repo.path)("show", "HEAD:requirements.txt") == "a==1.1\nb==1.1"
+    assert Git(line.repo.path, protected=())("show", "HEAD:requirements.txt") == "a==1.1\nb==1.1"
 
 
 def test_the_stack_is_restored_when_the_closing_pick_still_conflicts_after_its_prerequisites(git_repo):
@@ -165,7 +165,7 @@ def test_the_stack_is_restored_when_the_closing_pick_still_conflicts_after_its_p
     line.dev("bump b", {"requirements.txt": "a==1.1\nb==1.1\n"})
     stack = line.run([r for r in ANY if r.pkg == "b"])
     assert codes(stack) == ["skip: conflict", "skip: conflict"] and all(p.new_sha is None and p.detail in ((), ("requirements.txt",)) for p in stack.picks)
-    assert stack.head == stack.base and Git(line.repo.path)("status", "--porcelain") == ""
+    assert stack.head == stack.base and Git(line.repo.path, protected=())("status", "--porcelain") == ""
 
 
 def test_a_prerequisite_under_a_hold_is_not_applied_and_the_closing_pick_keeps_its_skip(git_repo):
@@ -218,7 +218,7 @@ def test_two_closing_picks_with_one_prerequisite_apply_it_once(git_repo, monkeyp
     attempts = watch(monkeypatch)
     stack = line.run([r for r in ANY if r.pkg == "b"])
     assert codes(stack) == ["picked: prerequisite", "picked: full", "picked: full"]
-    assert Git(line.repo.path).lines("log", "--format=%s", f"{stack.base}..HEAD").count("bump a") == 1  # one commit of it on the stack
+    assert Git(line.repo.path, protected=()).lines("log", "--format=%s", f"{stack.base}..HEAD").count("bump a") == 1  # one commit of it on the stack
 
 
 def test_the_retry_skips_a_held_prerequisite_and_prunes_the_set_to_the_one_the_closing_pick_needs(git_repo):
@@ -237,7 +237,7 @@ def test_the_retry_skips_a_held_prerequisite_and_prunes_the_set_to_the_one_the_c
     fake.released.update({("pypi", "z", "1.1"): NOW - timedelta(hours=1), ("pypi", "b", "1.1"): NOW - timedelta(days=30), ("pypi", "a", "1.1"): NOW - timedelta(days=30), ("pypi", "y", "1.1"): NOW - timedelta(days=30)})
     stack = line.run([r for r in ANY if r.pkg == "b"], fake, age=hygiene.Age(fake, 3, NOW))
     assert codes(stack) == ["picked: prerequisite", "hold: min-age", "skip: no-closure", "picked: full"] and stack.picks[0].sha == needed and stack.picks[1].sha == young
-    assert Git(line.repo.path)("show", "HEAD:requirements.txt") == text("1.1", "1.1", "1.0", "1.0").rstrip("\n")
+    assert Git(line.repo.path, protected=())("show", "HEAD:requirements.txt") == text("1.1", "1.1", "1.0", "1.0").rstrip("\n")
 
 
 def test_the_rebuild_after_a_failed_prune_trial_leaves_exactly_the_delivered_stack(git_repo):
@@ -246,7 +246,7 @@ def test_the_rebuild_after_a_failed_prune_trial_leaves_exactly_the_delivered_sta
     line.dev("bump p2", {"requirements.txt": "p1==1.1\np2==1.1\nb==1.0\n"})
     line.dev("bump b", {"requirements.txt": "p1==1.1\np2==1.1\nb==1.1\n"})  # needs both (the context lines): dropping the newest one fails the trial
     stack = line.run([r for r in ANY if r.pkg == "b"])
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     assert codes(stack) == ["picked: prerequisite", "picked: prerequisite", "picked: full"] and stack.picks[2].retry_trials >= 2
     assert g.lines("rev-list", "--reverse", f"{stack.base}..HEAD") == [p.new_sha for p in stack.picks] and g("show", "HEAD:requirements.txt") == "p1==1.1\np2==1.1\nb==1.1"
     assert g("status", "--porcelain") == ""
@@ -285,7 +285,7 @@ def test_part_pick_ignores_conflicts_in_files_it_drops(line):
     line.base("base code", {"src/a.js": "base\n"})
     line.dev("code and bump", {"src/a.js": "dev\n", "package.json": pkg(lodash="^1.1.0")})
     stack = line.run()
-    assert codes(stack) == ["picked: part"] and Git(line.repo.path)("show", "HEAD:src/a.js") == "base"
+    assert codes(stack) == ["picked: part"] and Git(line.repo.path, protected=())("show", "HEAD:src/a.js") == "base"
 
 
 def test_merge_commits_are_picked_against_the_first_parent(line):
@@ -297,7 +297,7 @@ def test_merge_commits_are_picked_against_the_first_parent(line):
     repo.git("merge", "-q", "--no-ff", "-m", "merge side", "side")
     stack = line.run()
     assert [(p.subject, p.code) for p in stack.picks] == [("merge side", "picked: full")]
-    assert json.loads(Git(repo.path)("show", "HEAD:package.json"))["dependencies"]["lodash"] == "^1.2.0"
+    assert json.loads(Git(repo.path, protected=())("show", "HEAD:package.json"))["dependencies"]["lodash"] == "^1.2.0"
 
 
 def test_renames_are_judged_per_path(line):
@@ -318,7 +318,7 @@ def test_holds_leave_the_tree_alone(line):
     stack = line.run()
     assert codes(stack) == ["hold: major", "hold: new-direct-dep", "hold: pm-config", "hold: build-logic"]
     assert stack.picks[0].detail[0].pkg == "lodash" and stack.picks[1].detail == ("left",) and stack.picks[2].detail == (".npmrc",)
-    assert stack.head == stack.base and Git(line.repo.path)("status", "--porcelain") == ""
+    assert stack.head == stack.base and Git(line.repo.path, protected=())("status", "--porcelain") == ""
 
 
 def test_closes_links_the_fixable_ids_a_pick_fixes(line):
@@ -359,8 +359,8 @@ def test_closure_is_decided_by_version_math_before_the_stack_exists(line):
 
 
 def test_clone_gives_a_working_checkout_source(line, tmp_path):
-    g = clone(line.repo.path, tmp_path / "clone")
-    assert g("rev-parse", "origin/main") == Git(line.repo.path)("rev-parse", "main")
+    g = clone(line.repo.path, tmp_path / "clone", protected=())
+    assert g("rev-parse", "origin/main") == Git(line.repo.path, protected=())("rev-parse", "main")
 
 
 POM = "<project><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId><version>%s</version></dependency></dependencies></project>\n"
@@ -405,17 +405,17 @@ def test_a_wrapper_change_without_a_checksum_is_held(git_repo):
 
 
 def test_a_failing_cherry_pick_is_an_error_and_leaves_the_tree_clean(line):
-    blob = Git(line.repo.path)("rev-parse", "HEAD:package.json")
+    blob = Git(line.repo.path, protected=())("rev-parse", "HEAD:package.json")
     with pytest.raises(RuntimeError, match="cherry-pick"):
-        picks.apply(Git(line.repo.path), picks.Pick(blob, "x", ["package.json"]), [], [], lambda f: f == "package.json")
-    assert Git(line.repo.path)("status", "--porcelain") == ""
+        picks.apply(Git(line.repo.path, protected=()), picks.Pick(blob, "x", ["package.json"]), [], [], lambda f: f == "package.json")
+    assert Git(line.repo.path, protected=())("status", "--porcelain") == ""
 
 
 def test_a_lockfile_deleted_in_base_is_not_restored_by_a_mixed_pick(line):
     line.base("base drops the lock", {"poetry.lock": None})
     line.dev("bump with lock", {"package.json": pkg(lodash="^1.1.0"), "poetry.lock": "lock dev\n"})
     stack = line.run()
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     assert codes(stack) == ["picked: full"] and stack.picks[0].locks == ["poetry.lock"]
     assert g.show("HEAD", "poetry.lock") == "" and json.loads(g("show", "HEAD:package.json"))["dependencies"]["lodash"] == "^1.1.0"
 
@@ -465,14 +465,14 @@ def test_picks_are_listed_in_the_order_of_their_commits_after_a_prerequisite_ret
     line.dev("bump lodash", {"package.json": pkg(lodash="^1.1.0")})
     line.dev("bump b", {"requirements.txt": "a==1.1\nb==1.1\n"})
     stack = line.run([r for r in ANY if r.pkg in ("b", "lodash")])
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     assert [p.subject for p in stack.picks] == ["bump lodash", "bump a", "bump b"] and codes(stack) == ["picked: full", "picked: prerequisite", "picked: full"]
     assert [p.new_sha for p in stack.picks] == g.lines("rev-list", "--reverse", f"{stack.base}..HEAD")
 
 
 def test_patch_ids_do_not_depend_on_user_diff_config(line):
     sha = line.dev("bump", {"package.json": pkg(lodash="^1.1.0")})
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     before = patch_id(g, f"{sha}^1", sha), base_history(g, line.root, sha)[0]
     for key, value in (("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true"), ("color.ui", "always"), ("diff.renames", "copies"), ("diff.algorithm", "patience")):
         line.repo.git("config", key, value)

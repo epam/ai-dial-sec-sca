@@ -43,7 +43,7 @@ def test_a_rename_of_a_dependency_file_counts_with_its_old_path(git_repo):
     root = git_repo.commit("root", {"svc/package.json": "{}", "README.md": "x"})
     git_repo.commit("rename", {"svc/package.json": None, "svc/manifest.txt": "{}"})
     git_repo.commit("docs", {"README.md": "y"})
-    g = gitrepo.Git(git_repo.path)
+    g = gitrepo.Git(git_repo.path, protected=())
     assert chain(g, root, "HEAD")[0][1] == ["svc/manifest.txt", "svc/package.json"] and len(find(g, root, "HEAD").eligible) == 1
 
 
@@ -56,7 +56,7 @@ def test_there_are_no_caps_on_files_or_commits():
 
 def test_the_partial_fetch_gives_the_same_candidates_without_blobs():
     w, first, second, merge = merged_world()
-    g = gitrepo.partial(f"file://{w.url}")(w.base["1.2"], merge)
+    g = gitrepo.partial(f"file://{w.url}", protected=())(w.base["1.2"], merge)
     assert find(g, w.base["1.2"], merge) == find(w.git, w.base["1.2"], merge)
     assert "blob" not in g("cat-file", "--batch-all-objects", "--batch-check").split() and "commit" in g("cat-file", "--batch-all-objects", "--batch-check")
 
@@ -64,7 +64,7 @@ def test_the_partial_fetch_gives_the_same_candidates_without_blobs():
 def test_a_later_fetch_sends_only_what_is_new():
     w = World()
     a = w.dev_commit(files=["package.json"])
-    fetch = gitrepo.partial(f"file://{w.url}")
+    fetch = gitrepo.partial(f"file://{w.url}", protected=())
     g = fetch(a)
     before = len(g.lines("cat-file", "--batch-all-objects", "--batch-check"))
     b = w.dev_commit(files=["pom.xml"])

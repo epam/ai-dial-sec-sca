@@ -57,7 +57,7 @@ def test_publish_with_a_scratch_clone_that_cannot_write_to_its_remote_succeeds(t
     gone = tmp_path / "no" / "remote"  # a path that fails on any access: a push (or a fetch) would fail
 
     def clone(dest):
-        g = PublishGit.clone(str(w.origin.path), dest)
+        g = PublishGit.clone(str(w.origin.path), dest, protected=())
         for key in ("url", "pushurl"):
             g.raw("config", f"remote.origin.{key}", str(gone))
         return g

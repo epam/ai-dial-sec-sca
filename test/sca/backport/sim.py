@@ -245,7 +245,7 @@ class Sim:
             check("backport-publish", result)
             assert ("line: write-conflict" in result["codes"]) == ("note" in result and "policy" not in result["note"])
         assert code == (1 if any("failed" in r["codes"] for r in self.published.values()) else 0)
-        trusted(self.log[start:], self.world.prs())
+        trusted(self.log[start:], self.world.prs(), tuple(p.lower() for p in self.protected))
         self.world.check_wire(mark, self.log[start:])
         tips = {name: self.tip(name) for name in LANES}  # before the first sync resets the refs of the other lane to the local ones
         for name in LANES:

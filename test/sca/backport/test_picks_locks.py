@@ -36,7 +36,7 @@ def line(git_repo):
 
 
 def run(line, runner, records=(*ANY, *OTHERS), **kw):
-    return picks.run(Git(line.repo.path), "release", "main", Poms(FakeRegistry(NOW)), list(records), locks=Locks(runner, env={}), **kw)
+    return picks.run(Git(line.repo.path, protected=()), "release", "main", Poms(FakeRegistry(NOW)), list(records), locks=Locks(runner, env={}), **kw)
 
 
 def lf(text):
@@ -66,7 +66,7 @@ def test_a_lock_conflict_keeps_the_base_side_and_regenerates_the_lock_into_the_p
     assert (pick.code, pick.locks, pick.sha) == ("picked: full", [LOCK], dev)
     assert r.commands()[0] == "npm install --package-lock-only --ignore-scripts --no-audit --no-fund"
     assert r.calls[0][1] == line.repo.path
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     assert json.loads(g.show(pick.new_sha, LOCK))["note"] == "regenerated" and lf(g.show(pick.new_sha, "package.json")) == manifest("1.1.0")
     assert g("status", "--porcelain") == ""
     assert [i["path"] for i in stack.lockfiles] == [LOCK] and stack.lockfiles[0]["entries_without_integrity"] == 0
@@ -81,7 +81,7 @@ def test_a_failed_regeneration_is_skip_lock_with_the_ids_not_applied_and_is_not_
     assert (pick.code, pick.detail[0], pick.new_sha, pick.not_applied) == ("skip: lock", LOCK, None, ["CVE-1", "CVE-2"])
     assert "npm install --package-lock-only" in pick.detail[1]  # the reason of the regeneration is kept
     assert len(r.commands()) == 1  # no retry of a regeneration: the only retry of a pick is the prerequisite one (5.2 rule 6)
-    assert Git(line.repo.path)("rev-parse", "HEAD") == stack.base and stack.unsolved == {}
+    assert Git(line.repo.path, protected=())("rev-parse", "HEAD") == stack.base and stack.unsolved == {}
 
 
 def test_a_failed_prerequisite_retry_on_the_skip_lock_path_restores_the_tree_the_lock_and_the_index(git_repo):
@@ -91,7 +91,7 @@ def test_a_failed_prerequisite_retry_on_the_skip_lock_path_restores_the_tree_the
     line.dev("bump lodash", {"package.json": manifest("1.2.0", m="1.0.0", q="1.0.1"), LOCK: npm_lock("1.2.0", q="2")})
     r = runner(regen=lambda cwd: '"^1.2.0"' in (cwd / "package.json").read_text("utf-8"))  # the regeneration fails for the closing pick only
     stack = run(line, r, RECORDS)
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     assert [p.code for p in stack.picks] == ["skip: no-closure", "skip: lock"] and stack.picks[1].not_applied == ["CVE-1", "CVE-2"]
     assert len(r.commands()) >= 2  # the closing pick and the prerequisite regenerated the lock before the stack was restored
     assert g("rev-parse", "HEAD") == stack.base and g("status", "--porcelain") == "" and g("diff", "--cached", "--name-only") == ""
@@ -111,7 +111,7 @@ def test_a_final_build_that_fails_under_the_lock_regeneration_restores_everythin
             return True
     r = runner(regen=regen)
     stack = run(line, r, RECORDS)
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     assert len(calls) == 2 and [p.code for p in stack.picks] == ["skip: no-closure", "skip: lock"] and stack.picks[1].retry_trials == 1
     assert all(p.new_sha is None and p.locks == [] for p in stack.picks) and stack.picks[1].not_applied == ["CVE-1", "CVE-2"]
     assert g("rev-parse", "HEAD") == stack.base and g("status", "--porcelain") == "" and lf(g.show("HEAD", LOCK)) == npm_lock("1.0.5", q="1")
@@ -125,7 +125,7 @@ def test_the_solver_check_reverts_the_newest_lock_only_pick_and_repeats(line):
     assert [(p.sha, p.code) for p in stack.picks] == [(good, "picked: full"), (bad1, "revert: solver"), (bad2, "revert: solver")]
     assert all("npm ci --dry-run" in p.detail[0] and "boom" in p.detail[0] for p in stack.picks[1:])  # a reverted pick says why
     assert stack.unsolved == {} and stack.lockfiles[0]["entries"] == 2
-    assert json.loads(Git(line.repo.path).show("HEAD", LOCK))["packages"].keys() == {"", "node_modules/lodash", "node_modules/a"}
+    assert json.loads(Git(line.repo.path, protected=()).show("HEAD", LOCK))["packages"].keys() == {"", "node_modules/lodash", "node_modules/a"}
 
 
 def test_no_lock_only_pick_left_demotes_the_tier_and_keeps_the_stack(line):
@@ -173,7 +173,7 @@ def test_a_lock_only_commit_whose_lock_does_not_parse_closes_nothing(line):
 
 def test_a_changed_lock_that_does_not_parse_demotes_when_no_lock_only_pick_is_left_with_or_without_locks(line):
     line.dev("bump with a broken lock", {"package.json": manifest("1.1.0"), LOCK: BROKEN})
-    for stack in (run(line, runner()), picks.run(Git(line.repo.path), "release", "main", Poms(FakeRegistry(NOW)), list(ANY))):  # allowed is None, no locks
+    for stack in (run(line, runner()), picks.run(Git(line.repo.path, protected=()), "release", "main", Poms(FakeRegistry(NOW)), list(ANY))):  # allowed is None, no locks
         assert [p.code for p in stack.picks] == ["picked: full"]
         assert list(stack.unsolved) == [LOCK] and "packages table" in stack.unsolved[LOCK]
 
@@ -206,7 +206,7 @@ def test_an_entry_the_dev_lockfile_still_has_is_not_a_new_source(line):
     first = line.dev("custom host", {LOCK: npm_lock("1.0.9", host="evil.example.com")})
     stack = run(line, runner(), allowed=DEFAULT_REGISTRIES)
     assert [(p.sha, p.code) for p in stack.picks] == [(first, "picked: full")]
-    assert [p.code for p in picks.run(Git(line.repo.path), "release", "main", Poms(FakeRegistry(NOW)), list(ANY)).picks] == ["picked: full"]  # off without ``allowed``
+    assert [p.code for p in picks.run(Git(line.repo.path, protected=()), "release", "main", Poms(FakeRegistry(NOW)), list(ANY)).picks] == ["picked: full"]  # off without ``allowed``
 
 
 def test_an_unparsable_lock_is_a_hold_unsupported_lock(line):
@@ -222,7 +222,7 @@ def test_an_unsupported_own_lockfile_skips_that_lane_and_the_other_lanes_continu
     stack = run(line, runner())
     assert stack.line_codes == ["line: unsupported-lock (npm)"]
     assert [(p.sha, p.code) for p in stack.picks] == [(mixed, "picked: part")]
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     assert lf(g.show("HEAD", "package.json")) == manifest() and lf(g.show("HEAD", "requirements.txt")) == "six==1.1\n"
 
 

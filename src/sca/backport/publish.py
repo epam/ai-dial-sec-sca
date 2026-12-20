@@ -49,8 +49,8 @@ class PublishGit(Git):
     """The scratch clone of ``publish``: plumbing only, no checkout. ``credential`` (``Forge.remote``: the environment of a call that sends the read
     credential as an HTTP header) goes into the one call that passes ``auth=True``; ``allow`` names the one transport (``file`` or ``https``) a call may use."""
 
-    def __init__(self, path: Path | str, credential: Mapping[str, str] | None = None, protected: tuple[str, ...] = ()) -> None:
-        super().__init__(path, protected)
+    def __init__(self, path: Path | str, credential: Mapping[str, str] | None = None, *, protected: tuple[str, ...]) -> None:
+        super().__init__(path, protected=protected)
         self.credential = credential
 
     def raw(self, *args: str, input: bytes | None = None, check: bool = True, allow: str | None = None, auth: bool = False,
@@ -76,9 +76,9 @@ class PublishGit(Git):
                 raise InfraError(f"{sha} is not in origin")
 
     @classmethod
-    def clone(cls, url: str, path: Path | str, credential: Mapping[str, str] | None = None, protected: tuple[str, ...] = ()) -> PublishGit:
+    def clone(cls, url: str, path: Path | str, credential: Mapping[str, str] | None = None, *, protected: tuple[str, ...]) -> PublishGit:
         """A clone without checkout over ``https`` (with the read credential) or of a local path (the test seam)."""
-        g = cls(path, credential, protected)
+        g = cls(path, credential, protected=protected)
         done = g.raw("clone", "-q", "--no-checkout", str(url), str(path), check=False, allow="https" if str(url).startswith("https://") else "file",
                      auth=True, cwd=Path(path).parent)
         if done.returncode:

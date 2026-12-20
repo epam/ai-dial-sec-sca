@@ -94,7 +94,7 @@ class Recording:
         self.inner.prepare()
 
     def write_branch(self, name, prev, parent, source, commits, pause):
-        self.log.append(w := Write("write_branch", name, {"prev": prev, "parent": parent, "commits": len(commits)}))
+        self.log.append(w := Write("write_branch", name, {"prev": prev, "parent": parent, "commits": len(commits), "paths": [e.path for c in commits for e in c.entries]}))
         w.info["tip"] = self.inner.write_branch(name, prev, parent, source, commits, pause)
         return w.info["tip"]
 
@@ -117,18 +117,20 @@ class Recording:
         self.inner.comment(number, text, pause)
 
 
-def trusted(log: list[Write], prs: list) -> None:
+def trusted(log: list[Write], prs: list, protected: tuple[str, ...]) -> None:
     """The trust allow-list at the port, over the writes of one publish and the PRs of the host after it: a branch is written only as
-    ``sca-backport/<lane>/<release branch>``; a PR is created as a draft, from such a branch into a release branch; the other PR verbs
+    ``sca-backport/<lane>/<release branch>`` and no written commit touches a ``protected`` path; a PR is created as a draft, from such a branch into a release branch; the other PR verbs
     touch a PR that was created in this run or is a backport PR of the host, never the hold label, a close carries no body."""
     created, backport = set(), {p.number for p in prs if BRANCH.fullmatch(p.head) and p.base.startswith("release-")}
     for w in log:
         if w.verb == "write_branch":
             assert BRANCH.fullmatch(w.target), w
+            assert not [p for p in w.info["paths"] if p.lower().startswith(protected)], w
         elif w.verb == "create_draft_pr":
             assert BRANCH.fullmatch(w.target) and w.info["base"].startswith("release-"), w
-            created.add(w.info["number"])
-            assert next(p for p in prs if p.number == w.info["number"]).draft, w
+            if "number" in w.info:  # the host answered
+                created.add(w.info["number"])
+                assert next(p for p in prs if p.number == w.info["number"]).draft, w
         else:
             assert w.target in created | backport, w
             if w.verb == "set_label":

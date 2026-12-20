@@ -74,7 +74,7 @@ class Made(World):
                 repo.git("commit", "-q", "--author", image.AUTHOR, "-m", f"fix(image): refresh the base image of {path}\n\nBackport-Image: {path}@{DIGEST}\nBackport-lane: image")
             stack, made = None, None
         else:
-            g = Git(repo.path)
+            g = Git(repo.path, protected=())
             runner = Runner({"npm": "10.9.2"}, {"npm install lodash@": targeted("lodash", "1.2.0"), "npm install ms@": targeted("ms", "2.1.3")})
             locks, poms = Locks(runner, env={}), Poms(FakeRegistry(NOW))
             records = [rec("CVE-0", fixed="1.1.0", installed=("1.0.0",)), rec("CVE-1", fixed="1.2.0", installed=("1.1.0",)), rec("CVE-2", "ms", "2.1.3", ("2.0.0",)), rec("CVE-3", JACKSON, "2.15.4", ("2.15.0",))]
@@ -85,14 +85,14 @@ class Made(World):
         self.work = tmp / "work"
         subprocess.run(["git", "clone", "-q", "--no-checkout", str(repo.path), str(self.work)], check=True, capture_output=True)
         self.git("fetch", "-q", str(self.path), f"refs/heads/{picks.BRANCH}:refs/heads/orig")
-        self.commits = verify.read(PublishGit(self.work), self.base, self.git("rev-parse", "orig"))
+        self.commits = verify.read(PublishGit(self.work, protected=()), self.base, self.git("rev-parse", "orig"))
         self.doc = {"lane": lane, "stack": reconcile.stack_of(c.message for c in self.commits), "lockfiles": result.lockfiles(stack, made) if made else [],
                     "lanes": {"deps": {"bumps": [{"package": b.pkg, "from": b.old, "to": b.new, "closes": b.ids, "commit": b.new_sha} for b in made.bumps]}} if made else {"image": {}}}
         self.origin, self.registry = repo.path, Aged()
 
     def scratch(self) -> PublishGit:
         self.n += 1
-        return PublishGit.clone(str(self.repo.path), self.tmp / f"scratch{self.n}")
+        return PublishGit.clone(str(self.repo.path), self.tmp / f"scratch{self.n}", protected=())
 
 
 @pytest.fixture(scope="module")
@@ -253,12 +253,12 @@ def test_a_part_pick_keeps_the_dependency_files_of_the_live_ecosystems_only(git_
     ``requirements.txt`` as a part pick of ``requirements.txt``; verify takes the same selection (``files.unsupported_lines``)."""
     line = Line(git_repo, {"package.json": manifest(), "yarn.lock": "x\n", "requirements.txt": "six==1.0\n"})
     dev = line.dev("bump", {"package.json": manifest("1.1.0"), "requirements.txt": "six==1.2\n"})
-    g = Git(git_repo.path)
+    g = Git(git_repo.path, protected=())
     stack = picks.run(g, "release", "main", Poms(FakeRegistry(NOW)), [rec("CVE-9", "six", "1.2", ("1.0",))])
     assert [(p.code, p.sha) for p in stack.picks] == [("picked: part", dev)]
     base = git_repo.git("rev-parse", "release")
     git_repo.git("bundle", "create", str(tmp_path / "s.bundle"), picks.BRANCH, f"^{base}")
-    scratch = PublishGit.clone(str(git_repo.path), tmp_path / "scratch")
+    scratch = PublishGit.clone(str(git_repo.path), tmp_path / "scratch", protected=())
     tip = bundle.unpack(scratch, tmp_path / "s.bundle", base, dev_sha=dev)
     commits = verify.read(scratch, base, tip)
     assert [e.path for e in commits[0].entries] == ["requirements.txt"]
