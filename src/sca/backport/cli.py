@@ -29,7 +29,7 @@ MATRIX = (evaluate.RUN, evaluate.OWN_SCAN, evaluate.REFRESH_BODY, evaluate.CLOSE
 JOBS = {
     "evaluate": "decide whether the lanes of a line need a run (need hash, triggers, evaluate.json)",
     "run": "build the backport of a line, one directory per lane: deps/, image/ (backport.json, pr-body.md, stack.bundle)",
-    "publish": "verify the result and write the branch and the draft PR of each lane (reads with GITHUB_TOKEN, writes with SCA_APP_TOKEN)",
+    "publish": "verify the result and write the branch and the draft PR of each lane (reads with GITHUB_TOKEN, writes with SCA_APP_TOKEN, which a dry run does not need)",
     "summary": "one row per line for the job summary",
 }
 
@@ -199,9 +199,9 @@ def publish_job(args: argparse.Namespace, read: GitHub | None = None, write: Git
     """``sca backport publish``: verify the artifact and write the branch and the PR; ``publish.json`` says what was done. The hooks are for
     the tests (two clients over one fake, a clone of a local origin)."""
     token, app = os.environ.get("GITHUB_TOKEN"), os.environ.get("SCA_APP_TOKEN")
-    if read is None and not token or write is None and not app and not args.dry_run:
-        print("failed: set GITHUB_TOKEN (reads) and SCA_APP_TOKEN (writes)", file=sys.stderr)
-        write_outputs(args.output_dir, "publish", 2, "no GITHUB_TOKEN or SCA_APP_TOKEN", status="failed", **{"pr-urls": ""})
+    if read is None and not token:  # no SCA_APP_TOKEN is no failure here: the action mints none for a dry run, and a lane that must write then fails
+        print("failed: set GITHUB_TOKEN (reads)", file=sys.stderr)
+        write_outputs(args.output_dir, "publish", 2, "no GITHUB_TOKEN", status="failed", **{"pr-urls": ""})
         return 2
     if not args.repo:
         print("failed: no repo, give --repo or set GITHUB_REPOSITORY", file=sys.stderr)
@@ -222,7 +222,7 @@ def publish_job(args: argparse.Namespace, read: GitHub | None = None, write: Git
         (args.output_dir / lane).mkdir(parents=True, exist_ok=True)
         outs.append(publish.run(publish.Publish(read, write, args.repo, args.artifact_dir / lane, Identity(args.app_slug, user_id), args.output_dir / lane / "publish.json",
                                                 args.line, lane, clone=clone or (lambda dest: publish.PublishGit.clone(url, dest, token)), sleep=sleep,
-                                                dev_branch=args.dev_branch, dry_run=args.dry_run, policy=args.policy, registry=registry or Registry(),
+                                                dev_branch=args.dev_branch, dry_run=args.dry_run, can_write=bool(app or write), policy=args.policy, registry=registry or Registry(),
                                                 min_age_days=args.min_release_age_days, now=now or datetime.now(UTC))))
     for out in outs:
         print(f"{out['line']}\t{out['lane']}\t{', '.join(out['codes']) or 'none'}\tbranch={out['branch']['action']} pr={out['pr']['action']}"

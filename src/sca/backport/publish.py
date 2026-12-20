@@ -107,6 +107,7 @@ class Publish:
     sleep: Callable[[float], None] = time.sleep
     dev_branch: str = "development"
     dry_run: bool = False
+    can_write: bool = True  # False: no App token (the action mints none when the document says dry run); a write is then an infra error
     policy: Path | None = None  # a local policy file instead of the one at the dev branch tip
     registry: Any = field(default_factory=Registry)
     min_age_days: int = 3
@@ -294,6 +295,8 @@ def proceed(p: Publish, doc: Mapping, pol: policy.Policy, ops: list[str], tip: s
         return finish(p, doc, ["dry-run"], writes=doc["planned_writes"])
     if not ops:
         return finish(p, doc)
+    if not p.can_write:  # the document said dry run, the policy at the tip does not: no write with any other token
+        raise InfraError("no App token: the document is a dry run, the policy at the dev tip is not")
     line = doc["line"]
     if BRANCH_OPS & set(ops) and p.read.get(f"repos/{p.repo}/git/ref/heads/release-{line}")["object"]["sha"] != doc["base"]["sha"]:
         return finish(p, doc, ["line: base-moved"])

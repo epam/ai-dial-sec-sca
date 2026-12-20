@@ -21,7 +21,7 @@ inputs:
     description: The development branch
     default: development
   dry-run:
-    description: "true: verify and list the planned writes, mint no token, write nothing; the policy can also turn it on"
+    description: "true: verify and list the planned writes, mint no token, write nothing; the policy can also turn it on (the token is then minted only when a document of the artifact says it is not a dry run)"
     default: "false"
   min-release-age-days:
     description: As given to sca_backport run
@@ -49,11 +49,28 @@ runs:
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.12"
+    # A scheduled run gets dry-run=false while the policy can make it a dry run: the run job wrote that into the documents. Skipping the mint
+    # can only prevent a write; publish decides by the flag and the policy at the dev tip, and fails when it must write without a token
+    - name: Read the dry-run flag
+      id: flag
+      shell: bash
+      env:
+        PYTHON: ${{ steps.python.outputs.python-path }}
+        ARTIFACT_DIR: ${{ inputs.artifact-dir }}
+        DRY_RUN: ${{ inputs.dry-run }}
+      run: |
+        "$PYTHON" -I -c '
+        import json, os, sys
+        from pathlib import Path
+        docs = [Path(os.environ["ARTIFACT_DIR"], lane, "backport.json") for lane in ("deps", "image")]
+        flags = [json.loads(d.read_text("utf-8")).get("dry_run") is True for d in docs if d.is_file()]
+        print("dry=" + str(os.environ["DRY_RUN"] == "true" or (bool(flags) and all(flags))).lower())
+        ' >> "$GITHUB_OUTPUT"
     # The token is scoped to the repo the workflow runs in (no owner, no repositories) and to two permissions; it goes
     # to the publish step only, never into an output
     - name: Mint the App token
       id: mint
-      if: inputs.dry-run != 'true'
+      if: steps.flag.outputs.dry != 'true'
       uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
       with:
         client-id: ${{ inputs.app-client-id }}

@@ -48,7 +48,7 @@ def test_the_write_side_installs_nothing_and_checks_nothing_out():
 def test_the_token_is_scoped_to_the_repo_and_two_permissions_and_reaches_the_publish_step_only():
     (mint,) = [s for s in steps(WRITE) if s.get("id") == "mint"]
     assert set(mint["with"]) == {"client-id", "private-key", "permission-contents", "permission-pull-requests"}
-    assert mint["with"]["permission-contents"] == mint["with"]["permission-pull-requests"] == "write" and mint["if"] == "inputs.dry-run != 'true'"
+    assert mint["with"]["permission-contents"] == mint["with"]["permission-pull-requests"] == "write" and mint["if"] == "steps.flag.outputs.dry != 'true'"
     assert where(WRITE, "SCA_APP_TOKEN") == {"publish"} and "mint" not in str(load(WRITE)["outputs"]) and "token" not in str(load(WRITE)["outputs"])
 
 

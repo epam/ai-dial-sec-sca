@@ -30,9 +30,8 @@ def test_publish_documents_its_inputs_and_needs_both_tokens(capsys, monkeypatch,
         main(["backport", "publish", "--artifact-dir", str(tmp_path)])  # the App identity is required
     for name in ("GITHUB_TOKEN", "SCA_APP_TOKEN", "GH_TOKEN"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("GITHUB_TOKEN", "read")
     assert main(["backport", "publish", "--artifact-dir", str(tmp_path), "--repo", REPO, "--line", "1.2", "--app-slug", "app", "--app-user-id", "1", "--output-dir", str(tmp_path / "o")]) == 2
-    assert "SCA_APP_TOKEN" in capsys.readouterr().err
+    assert "GITHUB_TOKEN" in capsys.readouterr().err
     assert json.loads((tmp_path / "o" / "outputs.json").read_text())["outputs"] == {"status": "failed", "pr-urls": ""}
 
 
