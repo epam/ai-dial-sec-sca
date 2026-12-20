@@ -435,3 +435,21 @@ def test_uv_gets_the_derived_python_unless_the_policy_has_one(tmp_path):
     assert Locks(runner).check(root, "uv.lock") is None
     assert runner.calls[-1][2]["UV_PYTHON"] == "3.12"
     assert Locks(Runner(), python="3.14").check(root, "uv.lock") is None
+
+
+def test_a_poetry_targeted_update_is_checked_against_the_target_like_npm_and_uv(tmp_path):
+    lock = (DATA / "poetry-2.lock").read_text("utf-8")
+    versions = {"poetry": "Poetry (version 2.1.0)"}
+
+    def lands(version):  # what ``poetry update aiohttp --lock`` locks
+        def write(cwd):
+            (cwd / "poetry.lock").write_text(lock.replace('name = "aiohttp"\nversion = "3.14.3"', f'name = "aiohttp"\nversion = "{version}"'), "utf-8")
+
+        return write
+
+    for version, ok in (("3.14.4", True), ("3.15.0", False), ("3.14.3", False)):
+        root = tree(tmp_path / version, {"pyproject.toml": "", "poetry.lock": lock})
+        runner = Runner(versions, {"poetry update aiohttp --lock": lands(version)})
+        why = Locks(runner).update(root, "poetry.lock", "aiohttp", "3.14.4")
+        assert runner.commands() == ["poetry update aiohttp --lock"]
+        assert (why is None) if ok else (why == f"aiohttp is locked at {version}, not 3.14.4")
