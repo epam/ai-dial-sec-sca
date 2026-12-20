@@ -454,10 +454,10 @@ def test_a_failed_scan_keeps_the_commit_and_gives_not_predicted_and_so_does_an_o
     assert len(own.commits) == 1 and own.expected == {} and not own.predicted
 
 
-def test_a_successful_scan_that_predicts_no_id_makes_no_commit_and_the_ids_stay_image_unfixed(git_repo):
+def test_a_successful_scan_that_predicts_no_id_makes_no_commit_and_the_ids_are_no_fix_on_an_unknown_released_digest(git_repo):
     git, base = repo(git_repo, {"Dockerfile": "FROM node:20\n"})
     lane = image.run(git, base, {"app": D3}, [os_rec("CVE-1")], _reg(), lambda ref, platform=None: scanned({"CVE-1"}))
-    assert lane.commits == [] and lane.expected == {} and lane.reasons == {"CVE-1": "image-unfixed"} and lane.predicted
+    assert lane.commits == [] and lane.expected == {} and lane.reasons == {"CVE-1": "no-fix"} and lane.predicted
     assert git_repo.git("rev-parse", "HEAD") == base and git_repo.git("status", "--porcelain") == ""
 
 
@@ -544,3 +544,13 @@ def test_unknown_released_digests_give_a_pin_only_commit_and_a_known_equal_one_i
     git2, base2 = repo(git_repo, {"Dockerfile": "FROM node:20\n"})
     lane = image.run(git2, base2, {"app": D3}, [os_rec("CVE-1")], _reg(), no_scan, released={"docker.io/library/node:20": D1})
     assert lane.commits == [] and lane.reasons == {"CVE-1": "no-fix"}
+
+
+def test_a_pin_that_closes_nothing_on_an_unknown_released_digest_is_no_fix_not_image_unfixed(git_repo):
+    git, base = repo(git_repo, {"Dockerfile": "FROM node:20\n"})
+    still = lambda ref, platform=None: scanned(["CVE-1"])
+    lane = image.run(git, base, {"app": D3}, [os_rec("CVE-1")], _reg(), still, released={})
+    assert lane.commits == [] and lane.reasons == {"CVE-1": "no-fix"}
+    git2, base2 = repo(git_repo, {"Dockerfile": f"FROM node:20@{D3}\n"})  # a pinned FROM is proven by its digest: image-unfixed
+    lane = image.run(git2, base2, {"app": D3}, [os_rec("CVE-1")], _reg(), still, released={})
+    assert lane.reasons == {"CVE-1": "image-unfixed"}

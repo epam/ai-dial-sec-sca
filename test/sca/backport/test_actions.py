@@ -48,7 +48,7 @@ def test_the_write_side_installs_nothing_and_checks_nothing_out():
 def test_the_token_is_scoped_to_the_repo_and_two_permissions_and_reaches_the_publish_step_only():
     (mint,) = [s for s in steps(WRITE) if s.get("id") == "mint"]
     assert set(mint["with"]) == {"client-id", "private-key", "permission-contents", "permission-pull-requests"}
-    assert mint["with"]["permission-contents"] == mint["with"]["permission-pull-requests"] == "write" and mint["if"] == "inputs.dry-run != 'true'"
+    assert mint["with"]["permission-contents"] == mint["with"]["permission-pull-requests"] == "write" and mint["if"] == "steps.flag.outputs.dry != 'true'"
     assert where(WRITE, "SCA_APP_TOKEN") == {"publish"} and "mint" not in str(load(WRITE)["outputs"]) and "token" not in str(load(WRITE)["outputs"])
 
 
@@ -94,8 +94,15 @@ def test_the_credential_env_keys_are_where_they_belong():
 
 
 def test_the_write_side_has_one_run_step_and_it_publishes():
-    (step,) = [s for s in steps(WRITE) if "run" in s]
+    (step,) = [s for s in steps(WRITE) if "run" in s and s.get("id") != "flag"]
     assert "sca backport publish" in step["run"] and 'github_adapter.py" render' in step["run"]
+
+
+def test_the_dry_run_flag_step_feeds_the_mint_condition_and_reads_the_input_and_the_artifact():
+    (flag,) = [s for s in steps(WRITE) if s.get("id") == "flag"]
+    (mint,) = [s for s in steps(WRITE) if s.get("id") == "mint"]
+    assert set(flag["env"]) == {"PYTHON", "ARTIFACT_DIR", "DRY_RUN"} and '>> "$GITHUB_OUTPUT"' in flag["run"] and 'print("dry="' in flag["run"]
+    assert mint["if"] == "steps.flag.outputs.dry != 'true'" and steps(WRITE).index(flag) < steps(WRITE).index(mint)
 
 
 @pytest.mark.parametrize("name", [READ, WRITE])
