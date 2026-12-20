@@ -52,6 +52,8 @@ sca-scan:
   timeout: 45m
   resource_group: sca-scan
   rules:
+    - if: $CI_PIPELINE_SCHEDULE_DESCRIPTION == "sca-backport" || $SCA_BACKPORT_LINE  # the runs of the security backport (sca-backport.gitlab-ci.yml)
+      when: never
     - if: $CI_PIPELINE_SOURCE =~ /^(schedule|web|api)$/
     - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
