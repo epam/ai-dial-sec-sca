@@ -42,6 +42,7 @@ class FakeGitLab:
         self.hooks: list[tuple[str, Callable[[], None]]] = []
         self.injected: list[tuple[str, list]] = []
         self.ci_config_path = ""
+        self.auto_green = False  # a commit or an MR head without a pipeline of its own gets a green one (a repo whose CI always runs)
         self.honours_draft = True  # False: a host that ignores the ``Draft: `` prefix
         self.head_pipelines: dict[int, int] = {}  # iid -> pipeline id, over the pipeline of the MR's sha
 
@@ -68,7 +69,8 @@ class FakeGitLab:
 
     def pipeline(self, sha: str) -> dict | None:
         found = [{"id": i, **p} for i, p in self.pipelines.items() if p["sha"] == sha and p.get("ref") is None]
-        return max(found, key=lambda p: p["id"]) if found else None
+        green = {"id": 9000, "status": "success", "sha": sha, "jobs": []}
+        return max(found, key=lambda p: p["id"]) if found else green if self.auto_green else None
 
     def __call__(self, method: str, url: str, headers: Mapping[str, str], body: bytes | None) -> Response:
         self.calls.append((method, url))
@@ -116,7 +118,7 @@ class FakeGitLab:
                 return missing()
             raw = self.mr(int(m[1]))
             head = ({"id": self.head_pipelines[int(m[1])], **self.pipelines[self.head_pipelines[int(m[1])]]} if int(m[1]) in self.head_pipelines else self.pipeline(raw["sha"]))
-            return reply({**raw, "head_pipeline": {"id": head["id"], "status": head["status"], "sha": head["sha"]} if head else None})
+            return reply({**raw, "head_pipeline": {"id": head["id"], "status": head["status"], "sha": head["sha"], "ref": head.get("mr_ref", f"refs/merge-requests/{raw['iid']}/head")} if head else None})
         if method == "GET" and (m := re.fullmatch(r"merge_requests/(\d+)/notes", path)):
             return reply(self.notes.get(int(m[1]), []))
         if method == "POST" and path == "merge_requests":
@@ -144,7 +146,7 @@ class FakeGitLab:
             return reply(self.notes[int(m[1])][-1], 201)
         if method == "GET" and path == "pipelines":
             if "sha" in query:
-                found = [{"id": i, **p} for i, p in self.pipelines.items() if p["sha"] == query["sha"]]
+                found = [{"id": i, **p} for i, p in self.pipelines.items() if p["sha"] == query["sha"]] or ([self.pipeline(query["sha"])] if self.auto_green else [])
             else:
                 found = [{"id": i, **p} for i, p in self.pipelines.items() if p.get("ref") == query["ref"] and p["status"] == query["status"]]
             return reply(sorted(found, key=lambda p: -p["id"])[: int(query.get("per_page", 100))])

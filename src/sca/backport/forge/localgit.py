@@ -10,7 +10,7 @@ import tempfile
 import weakref
 from typing import Any
 
-from ..gitrepo import Git
+from ..gitrepo import Git, hardened
 from .port import AHEAD, BEHIND, DIVERGED, IDENTICAL, Commit, ForgeError, NotFound, Tree
 
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -33,7 +33,7 @@ class LocalGit:
             weakref.finalize(self.g, shutil.rmtree, self.g.path, ignore_errors=True)
             self.g("init", "-q", "--bare")
             self.g("remote", "add", "origin", url)
-        done = self.g.raw(*args, input=input, check=False, env=auth)
+        done = hardened(self.g.path, *args, input=input, env=auth, allow=("https", "file"))
         if done.returncode and check:
             error = done.stderr.decode("utf-8", "replace")[-300:]
             raise (NotFound if any(text in error for text in UNKNOWN) else ForgeError)(f"git {' '.join(args[:2])}: {error}")
@@ -47,7 +47,7 @@ class LocalGit:
         return self.git("rev-parse", "--verify", f"{ref}^{{commit}}").decode().strip()
 
     def has(self, sha: str) -> bool:
-        return self.g is not None and self.g.raw("cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode == 0
+        return self.g is not None and hardened(self.g.path, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
 
     def list_tree(self, ref: str) -> Tree:
         out = self.git("ls-tree", "-r", "-z", "--full-tree", self.commit(ref)).decode("utf-8", "surrogateescape")
@@ -76,5 +76,5 @@ class LocalGit:
 
     def relation(self, a: str, b: str) -> str:
         a, b = self.commit(a), self.commit(b)
-        ancestor = lambda x, y: self.g.raw("merge-base", "--is-ancestor", x, y, check=False).returncode == 0  # noqa: E731
+        ancestor = lambda x, y: hardened(self.g.path, "merge-base", "--is-ancestor", x, y).returncode == 0  # noqa: E731
         return IDENTICAL if a == b else AHEAD if ancestor(a, b) else BEHIND if ancestor(b, a) else DIVERGED

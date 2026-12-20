@@ -8,16 +8,10 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from ..gitrepo import HARDENED, environment
+from ..gitrepo import hardened as run
 from .port import Conflict, ForgeError
 
 LOST = ("(stale info)", "(fetch first)")  # what git says of a lease that does not hold: the branch is not at the tip the lease names
-
-
-def run(cwd: Path | str, *args: str, input: bytes | None = None, env: Mapping[str, str] | None = None, allow: str | None = None) -> subprocess.CompletedProcess:
-    """One git call with the hardened configuration (no hooks, no system or global config, no transport but ``allow``) and the environment of ``environment()``."""
-    config = [*HARDENED, *(["-c", f"protocol.{allow}.allow=always"] if allow else [])]
-    return subprocess.run(["git", *config, *args], cwd=cwd, env={**environment(), **(env or {})}, input=input, capture_output=True, check=False)
 
 
 def checked(done: subprocess.CompletedProcess, what: str) -> bytes:

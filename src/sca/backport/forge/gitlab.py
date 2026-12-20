@@ -151,9 +151,9 @@ class GitLabForge:
 
     # CI and findings
     def ci_states(self, base_branch: str, pr: Pr, base_sha: str) -> tuple[Ci, Ci]:
-        """The head pipeline of the merge request (not a pipeline matched by the sha: a merged results pipeline carries the sha of the merge ref) and the
-        latest pipeline of Base."""
-        head = self.gl.get(f"{self.path}/merge_requests/{pr.number}").get("head_pipeline")
+        """The head pipeline of the merge request (not a pipeline matched by the sha: a merged results pipeline carries the sha of the merge ref; one of an
+        older head, or none, is pending) and the latest pipeline of Base."""
+        head = gitlab_ci.head_of(self.gl.get(f"{self.path}/merge_requests/{pr.number}"), pr.head_sha)
         return gitlab_ci.read(self.gl, self.path, head, pr.head_sha), gitlab_ci.read(self.gl, self.path, gitlab_ci.of_commit(self.gl, self.path, base_sha), base_sha)
 
     def scan_findings(self, max_age, now: datetime) -> findings.Findings:
@@ -187,7 +187,7 @@ class GitLabWriter:
             tip = gitlab_push.stack(repo, source.path, parent, commits, self.read.who)
             pause()
             done = gitlab_push.run(repo, "push", "--porcelain", "--no-follow-tags", f"--force-with-lease={ref}:{prev or ''}", url, f"{tip}:{ref}",
-                                   env=auth(self.token, self.read.server), allow="https" if url.startswith("https://") else "file")
+                                   env=auth(self.token, self.read.server), allow=("https",) if url.startswith("https://") else ("file",))
         gitlab_push.settled(done, ref, prev, self.redact)
         return tip
 

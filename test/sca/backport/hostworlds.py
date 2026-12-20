@@ -443,6 +443,7 @@ class GitLabWorld:
     def __init__(self, dockerfile: str) -> None:
         self.fake = FakeGitLab(PROJECT)
         self.fake.files[GITLAB_POLICY] = f'enabled = true\nschedule = "{TODAY}"\n'.encode()
+        self.fake.auto_green = True
         self.origin, self.before_write, self.before = None, [], {}
 
     # reads

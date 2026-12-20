@@ -32,6 +32,12 @@ def environment() -> dict[str, str]:
     return {**clean, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
 
 
+def hardened(cwd: Path | str, *args: str, input: bytes | None = None, env: Mapping[str, str] | None = None, allow: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+    """One git call with ``HARDENED`` (no hooks, no system or global config, no transport but ``allow``) and ``environment()`` plus ``env``."""
+    config = [*HARDENED, *(a for scheme in allow for a in ("-c", f"protocol.{scheme}.allow=always"))]
+    return subprocess.run(["git", *config, *args], cwd=cwd, env={**environment(), **(env or {})}, input=input, capture_output=True, check=False)
+
+
 class GitError(RuntimeError):
     """A ``git`` call failed."""
 

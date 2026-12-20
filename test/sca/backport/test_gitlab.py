@@ -15,7 +15,7 @@ from fakegitlab import PROJECT, WEB, FakeGitLab
 from hostworlds import GL_READ, GL_WRITE, gitlab_allowed
 from worlds import NOW, report, vuln
 
-from sca.backport import state
+from sca.backport import gitrepo, state
 from sca.backport.forge import AHEAD, BEHIND, DIVERGED, IDENTICAL, Conflict, ForgeError, NotFound, Setup
 from sca.backport.forge import gitlab, gitlab_push
 from sca.backport.forge.glapi import MAX_WAIT, RETRIES, GitLab, GitLabError, Response, wait_of
@@ -155,15 +155,15 @@ def test_the_push_is_one_hardened_call_with_the_credential_in_its_environment_on
     assert args[:3] == ("push", "--porcelain", "--no-follow-tags") and args[3] == f"--force-with-lease={REF}:" and args[4] == str(stand.bare) and args[5:] == (f"{tip}:{REF}",)
     assert kw["env"]["GIT_CONFIG_KEY_0"] == "http.https://gitlab.example.com/.extraheader" and "oauth2:write-secret" not in " ".join(args)
     assert [kw.get("env") for args, kw in calls if args[0] != "push" and kw.get("env", {}).get("GIT_CONFIG_COUNT")] == []  # the header is on the push only
-    assert kw["allow"] == "file"  # the one transport of this url
+    assert kw["allow"] == ("file",)  # the one transport of this url
 
 
 def test_the_environment_of_every_call_has_no_config_hooks_or_tokens(monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("SOME_TOKEN", "leak")
-    env = gitlab_push.environment()
+    env = gitrepo.environment()
     assert "GIT_CONFIG_COUNT" not in env and "SOME_TOKEN" not in env and env["GIT_CONFIG_NOSYSTEM"] == "1" and env["GIT_CONFIG_GLOBAL"] and env["GIT_TERMINAL_PROMPT"] == "0"
-    assert "core.hooksPath=" in gitlab_push.HARDENED and "protocol.allow=never" in gitlab_push.HARDENED
+    assert "core.hooksPath=" in gitrepo.HARDENED and "protocol.allow=never" in gitrepo.HARDENED
 
 
 def test_the_fresh_repo_holds_only_the_verified_objects_and_stops_at_the_parent(stand):
@@ -284,6 +284,19 @@ def commit_as(origin, message, files, author, committer):
     return origin.git("rev-parse", "HEAD")
 
 
+def test_the_clone_reads_run_hardened_without_the_write_token_or_config(stand, monkeypatch):
+    from sca.backport.forge import localgit
+    calls = []
+    real = localgit.hardened
+    monkeypatch.setattr(localgit, "hardened", lambda cwd, *a, **kw: (calls.append((a, kw)), real(cwd, *a, **kw))[1])
+    monkeypatch.setenv("SCA_GITLAB_WRITE_TOKEN", "leak")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/leak")
+    stand.read.commit_tree(stand.base)
+    assert calls and all(kw["allow"] == ("https", "file") for _, kw in calls)
+    env = gitrepo.environment()
+    assert "SCA_GITLAB_WRITE_TOKEN" not in env and env["GIT_CONFIG_GLOBAL"] != "/leak" and env["GIT_CONFIG_NOSYSTEM"] == "1"
+
+
 def test_the_reads_of_the_clone(stand):
     origin = stand.origin
     mine = commit_as(origin, "author only", {"a.txt": "2\n"}, "Backport Bot", "Dev")
@@ -342,15 +355,26 @@ def test_the_ci_record_of_a_pipeline(stand, status, jobs, state, failed):
 def test_the_head_is_the_pipeline_of_the_mr_not_one_matched_by_the_sha(stand):
     pr = mr(stand)
     stand.fake.pipelines[1] = pipeline("success", [("build", "success", False)])  # a pipeline of the same sha (a branch pipeline) that is green
-    stand.fake.pipelines[2] = pipeline("failed", [("build", "failed", False)], sha="m" * 40)  # the merged results pipeline of the MR carries the sha of the merge ref
+    stand.fake.pipelines[2] = pipeline("failed", [("build", "failed", False)], sha="m" * 40, mr_ref="refs/merge-requests/1/merge")  # merged results: the sha of the merge ref
     stand.fake.head_pipelines[1] = 2
     head, _ = stand.read.ci_states("release-1.2", pr, "b" * 40)
     assert (head.state, head.sha, head.failed) == ("red", "a" * 40, ({"name": "build"},))
 
 
-def test_no_pipeline_is_no_check_as_a_commit_without_required_checks_on_github(stand):
+@pytest.mark.parametrize("ref", ["refs/merge-requests/1/head", "refs/merge-requests/2/merge", "refs/heads/x"])
+def test_a_head_pipeline_of_an_older_head_is_pending_and_only_a_merged_results_ref_of_this_mr_is_accepted(stand, ref):
+    pr = mr(stand)
+    stand.fake.pipelines[2] = pipeline("failed", [("build", "failed", False)], sha="o" * 40, mr_ref=ref)
+    stand.fake.head_pipelines[1] = 2
+    head, _ = stand.read.ci_states("release-1.2", pr, "b" * 40)
+    assert (head.state, head.sha, head.failed) == ("pending", "a" * 40, ())
+    stand.fake.pipelines[2]["mr_ref"] = "refs/merge-requests/1/train"
+    assert stand.read.ci_states("release-1.2", pr, "b" * 40)[0].state == "red"
+
+
+def test_no_pipeline_is_pending_for_the_head_and_for_base(stand):
     head, base = stand.read.ci_states("release-1.2", mr(stand), "b" * 40)
-    assert (head.state, base.state, head.failed) == ("green", "green", ())
+    assert (head.state, base.state, head.failed, base.failed) == ("pending", "pending", (), ())
 
 
 def test_the_base_is_the_latest_pipeline_of_its_sha(stand):
@@ -379,6 +403,19 @@ def test_no_pipeline_on_the_ref_is_missing_an_old_one_is_stale_with_its_run_id(s
     assert find(0).state == "stale" and find(0).run_id == 7 and find(48).state == "ok"
     stand.fake.pipelines[8] = {**stand.fake.pipelines[7], "status": "failed"}  # a newer one that failed is not the newest successful
     assert find().run_id == 7
+
+
+def test_a_newer_pipeline_without_the_scan_job_does_not_hide_an_older_good_scan(stand):
+    find = scan(stand)
+    stand.fake.pipelines[9] = {**stand.fake.pipelines[7], "jobs": [{"id": 90, "name": "other", "status": "success", "allow_failure": False}]}
+    found = find()
+    assert (found.state, found.run_id) == ("ok", 7)
+    stand.fake.pipelines[7]["updated_at"] = (NOW - timedelta(hours=60)).isoformat()  # the good one is old; the newer (without the job) is fresh
+    found = find()
+    assert (found.state, found.run_id) == ("stale", 7)
+    stand.fake.pipelines[7]["jobs"][0]["name"] = "gone"
+    found = find()
+    assert (found.state, found.run_id) == ("missing", 9)  # none has the job: missing, named by the newest
 
 
 @pytest.mark.parametrize("change", ["no job", "job failed", "no file", "damaged", "wrong schema"])
@@ -501,6 +538,9 @@ def test_pagination_follows_the_link_header_and_never_leaves_the_api():
     api, _, _ = client(Response(200, b"[1]", {"link": '<https://evil.example/x>; rel="next"'}))
     with pytest.raises(GitLabError, match="leaves the API"):
         list(api.pages("x"))
+    proxied = Response(200, b"[1]", {"link": '<http://internal:8080/api/v4/x?page=2&per_page=100>; rel="next"'})  # the host and scheme as the server sees itself
+    api, _, seen = client(proxied, Response(200, b"[2]"))
+    assert list(api.pages("x")) == [1, 2] and seen[1][1] == f"{API}/x?page=2&per_page=100"
     api, _, _ = client(Response(200, b"[1]", {"link": f'<{API}/x?per_page=100>; rel="next"'}))
     with pytest.raises(GitLabError, match="does not end"):
         list(api.pages("x"))

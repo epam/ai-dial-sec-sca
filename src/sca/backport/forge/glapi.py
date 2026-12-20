@@ -7,6 +7,7 @@ import json
 import re
 import time
 from collections.abc import Callable, Iterator
+from urllib.parse import urlsplit
 from typing import Any
 
 from .. import transport
@@ -71,6 +72,12 @@ class GitLab:
     def raw(self, path: str) -> bytes:
         return self.send("GET", self.url(path)).body
 
+    def same_api(self, url: str) -> str | None:
+        """``url`` on the API of this client: a next link names the host as the server sees itself (behind a proxy the scheme or host may differ), so only its path
+        and query are taken, under the API base; a link outside the API path is None."""
+        link, base = urlsplit(url), urlsplit(self.api)
+        return f"{self.api}{link.path.removeprefix(base.path)}" + (f"?{link.query}" if link.query else "") if link.path.startswith(base.path + "/") else None
+
     def pages(self, path: str) -> Iterator[Any]:
         """The items of every page (``Link: rel="next"``)."""
         url: str | None = self.url(path)
@@ -78,8 +85,9 @@ class GitLab:
             url += ("&" if "?" in url else "?") + "per_page=100"
         seen: set[str] = set()
         while url:
-            if url in seen or len(seen) >= PAGES or not url.startswith(f"{self.api}/"):  # a loop, an endless listing, or a link that leaves the API (the token goes with it)
-                raise GitLabError(200, "pagination does not end or leaves the API", url)
+            url = self.same_api(url)
+            if url is None or url in seen or len(seen) >= PAGES:  # a loop, an endless listing, or a link that leaves the API (the token goes with it)
+                raise GitLabError(200, "pagination does not end or leaves the API", str(url))
             seen.add(url)
             response = self.send("GET", url)
             yield from json.loads(response.body)
