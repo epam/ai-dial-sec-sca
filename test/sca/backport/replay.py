@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import dataclasses
 import hashlib
 import json
 import os
@@ -39,6 +40,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
+import golden
 from sca.backport import cli, evaluate, gitrepo, image, job, ownscan, policy
 from sca.backport.ghapi import GitHub, Response, urllib_transport
 from sca.backport.gitrepo import Git
@@ -385,17 +387,32 @@ def frozen_git(now: datetime) -> Iterator[None]:
 
 
 # a run -----------------------------------------------------------------------------------------------------------------------------------
+WIRE: list[str] = []  # the GitHub requests of the last ``run``, as golden lines
+
+
+def logged(transport: Callable) -> Callable:
+    """``transport`` that notes each request in ``WIRE`` (the golden wire log of a replay)."""
+
+    def send(method: str, url: str, headers, body):
+        WIRE.append(golden.entry(method, url, "", json.loads(body) if body else None))
+        return transport(method, url, headers, body)
+
+    return send
+
+
 def run(case: Path, cassette: Cassette, transport_gh: Callable, transport_reg: Callable, clone: Callable[[Path], Git], runner: Callable, scan_image: Callable,
-        locks_runner: solver.Runner, output: Path, token: str = "replay") -> dict:
+        locks_runner: solver.Runner, output: Path, token: str = "replay") -> list[dict]:
     """``job.execute`` of the case with these seams (the wiring of ``cli.run_job``, which has no seam for the locks)."""
     meta = json.loads((case / "case.json").read_text("utf-8"))
     now = cassette.now
     args = argparse.Namespace(repo=meta["repo"], lines=None, force=False, dev_branch=meta["dev_branch"], scan_workflow="sca-scan.yml", scan_artifact="sca-report",
-                              scan_max_age_hours=48, app_slug=APP, policy=case / "policy.toml", line=meta["line"])
-    gh = GitHub(token, transport_gh, sleep=lambda _s: None)
+                              scan_max_age_hours=48, app_slug=APP, policy=case / "policy.toml", line=meta["line"], clone_url=None)
+    gh = GitHub(token, logged(transport_gh), sleep=lambda _s: None)
     registry = Registry(transport_reg, sleep=lambda _s: None, now=lambda: now)
     pol, state, gh, registry = cli.prepare(args, gh, now, registry)
     assert isinstance(state, evaluate.Run), "the policy of the case must be enabled"
+    planning = tempfile.mkdtemp(prefix="sca-plan-")
+    state = dataclasses.replace(state, fetch=lambda *shas: clone(Path(tempfile.mkdtemp(dir=planning))))  # the candidates read the frozen repo, not the network
     entry = pol.lines.get(meta["line"])
     locks = Locks(runner=locks_runner, python=entry.toolchain.get("python") if entry else None)
     j = job.Job(gh, meta["repo"], meta["line"], state, clone, registry, runner, scan_image, output, locks, dry_run=True)
@@ -403,8 +420,8 @@ def run(case: Path, cassette: Cassette, transport_gh: Callable, transport_reg: C
         return job.execute(j)
 
 
-def replay(case: Path, output: Path, tmp: Path) -> dict:
-    """The offline run of a recorded case into ``output``: the document ``backport.json``."""
+def replay(case: Path, output: Path, tmp: Path) -> list[dict]:
+    """The offline run of a recorded case into ``output`` (a directory per lane with ``backport.json`` and ``pr-body.md``): the documents of the lanes."""
     cassette = Cassette.load(case / "cassette.json")
     bare = thaw(case, tmp) if (case / "git").exists() else None
     transport = replay_http(cassette)
@@ -436,11 +453,11 @@ def record(case: Path) -> None:
     transport_gh = record_http(cassette, urllib_transport)
     live = run(case, cassette, transport_gh, record_http(cassette, registry_transport), clone, record_runner(cassette, ownscan.trivy_runner()),
                record_images(cassette, image.trivy_scan), record_locks(cassette), tmp / "live", token)
-    print(f"live: codes={live['codes']} cloned={bool(cloned)}")
-    if "failed" in live["codes"]:
-        sys.exit(f"the live run failed, nothing written: {live.get('error')}")
+    print(f"live: codes={[d['codes'] for d in live]} cloned={bool(cloned)}")
+    if any("failed" in d["codes"] for d in live):
+        sys.exit(f"the live run failed, nothing written: {[d.get('error') for d in live]}")
     if cloned:  # the clone of the run is gone with its temporary directory: the frozen repo is cut from a new one (same shas)
-        doc = live
+        doc = live[0]
         since = freeze(gitrepo.clone(url, tmp / "full", token).path, {f"release-{meta['line']}": doc["base"]["sha"], meta["dev_branch"]: doc["dev"]["sha"]}, case / "git")
         cassette.meta |= {"base": doc["base"]["sha"], "dev": doc["dev"]["sha"], "shallow_exclude": since}
     cassette.save()
@@ -449,12 +466,14 @@ def record(case: Path) -> None:
     again = replay(case, out, tmp)
     if again != live:
         print("WARNING: the replay differs from the live run (the frozen repo or a seam is incomplete); the golden is the replay's:", file=sys.stderr)
-        for k in sorted({*live, *again}):
-            if live.get(k) != again.get(k):
-                print(f"  {k}: live {str(live.get(k))[:300]} | replay {str(again.get(k))[:300]}", file=sys.stderr)
-    (out / "stack.bundle").unlink(missing_ok=True)
+        for a, b in zip(live, again):
+            for k in sorted({*a, *b}):
+                if a.get(k) != b.get(k):
+                    print(f"  {a['lane']} {k}: live {str(a.get(k))[:300]} | replay {str(b.get(k))[:300]}", file=sys.stderr)
+    for bundle in out.rglob("stack.bundle"):
+        bundle.unlink()
     shutil.rmtree(tmp, ignore_errors=True)
-    print(f"{case.name}: {again['prediction']['scanner']} {again['codes']} closed={len(again['lanes']['deps']['closed'])} stack={len(again['stack'])} size={sum(p.stat().st_size for p in case.rglob('*') if p.is_file())}")
+    print(f"{case.name}: {[(d['lane'], d['codes'], len(d['stack'])) for d in again]} size={sum(p.stat().st_size for p in case.rglob('*') if p.is_file())}")
 
 
 def main(argv: list[str] | None = None) -> int:

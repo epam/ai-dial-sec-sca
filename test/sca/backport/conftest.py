@@ -45,3 +45,32 @@ class GitRepo:
 def git_repo(tmp_path: Path) -> GitRepo:
     (tmp_path / "repo").mkdir()
     return GitRepo(tmp_path / "repo")
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    if report.when == "call":
+        item.passed = report.passed
+    return report
+
+
+@pytest.fixture(autouse=True)
+def golden_wire(request, monkeypatch):
+    """The wire log of the state-machine scenarios (``test_scenarios``): the requests every ``FakeGitHub`` of the test got, against ``data/golden``."""
+    if request.module.__name__ != "test_scenarios":
+        yield
+        return
+    import golden
+    from fakes import FakeGitHub
+
+    made, init = [], FakeGitHub.__init__
+
+    def tracked(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        made.append(self)
+
+    monkeypatch.setattr(FakeGitHub, "__init__", tracked)
+    yield
+    if getattr(request.node, "passed", False):
+        golden.check(golden.DIR / f"{golden.name_of(request.node.name)}.log", golden.wire(made))
