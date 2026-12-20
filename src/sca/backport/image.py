@@ -403,7 +403,7 @@ def run(g: Git, rev: str, images: Mapping[str, str], records: Collection[Record]
         if unproven and not any(i in lane.expected for i in ids):  # the pin closes nothing: no fix is shown, the digest refresh is not one
             lane.reasons.update(dict.fromkeys(ids, "no-fix"))
     lane.predicted = lane.predicted and not (own_scan and bool(pending))
-    if not lane.predicted or lane.expected:  # else the prediction is complete and closes no id: a digest refresh is maintenance, no commit, the ids stay ``image-unfixed``
+    if not lane.predicted or lane.expected:  # else the prediction is complete and closes no id: a digest refresh is maintenance, no commit, the ids stay ``image-unfixed`` (``no-fix`` for a tag-only ``FROM`` on an unknown released digest)
         for path, text, stack in pending:
             (g.path / path).write_bytes(text.encode("utf-8", "surrogateescape"))
             g("add", "--", path)

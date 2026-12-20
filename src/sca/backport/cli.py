@@ -216,13 +216,14 @@ def publish_job(args: argparse.Namespace, read: GitHub | None = None, write: Git
         write_outputs(args.output_dir, "publish", 1, f"the user id of {args.app_slug}[bot]: {error}", status="failed", **{"pr-urls": ""})
         return 1
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    can_write = bool(app) or write is not None
     write = write or GitHub(app or "")
     outs = []
     for lane in policy.LANES:  # deps, then image: a failure of one lane leaves the other published
         (args.output_dir / lane).mkdir(parents=True, exist_ok=True)
         outs.append(publish.run(publish.Publish(read, write, args.repo, args.artifact_dir / lane, Identity(args.app_slug, user_id), args.output_dir / lane / "publish.json",
                                                 args.line, lane, clone=clone or (lambda dest: publish.PublishGit.clone(url, dest, token)), sleep=sleep,
-                                                dev_branch=args.dev_branch, dry_run=args.dry_run, can_write=bool(app or write), policy=args.policy, registry=registry or Registry(),
+                                                dev_branch=args.dev_branch, dry_run=args.dry_run, can_write=can_write, policy=args.policy, registry=registry or Registry(),
                                                 min_age_days=args.min_release_age_days, now=now or datetime.now(UTC))))
     for out in outs:
         print(f"{out['line']}\t{out['lane']}\t{', '.join(out['codes']) or 'none'}\tbranch={out['branch']['action']} pr={out['pr']['action']}"

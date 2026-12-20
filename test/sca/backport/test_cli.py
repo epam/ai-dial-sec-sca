@@ -6,6 +6,7 @@ import jsonschema
 import pytest
 from worlds import NOW, REPO, TODAY, World
 
+from sca.backport import cli, publish
 from sca.backport.cli import JOBS, run_evaluate
 from sca.backport.ghapi import GitHub
 from sca.cli import main
@@ -321,3 +322,15 @@ def test_the_real_argument_parser_gives_prepare_every_argument_it_reads(job, tmp
     extra = ["--line", "1.2"] if job == "run" else []
     assert main(["backport", job, "--repo", REPO, "--clone-url", w.url, "--output-dir", str(tmp_path), *extra]) == 0
     assert json.loads((tmp_path / "outputs.json").read_text())["status"] == "ok"
+
+
+def test_without_an_app_token_a_run_that_must_write_fails_clearly_and_writes_nothing(tmp_path, monkeypatch):
+    monkeypatch.delenv("SCA_APP_TOKEN", raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "read")
+    seen = []
+    monkeypatch.setattr(publish, "run", lambda p: seen.append(p) or {"line": "1.2", "lane": p.lane, "codes": ["failed"], "branch": {"action": "noop"}, "pr": {"action": "none", "url": None},
+                                                                     "refusal": None, "error": "x"})
+    args = argparse.Namespace(artifact_dir=tmp_path, repo=REPO, line="1.2", app_slug="app", app_user_id=1, dev_branch="development", dry_run=False, policy=None,
+                                  min_release_age_days=3, output_dir=tmp_path / "o")
+    cli.publish_job(args)
+    assert [p.can_write for p in seen] == [False, False]

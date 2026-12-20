@@ -60,10 +60,16 @@ runs:
         DRY_RUN: ${{ inputs.dry-run }}
       run: |
         "$PYTHON" -I -c '
-        import json, os, sys
+        import json, os
         from pathlib import Path
-        docs = [Path(os.environ["ARTIFACT_DIR"], lane, "backport.json") for lane in ("deps", "image")]
-        flags = [json.loads(d.read_text("utf-8")).get("dry_run") is True for d in docs if d.is_file()]
+        flags = []
+        try:
+            for lane in ("deps", "image"):
+                doc = Path(os.environ["ARTIFACT_DIR"], lane, "backport.json")
+                if doc.is_file():
+                    flags.append(json.loads(doc.read_text("utf-8")).get("dry_run") is True)
+        except (OSError, ValueError, AttributeError):  # a bad document is for publish to report, with the input as it is
+            flags = []
         print("dry=" + str(os.environ["DRY_RUN"] == "true" or (bool(flags) and all(flags))).lower())
         ' >> "$GITHUB_OUTPUT"
     # The token is scoped to the repo the workflow runs in (no owner, no repositories) and to two permissions; it goes
