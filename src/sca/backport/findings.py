@@ -99,8 +99,17 @@ def from_archive(data: bytes, run_id: int | None) -> Findings:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             if archive.getinfo("report.json").file_size > MAX_REPORT:
                 return Findings(MISSING, run_id)
-            report = json.loads(archive.read("report.json"))
-    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, KeyError, ValueError, RecursionError):  # a damaged archive or report
+            report = archive.read("report.json")
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, KeyError, ValueError):  # a damaged archive
+        return Findings(MISSING, run_id)
+    return from_json(report, run_id)
+
+
+def from_json(data: bytes, run_id: int | None) -> Findings:
+    """The findings of the bytes of a ``report.json`` (schema 4); damaged or over the size cap is ``missing``."""
+    try:
+        report = json.loads(data) if len(data) <= MAX_REPORT else None
+    except (ValueError, RecursionError):
         return Findings(MISSING, run_id)
     return Findings(OK if readable(report) else MISSING, run_id, report)
 

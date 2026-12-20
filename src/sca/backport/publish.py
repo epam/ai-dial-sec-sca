@@ -8,7 +8,6 @@ writes the PR; every refusal and failure writes nothing reachable (``publish.jso
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import tempfile
@@ -34,15 +33,7 @@ BRANCH_OPS, PR_OPS = {"create-branch", "update-branch"}, {"create-pr", "update-p
 TITLES = {"deps": "chore(deps): security backport release-{line} from {dev}", "image": "chore(deps): security backport release-{line} base images"}
 CLOSING = {"line: outside-window": "is no longer in the backport window", "line: eol": "is past its end of life", "line: excluded": "is excluded by the repo policy"}
 
-# no hooks, no fsmonitor, every received object checked, no transport unless a call allows one; ``gitrepo.CONFIG`` (of ``run``) stays as is
-CONFIG = [*gitrepo.CONFIG, "-c", "core.hooksPath=", "-c", "core.fsmonitor=false", "-c", "transfer.fsckObjects=true", "-c", "protocol.allow=never",
-          "-c", "core.useReplaceRefs=false"]
-
-
-def environment() -> dict[str, str]:
-    """The caller's environment without any ``GIT_*`` variable (config, alternates, index, dirs) or token; no global or system config."""
-    clean = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_") and "TOKEN" not in k.upper()}
-    return {**clean, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+CONFIG, environment = gitrepo.HARDENED, gitrepo.environment  # no hooks, every received object checked, no transport unless a call allows one; no ``GIT_*`` or token variables
 
 
 class PublishGit(Git):
