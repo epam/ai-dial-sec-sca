@@ -137,7 +137,7 @@ Other inputs: `registry_user` and `registry_password` (default the CI variables 
 
 ## Security backport on GitLab
 
-`gitlab/sca-backport.gitlab-ci.yml` runs the security backport of a GitLab project (adapter `--forge gitlab`; policy file `.gitlab/sca-backport.toml`, same fields as on GitHub). Include it next to the scan template and run it on a pipeline schedule or by hand (sources `schedule`, `web`, `api`, on a protected ref only):
+`gitlab/sca-backport.gitlab-ci.yml` runs the security backport of a GitLab project (adapter `--forge gitlab`; policy file `.gitlab/sca-backport.toml`, same fields as on GitHub). Include it next to the scan template. It runs on a pipeline schedule whose description is the input `schedule` (default `sca-backport`) and, by hand (web or API), when the variable `SCA_BACKPORT_LINE` is set; always on a protected ref only:
 
 ```yml
 include:
@@ -147,11 +147,11 @@ include:
       gitlab_bot: project_123_bot_abc
 ```
 
-Inputs: `commit_identity` and `gitlab_bot` (required: the author and committer of the backport's commits, one stable identity per GitLab installation, and the username of the write token's bot), `dev_branch`, `scan_ref` and `scan_job` (where the daily scan's `report.json` is read), `min_release_age_days`, `engine`, `engine_ref`, `runner_tags`, `image` (pinned by digest), `stage`. The values are written into the job scripts as literals, so a pipeline variable cannot replace them. `dry_run` is the policy's field; the template has no flag for it. The variable `SCA_BACKPORT_LINE` (X.Y or a comma list) narrows a run to those lines and acts at once (it is what the "How to rerun" text of a merge request names).
+Inputs: `commit_identity` and `gitlab_bot` (required: the author and committer of the backport's commits, one stable identity per GitLab installation, and the username of the write token's bot), `schedule`, `dev_branch`, `scan_ref` and `scan_job` (where the daily scan's `report.json` is read), `min_release_age_days`, `engine`, `engine_ref`, `runner_tags` (an array, for the jobs of the file) and `child_tags` (the same tags as a comma separated string for the child pipeline: GitLab documents an array input in a string only as "its string representation", so the child gets a string input; keep the two equal), `image` (pinned by digest; Debian with Python 3.12, the toolchain of a line is installed by `sca toolchain install`), `stage`. Input values go into the scripts shell escaped (`posix_escape`). `dry_run` is the policy's field; the template has no flag for it. The variable `SCA_BACKPORT_LINE` (X.Y or a comma list) narrows a manual run to those lines and acts at once (a web or API run without it does nothing; it is what the "How to rerun" text of a merge request names).
 
-Jobs: `sca-backport-evaluate` (read token) decides the lines and their toolchains and writes the child pipeline (`sca gitlab pipeline`); `sca-backport` triggers it (`strategy: depend`) and holds `resource_group: sca-backport-<project id>`. The child pipeline has per line `backport-X.Y` (30 min; the repo's build code runs here with the read token; the toolchain of the line comes from `sca toolchain install`; the result is a job artifact) and `publish-X.Y` (`needs` its backport, the only job with `environment: sca-backport-publish`, runs no repo code, installs no toolchain), then `summary` (artifact `summary-out/summary.md`, `expose_as` shows it in merge request pipelines). A failing line never stops the others. No job checks the repo out (`GIT_STRATEGY: none`).
+Jobs: `sca-backport-evaluate` (read token) decides the lines and their toolchains and writes the child pipeline (`sca gitlab pipeline`); `sca-backport` triggers it (`strategy: depend`) and holds `resource_group: sca-backport-<project id>`. The child pipeline has per line `backport-X.Y` (30 min; the repo's build code runs here with the read token; the toolchain of the line comes from `sca toolchain install`; the result is a job artifact) and `publish-X.Y` (`needs` its backport, the only job with `environment: sca-backport-publish`, runs no repo code, installs no toolchain), then `summary`. `publish-X.Y` first reads `backport-out/X.Y/outputs.json` and ends successfully unless `go` is `true` (no writes planned). A failing line never stops the others. No job checks the repo out (`GIT_STRATEGY: none`). `summary` is in the job log and in the job artifacts (`summary-out/`); `expose_as` links it only in merge request pipelines.
 
-Executor: every job needs an ephemeral container (Docker or Kubernetes runner, chosen by `runner_tags`). A shell executor ignores `image:` and would run repo code on the runner host; GitLab gives the job no way to ask for the executor, so each job refuses to run unless it is inside a container (`/.dockerenv`, `/run/.containerenv`) or a pod (`KUBERNETES_SERVICE_HOST`). That is a guard, not a guarantee: the owner chooses the tags and keeps runner volumes and caches off the backport runners.
+Executor: every job needs an ephemeral container (Docker or Kubernetes runner, chosen by `runner_tags`). A shell executor ignores `image:` and would run repo code on the runner host; GitLab gives the job no way to ask for the executor, so each job refuses to run unless it is inside a container (`/.dockerenv`, `/run/.containerenv`) or a pod (`KUBERNETES_SERVICE_HOST`). That is a guard, not a guarantee: a shell executor whose runner itself runs inside a container or pod passes, and a pipeline variable `KUBERNETES_SERVICE_HOST` set on a manual run bypasses it on the parent job (the child jobs get no pipeline variables). The owner chooses the tags and keeps runner volumes and caches off the backport runners.
 
 Tokens (project access tokens, expiry at most one year):
 
@@ -160,8 +160,13 @@ Tokens (project access tokens, expiry at most one year):
 | read | Reporter, `read_api` + `read_repository` | every job; repo code in `backport` can reach it | `SCA_GITLAB_READ_TOKEN`, masked, protected |
 | write | Developer, `api` + `write_repository` | only the protected environment `sca-backport-publish` (allowed deployers: Maintainers) | `SCA_GITLAB_WRITE_TOKEN`, masked, scoped to that environment |
 
+Trust: the child pipeline gets no pipeline variables (the trigger forwards none; only the template's `PARENT_PIPELINE_ID`), and its scripts hold the engine, image and identity as literals. The parent `sca-backport-evaluate` job (read token only) does see the pipeline variables of a manual run.
+
 Owner steps at onboarding:
 
+- Set "Minimum role to use pipeline variables" (Settings, CI/CD, Variables) to Maintainer, or to no one.
+- Make the owner of the backport schedule an allowed deployer of `sca-backport-publish`, else `publish` is refused.
+- Create the schedule with the description `sca-backport` (the `schedule` input) on a protected ref, apart from the scan schedule. The project's own jobs run on every schedule, so add `- if: $CI_PIPELINE_SCHEDULE_DESCRIPTION == "sca-backport" || $SCA_BACKPORT_LINE` with `when: never` first in their `rules` (the scan template does this already).
 - Protect `release-*` and the development branch (no push for Developers), so the write token can push only the unprotected `sca-backport/*` branches.
 - Require a merge request pipeline on the release branches (the repo's CI is the only gate; the backport never merges).
 - Check the push rules (author must be a GitLab user, message regex, signed commits): they can reject the bot commits.

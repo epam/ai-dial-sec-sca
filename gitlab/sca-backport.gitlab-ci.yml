@@ -1,11 +1,13 @@
 # Security backport of a GitLab project: per release line of the policy (.gitlab/sca-backport.toml) up to two draft merge requests, built
-# by `sca backport`. Include it from the project and run it on the repo's pipeline schedule (or by hand), see "Security backport on GitLab" in README.md.
+# by `sca backport`. Include it from the project and run it on a pipeline schedule whose description is the `schedule` input, or by hand with
+# SCA_BACKPORT_LINE; see "Security backport on GitLab" in README.md.
 #
 # Jobs: `sca-backport-evaluate` decides the lines and their toolchains (read token); `sca-backport` runs a child pipeline with `backport-X.Y`
 # (read token, the repo's build code runs here) and `publish-X.Y` (the only job in the protected environment `sca-backport-publish`, which holds the
-# write token; it runs no repo code) per line, and a `summary`. A failing line never stops the others. Every value below is written into the scripts
-# as a literal, so a pipeline variable of a manual run cannot replace the engine or the identity. `SCA_BACKPORT_LINE` (X.Y, comma list) narrows a
-# run to those lines and acts at once.
+# write token; it runs no repo code and only when the line has writes) per line, and a `summary`. A failing line never stops the others.
+# The child pipeline gets no pipeline variables (the trigger forwards none), and its scripts hold the engine, the image and the identity as
+# literals. The parent `sca-backport-evaluate` job does see the pipeline variables of a manual run: restrict who may set them (README.md).
+# `SCA_BACKPORT_LINE` (X.Y, comma list) narrows a manual run to those lines and acts at once.
 spec:
   inputs:
     commit_identity:
@@ -14,6 +16,10 @@ spec:
     gitlab_bot:
       type: string
       description: Username of the user of the write token (project access token bot); its merge request notes are the backport's own
+    schedule:
+      type: string
+      default: sca-backport
+      description: Description of the pipeline schedule that runs the backport (other schedules, such as the daily scan, do not)
     dev_branch:
       type: string
       default: development
@@ -43,7 +49,11 @@ spec:
     runner_tags:
       type: array
       default: [AWS, DockerExecutor]
-      description: Tags of an ephemeral executor runner (Docker or Kubernetes, one container per job); a shell executor is refused by the jobs
+      description: Tags of an ephemeral executor runner (Docker or Kubernetes, one container per job) for the jobs of this file; a shell executor is refused by the jobs
+    child_tags:
+      type: string
+      default: AWS,DockerExecutor
+      description: The same tags as a comma separated string, for the jobs of the child pipeline (an array input has no documented string form); keep it equal to runner_tags
     image:
       type: string
       default: python:3.12-slim@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704
@@ -61,19 +71,20 @@ sca-backport-evaluate:
     GIT_STRATEGY: none
     SCA_RUN_ENGINE_REF: $[[ inputs.engine_ref ]]
   rules:
-    - if: $CI_PIPELINE_SOURCE =~ /^(schedule|web|api)$/ && $CI_COMMIT_REF_PROTECTED == "true"
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $CI_PIPELINE_SCHEDULE_DESCRIPTION == "$[[ inputs.schedule ]]" && $CI_COMMIT_REF_PROTECTED == "true"
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $SCA_BACKPORT_LINE && $CI_COMMIT_REF_PROTECTED == "true"
   script:
     - set -eu
     - '[ -f /.dockerenv ] || [ -f /run/.containerenv ] || [ -n "${KUBERNETES_SERVICE_HOST:-}" ] || { echo "refused: no container executor (a shell executor ignores image:); use a Docker or Kubernetes runner" >&2; exit 1; }'
     - apt-get -o Acquire::Retries=3 update -qq && apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends git ca-certificates > /dev/null
-    - python -m venv /tmp/venv && printf '%s\n' '$[[ inputs.engine ]]' > /tmp/engine.txt
+    - python -m venv /tmp/venv && printf '%s\n' $[[ inputs.engine | posix_escape ]] > /tmp/engine.txt
     - 'case "$(cat /tmp/engine.txt)" in *--hash=*) pin=--require-hashes;; *) pin=;; esac; /tmp/venv/bin/pip install -q $pin --no-deps -r /tmp/engine.txt'
     - export PATH=/tmp/venv/bin:$PATH TMPDIR=/tmp/sca-tmp && mkdir -p "$TMPDIR"
-    - sca backport evaluate --forge gitlab --repo "$CI_PROJECT_ID" --gitlab-api "$CI_API_V4_URL" --commit-identity '$[[ inputs.commit_identity ]]' --dev-branch '$[[ inputs.dev_branch ]]' --gitlab-scan-ref '$[[ inputs.scan_ref ]]' --gitlab-scan-job '$[[ inputs.scan_job ]]' ${SCA_BACKPORT_LINE:+--lines "$SCA_BACKPORT_LINE" --force} --output-dir evaluate-out
-    - sca gitlab pipeline --evaluate-dir evaluate-out --output child.yml --output-dir child-out --image '$[[ inputs.image ]]' --tags '$[[ inputs.runner_tags ]]' --engine '$[[ inputs.engine ]]' --engine-ref '$[[ inputs.engine_ref ]]' --commit-identity '$[[ inputs.commit_identity ]]' --gitlab-bot '$[[ inputs.gitlab_bot ]]' --dev-branch '$[[ inputs.dev_branch ]]' --scan-ref '$[[ inputs.scan_ref ]]' --scan-job '$[[ inputs.scan_job ]]' --min-release-age-days $[[ inputs.min_release_age_days ]] --lines "${SCA_BACKPORT_LINE:-}"
+    - sca backport evaluate --forge gitlab --repo "$CI_PROJECT_ID" --gitlab-api "$CI_API_V4_URL" --commit-identity $[[ inputs.commit_identity | posix_escape ]] --dev-branch $[[ inputs.dev_branch | posix_escape ]] --gitlab-scan-ref $[[ inputs.scan_ref | posix_escape ]] --gitlab-scan-job $[[ inputs.scan_job | posix_escape ]] ${SCA_BACKPORT_LINE:+--lines "$SCA_BACKPORT_LINE" --force} --output-dir evaluate-out
+    - sca gitlab pipeline --evaluate-dir evaluate-out --output child.yml --output-dir child-out --image $[[ inputs.image | posix_escape ]] --tags $[[ inputs.child_tags | posix_escape ]] --engine $[[ inputs.engine | posix_escape ]] --engine-ref $[[ inputs.engine_ref | posix_escape ]] --commit-identity $[[ inputs.commit_identity | posix_escape ]] --gitlab-bot $[[ inputs.gitlab_bot | posix_escape ]] --dev-branch $[[ inputs.dev_branch | posix_escape ]] --scan-ref $[[ inputs.scan_ref | posix_escape ]] --scan-job $[[ inputs.scan_job | posix_escape ]] --min-release-age-days $[[ inputs.min_release_age_days ]] --lines "${SCA_BACKPORT_LINE:-}"
   artifacts:
     when: always
-    expire_in: 7 days
+    expire_in: 14 days
     paths:
       - child.yml
       - evaluate-out/
@@ -87,7 +98,8 @@ sca-backport:
   variables:
     PARENT_PIPELINE_ID: $CI_PIPELINE_ID
   rules:
-    - if: $CI_PIPELINE_SOURCE =~ /^(schedule|web|api)$/ && $CI_COMMIT_REF_PROTECTED == "true"
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $CI_PIPELINE_SCHEDULE_DESCRIPTION == "$[[ inputs.schedule ]]" && $CI_COMMIT_REF_PROTECTED == "true"
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $SCA_BACKPORT_LINE && $CI_COMMIT_REF_PROTECTED == "true"
   trigger:
     include:
       - artifact: child.yml

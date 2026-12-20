@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -24,7 +25,7 @@ def template() -> tuple[dict, dict, str]:
     """The spec, the jobs (the inputs filled with placeholders) and the text."""
     text = TEMPLATE.read_text("utf-8")
     spec, jobs = text.split("\n---\n", 1)
-    return yaml.safe_load(spec)["spec"], yaml.safe_load(re.sub(r"\$\[\[ inputs\.\w+ \]\]", "X", jobs)), text
+    return yaml.safe_load(spec)["spec"], yaml.safe_load(re.sub(r"\$\[\[ inputs\.\w+(?: \| \w+)? \]\]", "X", jobs)), text
 
 
 def child(tmp_path: Path, *extra: str, matrix=MATRIX) -> tuple[dict, str]:
@@ -43,11 +44,27 @@ def test_the_template_has_the_inputs_it_uses_and_the_two_parent_jobs():
     assert re.search(r"@sha256:[0-9a-f]{64}", spec["inputs"]["image"]["default"]) and "--hash" in text
 
 
-def test_the_parent_runs_for_schedule_web_api_on_a_protected_ref_only():
-    _, jobs, _ = template()
+def test_the_parent_runs_for_its_schedule_or_a_manual_line_on_a_protected_ref_only():
+    _, jobs, text = template()
     for job in jobs.values():
-        (rule,) = job["rules"]
-        assert rule["if"] == f"$CI_PIPELINE_SOURCE =~ /^(schedule|web|api)$/ && {PROTECTED}"
+        schedule, manual = job["rules"]
+        assert schedule["if"] == f'$CI_PIPELINE_SOURCE == "schedule" && $CI_PIPELINE_SCHEDULE_DESCRIPTION == "X" && {PROTECTED}'
+        assert manual["if"] == f"$CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $SCA_BACKPORT_LINE && {PROTECTED}"
+    assert 'CI_PIPELINE_SCHEDULE_DESCRIPTION == "$[[ inputs.schedule ]]"' in text and template()[0]["inputs"]["schedule"]["default"] == "sca-backport"
+
+
+def test_the_scan_template_stays_off_the_backport_runs_and_is_otherwise_unchanged():
+    scan = yaml.safe_load((TEMPLATE.parent / "sca.gitlab-ci.yml").read_text("utf-8").split("\n---\n", 1)[1])["sca-scan"]["rules"]
+    assert scan[0] == {"if": '$CI_PIPELINE_SCHEDULE_DESCRIPTION == "sca-backport" || $SCA_BACKPORT_LINE', "when": "never"}
+    assert scan[1:] == [{"if": "$CI_PIPELINE_SOURCE =~ /^(schedule|web|api)$/"}, {"if": '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'},
+                        {"if": '$CI_PIPELINE_SOURCE == "merge_request_event"', "when": "manual"}]
+
+
+def test_inputs_go_into_the_scripts_shell_escaped_and_the_child_tags_are_a_string_input():
+    spec, _, text = template()
+    for name in ("commit_identity", "gitlab_bot", "dev_branch", "scan_ref", "scan_job", "engine", "engine_ref", "image", "child_tags"):
+        assert f"inputs.{name} | posix_escape" in text and f"'$[[ inputs.{name} ]]'" not in text
+    assert spec["inputs"]["child_tags"]["type"] == "string" and "inputs.runner_tags ]]'" not in text and "--tags $[[ inputs.child_tags | posix_escape ]]" in text
 
 
 def test_the_trigger_job_holds_the_lock_and_runs_the_child_pipeline_from_the_artifact():
@@ -73,10 +90,10 @@ def test_the_child_job_graph(tmp_path):
     for line in ("1.2", "1.1"):
         assert jobs[f"backport-{line}"]["needs"] == [] and jobs[f"backport-{line}"]["timeout"] == "30m"
         assert jobs[f"publish-{line}"]["needs"] == [{"job": f"backport-{line}", "artifacts": True}]
-    assert jobs["summary"]["needs"][0] == {"pipeline": "$PARENT_PIPELINE_ID", "job": "sca-backport-evaluate", "artifacts": True}
+    assert jobs["summary"]["needs"][0] == {"pipeline": "$PARENT_PIPELINE_ID", "job": "sca-backport-evaluate"}
     assert {n["job"] for n in jobs["summary"]["needs"][1:]} == {"backport-1.2", "publish-1.2", "backport-1.1", "publish-1.1"}
     assert jobs["summary"]["rules"][0]["when"] == "always" and jobs["summary"]["artifacts"]["expose_as"]
-    assert jobs["summary"]["artifacts"]["paths"] == ["summary-out/summary.md"]
+    assert jobs["summary"]["artifacts"]["paths"] == ["summary-out/"] and jobs["summary"]["artifacts"]["expire_in"] == "14 days"
 
 
 def test_only_the_publish_jobs_declare_the_environment_and_all_jobs_need_a_container_and_a_protected_ref(tmp_path):
@@ -131,9 +148,44 @@ def test_the_shared_steps_are_the_same_text_as_the_template(tmp_path):
     assert steps[0] in parent and steps[1] in parent and steps[2] in parent and steps[4] in parent and steps[5] in parent
 
 
-@pytest.mark.parametrize("text", ['["AWS","DockerExecutor"]', '["AWS", "DockerExecutor"]', "AWS,DockerExecutor", "AWS DockerExecutor"])
-def test_runner_tags_from_the_string_of_an_array_input(text):
-    assert launch.parse_tags(text) == ["AWS", "DockerExecutor"]
+@pytest.mark.parametrize("text", ['["AWS","Docker Executor"]', '["AWS", "Docker Executor"]', "AWS,Docker Executor", "AWS, Docker Executor"])
+def test_runner_tags_are_a_json_or_comma_list_and_a_space_inside_a_tag_stays(text):
+    assert launch.parse_tags(text) == ["AWS", "Docker Executor"]
+
+
+@pytest.mark.parametrize("text", ["", "[", '["a", 1]', "a;b", "[]"])
+def test_unusable_runner_tags_are_a_usage_error(text):
+    with pytest.raises(launch.UsageError):
+        launch.parse_tags(text)
+
+
+def run_go_step(tmp_path, go_document: str | None) -> subprocess.CompletedProcess:
+    """The first steps of publish-1.2 in a shell, in a directory with (or without) the outputs.json of the backport job."""
+    jobs, _ = child(tmp_path)
+    out = tmp_path / "work" / "backport-out" / "1.2"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "outputs.json").unlink(missing_ok=True)
+    if go_document is not None:
+        (out / "outputs.json").write_text(go_document)
+    steps = jobs["publish-1.2"]["script"]
+    assert steps[0] == "set -eu" and steps[1].startswith("go=$(") and steps[2].startswith('[ "$go" = true ]')
+    return subprocess.run(["sh", "-c", "\n".join([*steps[:3], "echo continued"])], cwd=tmp_path / "work", capture_output=True, text=True, check=False)
+
+
+def test_publish_stops_with_success_when_the_line_has_no_writes(tmp_path):
+    done = run_go_step(tmp_path, json.dumps({"outputs": {"go": "false"}}))
+    assert done.returncode == 0 and "no writes planned" in done.stdout and "continued" not in done.stdout
+
+
+def test_publish_goes_on_when_the_line_has_writes(tmp_path):
+    done = run_go_step(tmp_path, json.dumps({"outputs": {"go": "true"}}))
+    assert done.returncode == 0 and done.stdout.strip() == "continued"
+
+
+@pytest.mark.parametrize("document", [None, "not json", "{}"])
+def test_publish_fails_when_the_result_of_the_backport_is_missing_or_bad(tmp_path, document):
+    done = run_go_step(tmp_path, document)
+    assert done.returncode != 0 and "continued" not in done.stdout
 
 
 def test_values_are_quoted_scalars_that_cannot_break_the_yaml(tmp_path):
