@@ -9,7 +9,19 @@ import pytest
 from sim import check
 
 from sca.backport import render, state
+from sca.backport.forge.github import GitHubForge
 from sca.backport.state import parse_marker
+
+FORGE = GitHubForge(None, "example/repo")
+LIMIT = FORGE.limits().body_cap
+
+
+def rbody(doc):
+    return render.body(doc, FORGE)
+
+
+def rpatch(old, doc, keep, fields=render.KEEP):
+    return render.patch(old, doc, keep, FORGE, fields)
 
 GOLDEN = Path(__file__).parent / "data" / "pr-body.golden.md"
 SHA = "a" * 40
@@ -40,7 +52,7 @@ def document(**over):
 
 
 def test_the_body_matches_the_golden_file():
-    body = render.body(document())
+    body = rbody(document())
     if not GOLDEN.exists():  # regenerate by deleting the file
         GOLDEN.write_text(body, encoding="utf-8", newline="\n")
     assert body == GOLDEN.read_text(encoding="utf-8")
@@ -49,8 +61,8 @@ def test_the_body_matches_the_golden_file():
 
 def test_the_marker_is_the_last_line_and_round_trips_through_the_parser_and_the_schema():
     doc = document()
-    line = render.body(doc).rstrip().splitlines()[-1]
-    marker = parse_marker(render.body(doc))
+    line = rbody(doc).rstrip().splitlines()[-1]
+    marker = parse_marker(rbody(doc))
     assert marker and (marker.hash, marker.fixable_ids) == ("1" * 64, ["CVE-2020-1", "CVE-2020-2", "GHSA-x"])
     assert marker.held == [{"sha": "e" * 40, "until": "2026-12-20"}] and [x["id"] for x in marker.leftovers] == ["CVE-2020-3", "CVE-2020-4"]
     check("backport-marker", json.loads(line.removeprefix("<!-- sca-backport: ").removesuffix(" -->")))
@@ -58,17 +70,17 @@ def test_the_marker_is_the_last_line_and_round_trips_through_the_parser_and_the_
 
 def test_at_most_20_leftovers_are_kept_in_the_marker_and_the_rest_is_counted():
     many = [{"id": f"CVE-2020-{i:04}", "package": "p", "reason": "no-fix"} for i in range(45)]
-    marker = parse_marker(render.body(document(leftovers=many)))
+    marker = parse_marker(rbody(document(leftovers=many)))
     assert len(marker.leftovers) == 20 and marker.leftovers_more == 25
 
 
 def test_the_body_stays_under_60000_characters_and_the_leftovers_are_cut_with_n_more():
     many = [{"id": f"CVE-2020-{i:05}", "package": "package-" + "x" * 40, "reason": "hold: build-logic", "note": "n" * 200} for i in range(2000)]
-    body = render.body(document(leftovers=many))
-    assert len(body) < render.LIMIT and parse_marker(body)
+    body = rbody(document(leftovers=many))
+    assert len(body) < LIMIT and parse_marker(body)
     shown = len(re.findall(r"\| `CVE-2020-\d{5}` \|", body))
     assert 0 < shown < 2000 and f"{2000 - shown} more, see backport.json" in body
-    assert render.body(document(leftovers=many[:5])).count("| `CVE-2020-0") == 5 and " more, see backport.json" not in render.body(document(leftovers=many[:5]))
+    assert rbody(document(leftovers=many[:5])).count("| `CVE-2020-0") == 5 and " more, see backport.json" not in rbody(document(leftovers=many[:5]))
 
 
 def test_the_fix_tables_are_cut_too_when_they_alone_would_pass_the_limit():
@@ -76,17 +88,17 @@ def test_the_fix_tables_are_cut_too_when_they_alone_would_pass_the_limit():
              for i in range(1000)]
     doc = document()
     doc["lanes"]["deps"] = {"picks": picks, "bumps": [], "closed": [{"id": f"CVE-{i}", "stack": [f"{i:040x}:full"]} for i in range(1000)]}
-    body = render.body(doc)
-    assert len(body) < render.LIMIT and "more, see backport.json" in body
+    body = rbody(doc)
+    assert len(body) < LIMIT and "more, see backport.json" in body
 
 
 def test_a_body_whose_branch_is_not_rewritten_keeps_the_fixes_and_gets_new_leftovers_and_marker():
-    old = render.body(document())
+    old = rbody(document())
     new = document(leftovers=[{"id": "CVE-9", "package": "p", "reason": "blocked"}], codes=["line: human-commit"])
-    body = render.patch(old, new, None)
+    body = rpatch(old, new, None)
     assert body.count("## Leftovers") == 1 and "| `CVE-9` | `p` | blocked |" in body and "CVE-2020-3" not in body
     assert "## Security fixes" in body and "lodash" in body and "- Level" not in body and body.count("<!-- sca-backport:") == 1
-    kept = render.patch(old, new, parse_marker(old))  # blocked: the marker keeps hash, fixable_ids, base_sha, held
+    kept = rpatch(old, new, parse_marker(old))  # blocked: the marker keeps hash, fixable_ids, base_sha, held
     assert parse_marker(kept).hash == "1" * 64 and parse_marker(kept).leftovers == [{"id": "CVE-9", "reason": "blocked"}]
 
 
@@ -103,7 +115,7 @@ def image(**over):
 
 def test_the_image_lane_body_and_marker_have_no_held_list_and_name_the_sibling():
     doc = image()
-    body = render.body(doc)
+    body = rbody(doc)
     assert "- Lane: image" in body and "No image ids expected." not in body and "- Other PR: " in body
     marker = parse_marker(body)
     assert marker and marker.lane == "image" and marker.held == [] and "held" not in body.splitlines()[-1]
@@ -111,11 +123,11 @@ def test_the_image_lane_body_and_marker_have_no_held_list_and_name_the_sibling()
 
 
 def test_the_sibling_line_is_relinked_without_touching_the_rest():
-    body = render.body(document())
+    body = rbody(document())
     assert "- Other PR: " in body and "#8" in body
-    moved = render.relink(body, "example/repo", 9)
+    moved = render.relink(body, FORGE, 9)
     assert "pull/9" in moved and "pull/8" not in moved and moved.replace("pull/9", "pull/8").replace("#9", "#8") == body
-    assert "pull/" not in render.relink(body, "example/repo", None).split("Other PR")[1].splitlines()[0]
+    assert "pull/" not in render.relink(body, FORGE, None).split("Other PR")[1].splitlines()[0]
 
 
 def test_the_summary_has_one_row_per_line_and_lane():
@@ -149,7 +161,7 @@ def test_untrusted_text_cannot_make_mentions_links_html_comments_or_break_out_of
     doc = document(leftovers=[{"id": f"CVE-{i}", "package": e, "reason": "no-fix", "note": e} for i, e in enumerate(evil)])
     doc["lanes"]["deps"]["picks"][0]["subject"] = "\n".join(evil)
     doc["lanes"]["deps"]["bumps"][0]["package"] = "@user"
-    body = render.body(doc)
+    body = rbody(doc)
     assert state.parse_marker(body) and state.parse_marker(body).hash == doc["need"]["hash"]
     for line in (l for l in body.splitlines() if l.startswith("| ") and any(e[:5] in l for e in evil)):
         cells = re.split(r"(?<!\\)\|", line)  # outside a code span nothing of the evil text may stand
@@ -191,7 +203,7 @@ def test_ids_stay_out_of_the_need_and_a_kept_marker_keeps_them():
     a, b = document(), document(lanes={"deps": {**document()["lanes"]["deps"], "closed": []}})
     assert a["need"] == b["need"] and a["need"]["hash"] == b["need"]["hash"]
     old = parse_marker(render.marker(a))
-    assert parse_marker(render.patch(render.body(a), b, old)).ids == ["CVE-2020-1", "GHSA-x"]
+    assert parse_marker(rpatch(rbody(a), b, old)).ids == ["CVE-2020-1", "GHSA-x"]
 
 
 TAMPER = [
@@ -237,12 +249,12 @@ def test_an_oversized_marker_is_lost_and_rendering_one_fails():
 def test_the_cap_includes_the_marker_and_a_body_with_no_room_fails():
     ids = [f"CVE-2020-{i:06}" for i in range(1500)]  # about 25000 characters of marker
     doc = document(need={**document()["need"], "fixable_ids": ids}, leftovers=[{"id": f"CVE-9-{i:05}", "package": "p" * 30, "reason": "no-fix"} for i in range(900)])
-    body = render.body(doc)
-    assert len(body) < render.LIMIT and parse_marker(body)
-    assert len(render.patch(body, doc, None)) < render.LIMIT
+    body = rbody(doc)
+    assert len(body) < LIMIT and parse_marker(body)
+    assert len(rpatch(body, doc, None)) < LIMIT
     big = document(need={**document()["need"], "fixable_ids": ids * 2})
     with pytest.raises(ValueError):
-        render.body(big)
+        rbody(big)
 
 
 def test_a_bump_links_only_the_ids_the_closure_closed_and_the_others_stay_leftovers_with_where():
@@ -274,7 +286,7 @@ def test_the_coordinates_a_shared_position_moves_reach_the_record_the_schema_and
     assert not list(validator.iter_errors(lane["bumps"][0])) and list(validator.iter_errors({**lane["bumps"][0], "moves": [1]}))
     doc = document()
     doc["lanes"]["deps"] = lane
-    rows, _ = render.fixes(doc)
+    rows, _ = render.fixes(doc, FORGE)
     assert [r[3] for r in rows] == ["bump, moves `g:a`, `g:b`", "bump"]
 
 
@@ -282,5 +294,5 @@ def test_ids_no_step_could_be_credited_with_are_one_row_of_the_whole_deps_stack_
     doc = document()
     doc["lanes"]["deps"]["closed"] = [{"id": "CVE-2020-1", "stack": [f"{SHA}:part"], "credit": "versions"},
                                       {"id": "GHSA-x", "stack": [f"{SHA}:part", "lodash@4.17.15>4.17.21"], "credit": "stack"}]
-    rows, pure = render.fixes(doc)
+    rows, pure = render.fixes(doc, FORGE)
     assert [(r[2], r[3]) for r in rows if r[3] == "whole deps stack"] == [("`GHSA-x`", "whole deps stack")] and "`GHSA-x`" not in rows[0][2] and pure == 0

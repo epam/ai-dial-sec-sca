@@ -14,12 +14,13 @@ from pathlib import Path
 import pytest
 from fakes import FakeGitHub, FakeRegistry
 from sim import Sim
-from worlds import NOW
+from worlds import NOW, forge_of
 
 from sca.backport import cli, findings, gitrepo, image, job, picks, reconcile, state
 from sca.backport import registry as registry_module
 from sca.backport.findings import Record
-from sca.backport.ghapi import GitHub, GitHubError, Response
+from sca.backport.forge.ghapi import GitHub, GitHubError, Response
+from sca.backport.forge.github import pr_of
 from sca.backport.gitrepo import Git
 from sca.backport.gradle import Poms
 from sca.backport.locks import parse as lockparse
@@ -414,7 +415,7 @@ def test_a_hostile_pr_body_gives_a_marker_or_none(text, valid):
 
 def test_a_pr_with_a_hostile_body_and_fields_is_still_a_pr():
     raw = {"number": 3, "state": "open", "body": "\u0000" * 10 + "<!-- sca-backport: {} -->", "labels": [{"name": "x"}], "head": {"ref": "a", "sha": None}, "merged_at": None}
-    pr = state.pr_of(raw)
+    pr = pr_of(raw, "example/repo")
     assert pr.marker is None and pr.number == 3
 
 
@@ -426,7 +427,7 @@ def artifact(files: dict[str, str]) -> FakeGitHub:
 
 
 def fetch(fake: FakeGitHub) -> findings.Findings:
-    return findings.fetch(GitHub("t", fake), "example/repo", "sca-scan.yml", "sca-report", "development", timedelta(hours=48), NOW)
+    return forge_of(fake).scan_findings(timedelta(hours=48), NOW)
 
 
 GOOD_REPORT = {"schema_version": 4, "targets": [], "versions": [{"ref": "1.2.3", "kind": "release", "status": "ok", "targets": [], "vulns": []}]}
@@ -519,7 +520,7 @@ def test_a_damaged_zip_is_missing(damage):
         answer = original(method, url, headers, body_)
         return Response(200, body, {}) if answer.status == 200 and "signed" in url else answer
 
-    assert findings.fetch(GitHub("t", served), "example/repo", "sca-scan.yml", "sca-report", "development", timedelta(hours=48), NOW).state == findings.MISSING
+    assert forge_of(served).scan_findings(timedelta(hours=48), NOW).state == findings.MISSING
 
 
 def test_the_report_artifact_that_is_not_a_zip_or_has_no_report_is_missing():
@@ -532,7 +533,7 @@ def test_the_report_artifact_that_is_not_a_zip_or_has_no_report_is_missing():
         answer = original(method, url, headers, body_)
         return Response(200, b"PK\x03\x04 not a zip", {}) if answer.status == 200 and "signed" in url else answer
 
-    assert findings.fetch(GitHub("t", garbage), "example/repo", "sca-scan.yml", "sca-report", "development", timedelta(hours=48), NOW).state == findings.MISSING
+    assert forge_of(garbage).scan_findings(timedelta(hours=48), NOW).state == findings.MISSING
 
 
 def test_an_oversize_report_is_refused_without_being_read_whole():
@@ -619,7 +620,7 @@ def test_a_line_name_with_shell_or_path_metacharacters_ends_with_a_code(tmp_path
     (tmp_path / "w").mkdir()
     sim = Sim(tmp_path / "w")
     out = tmp_path / "out"
-    code = bounded(lambda: cli.run_job(sim.args(line=line, output_dir=out), GitHub("t", sim.fake), NOW, sim.registry, lambda dest: gitrepo.clone(str(sim.origin.path), dest), sim.trivy,
+    code = bounded(lambda: cli.run_job(sim.args(line=line, output_dir=out), forge_of(sim.fake, clone_url=str(sim.origin.path)), NOW, sim.registry, lambda dest: gitrepo.clone(str(sim.origin.path), dest), sim.trivy,
                                        lambda ref, platform: image.Scanned(frozenset(), frozenset())))
     assert code in (0, 1)
     assert not (tmp_path / "pwned").exists() and {p.name for p in tmp_path.iterdir()} <= {"w", "out"}

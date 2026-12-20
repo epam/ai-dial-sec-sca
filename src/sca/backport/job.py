@@ -1,6 +1,6 @@
 """``sca backport run`` (4): evaluate the two lanes of the line, clone once, then per lane (deps, then image, each on its own tree from Base) the lane,
 the verification and the prediction, the accounting, the reconcile with its branch and PR, and the output in a directory of
-the lane: ``backport.json``, ``pr-body.md`` and ``stack.bundle`` (RK6). Nothing is written to GitHub: ``publish`` does that, and not at all when
+the lane: ``backport.json``, ``pr-body.md`` and ``stack.bundle`` (RK6). Nothing is written to the forge: ``publish`` does that, and not at all when
 the result is a dry run. A failure of one lane leaves the other written (N.2)."""
 
 from __future__ import annotations
@@ -19,21 +19,20 @@ from typing import Any
 from sca.rules import norm
 
 from . import account, bumps, evaluate, graph, hygiene, image, ownscan, picks, predict, reconcile, render, resolve, result, state
-from .ghapi import GitHub, GitHubError
+from .forge import Forge, ForgeError
 from .gitrepo import Git
 from .gradle import Poms
 from .locks.solver import Locks
 from .policy import LANES
 from .registry import RegistryError
 
-FAILURES = (GitHubError, RegistryError, ownscan.ScanError, OSError, RuntimeError, ValueError, subprocess.SubprocessError)
+FAILURES = (ForgeError, RegistryError, ownscan.ScanError, OSError, RuntimeError, ValueError, subprocess.SubprocessError)
 BUNDLE, DOC, BODY = "stack.bundle", "backport.json", "pr-body.md"
 
 
 @dataclass
 class Job:
-    gh: GitHub
-    repo: str
+    forge: Forge
     line: str
     run: evaluate.Run
     clone: Callable[[Path], Git]  # destination directory -> the clone
@@ -92,7 +91,7 @@ def empty_lane(lane: str) -> dict:
 def skeleton(j: Job, lane: str, ev: evaluate.Result | None, *, codes=(), note: str = "", **over: Any) -> dict:
     """The document of a lane that did not build (the evaluation ended it, or it failed)."""
     zero = "0" * 64
-    base = {"lane": lane, "repo": j.repo, "line": j.line, "dev_branch": j.run.dev_branch, "base": (ev and ev.base_sha) or "", "dev": j.run.dev_sha,
+    base = {"lane": lane, "repo": j.forge.repo, "line": j.line, "dev_branch": j.run.dev_branch, "base": (ev and ev.base_sha) or "", "dev": j.run.dev_sha,
             "triggers": ev.triggers if ev else [], "priority": (ev and ev.priority) or "routine",
             "need": {"hash": zero, "fixable_ids": []} | ((ev and ev.need) or {}), "source": (ev and ev.findings_source) or "artifact", "stack": [], "lane_doc": empty_lane(lane),
             "acct_leftovers": [], "ci": ev.ci if ev else None, "codes": list(ev.codes if ev else []) + list(codes),
@@ -139,12 +138,12 @@ def lane_plan(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
     if ev.error:
         return skeleton(j, lane, ev, note=ev.error), None
     if ev.effect == evaluate.REFRESH_BODY:  # ``line: held``: nothing is pushed, the body and the marker carry the code
-        pr = state.newest_pr(j.gh, j.repo, j.line, lane)
+        pr = state.newest_pr(j.forge, j.line, lane)
         if pr.marker is None:  # a held PR whose marker is missing or invalid: its body is left as it is
             return skeleton(j, lane, ev, codes=["pr: marker-lost"]), None
         return frozen(t, ev, run.findings.line(j.line) or run.own.get(j.line), pr, pr, pr.marker, "held", priority=None, source=found_source(ev, run))
     if ev.effect != evaluate.RUN:
-        pr = state.newest_pr(j.gh, j.repo, j.line, lane) if ev.effect == evaluate.CLOSE_PR else None
+        pr = state.newest_pr(j.forge, j.line, lane) if ev.effect == evaluate.CLOSE_PR else None
         if pr and pr.state == "open":  # the only close the backport does (10.3)
             info = {"number": pr.number, "url": pr.url or None, "action": "closed", "label": None, "sibling": None}
             note = {"op": "close-pr", "number": pr.number, "comment": f"closed by the security backport: {ev.code}"}
@@ -159,26 +158,21 @@ def label(priority: str) -> str:
 
 def sibling(t: Tools, lane: str) -> int | None:
     """The number of the other lane's open PR of the line (10.3)."""
-    pr = state.newest_pr(t.j.gh, t.j.repo, t.j.line, next(x for x in LANES if x != lane))
+    pr = state.newest_pr(t.j.forge, t.j.line, next(x for x in LANES if x != lane))
     return pr.number if pr and pr.state == "open" else None
 
 
 def build(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
     j, run, lane = t.j, t.run, ev.lane
-    gh, repo, line, policy = j.gh, j.repo, j.line, run.policy
+    forge, repo, line, policy = j.forge, j.forge.repo, j.line, run.policy
     found = run.findings.line(line) or run.own[line]
     base_sha, dev_sha, name = ev.base_sha, run.dev_sha, state.BRANCH.format(lane=lane, line=line)
-    pr = state.newest_pr(gh, repo, line, lane)
+    pr = state.newest_pr(forge, line, lane)
     open_pr = pr if pr and pr.state == "open" else None
     marker = open_pr.marker if open_pr else None
-    try:
-        tip = gh.get(f"repos/{repo}/git/ref/heads/{name}")["object"]["sha"]
-    except GitHubError as error:
-        if error.status != 404:
-            raise
-        tip = None
-    commits = state.branch_commits(gh, repo, base_sha, name) if tip else []
-    human = "line: human-commit" in ev.codes or (pr is None and any(not state.is_own(c, run.app_slug) for c in commits))
+    tip = forge.branch_sha(name)
+    commits = forge.commits_above(base_sha, name) if tip else []
+    human = "line: human-commit" in ev.codes or (pr is None and any(not state.is_own(c) for c in commits))
     priority, source = ev.priority or "routine", found_source(ev, run)
     if human:
         return frozen(t, ev, found, pr, open_pr, marker, "blocked", priority=priority, source=source, commits=commits)
@@ -228,7 +222,7 @@ def build(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
                            details=built.details, unpredicted=clo.unpredicted, remaining=clo.remaining, credited=credited)
     messages = g.raw("log", "--reverse", "--format=%B%x00", f"{base_sha}..HEAD").stdout.decode("utf-8", "replace").split("\0")
     stack_ids = [] if built.failed else reconcile.stack_of(messages)
-    verdict = reconcile.decide(stack_ids, pr, tip, commits, base_sha, run.app_slug)
+    verdict = reconcile.decide(stack_ids, pr, tip, commits, base_sha)
     if stack_ids:
         g.raw("bundle", "create", str(j.output / lane / BUNDLE), f"{base_sha}..{picks.BRANCH}")
     codes = [*ev.codes, *(built.stack.line_codes if built.stack else ()), *(["skip: lock"] if built.failed else ()), *(verdict.code and [verdict.code] or ()),
@@ -252,7 +246,7 @@ def build(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
         lane_doc=result.deps_lane(g, built.stack, built.bumps, acct) if lane == "deps" else result.image_lane(built.lane, acct), acct_leftovers=result.leftovers(acct, records),
         ci=ev.ci, codes=[*codes, *(["dry-run"] if j.dry_run or policy.dry_run else [])], branch=branch, pr=info,
         skipped=result.skipped_inputs(g, built.stack, built.bumps, base_sha, dev_sha), dry_run=j.dry_run or policy.dry_run, writes=writes, deps=extra)
-    return doc, render.body(doc) if verdict.pr in ("created", "updated") else None
+    return doc, render.body(doc, forge) if verdict.pr in ("created", "updated") else None
 
 
 def claim(built: SimpleNamespace, pick: picks.Pick) -> set[str]:
@@ -412,4 +406,4 @@ def frozen(t: Tools, ev: evaluate.Result, found, pr, open_pr, marker, mode: str,
                    writes=[{"op": "update-pr", "number": pr.number, "labels": [label_] if label_ else []}] if on_pr else [], **({"deps": deps} if lane == "deps" else {}))
     if not on_pr:
         return doc, None
-    return doc, render.patch(pr.body, doc, marker)
+    return doc, render.patch(pr.body or "", doc, marker, j.forge)

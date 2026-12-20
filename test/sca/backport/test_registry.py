@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from sca.backport.ghapi import Response
+from sca.backport.forge.ghapi import Response
 from sca.backport.registry import MAVEN, NPM, PYPI, Registry, RegistryError
 
 NOW = datetime(2026, 12, 14, 12, tzinfo=UTC)

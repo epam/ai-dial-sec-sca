@@ -16,10 +16,9 @@ from urllib.parse import unquote
 import jsonschema
 from conftest import GitRepo
 from fakes import FakeGitHub, FakeRegistry, git_time
-from worlds import BOT, NOW, REPO, TODAY, vuln
+from worlds import BOT, NOW, REPO, TODAY, forge_of, vuln, writer_of
 
 from sca.backport import cli, gitrepo, image, state
-from sca.backport.ghapi import GitHub
 from sca.backport.locks.solver import Locks
 from sca.backport.publish import PublishGit
 
@@ -108,10 +107,10 @@ class Npm:
             name, version = cmd[2].rsplit("@", 1)
             lock = json.loads((cwd / "package-lock.json").read_text("utf-8"))
             lock["packages"].setdefault(f"node_modules/{name}", {})["version"] = version
-            (cwd / "package-lock.json").write_text(json.dumps(lock, indent=2) + "\n", "utf-8")
+            (cwd / "package-lock.json").write_text(json.dumps(lock, indent=2) + "\n", "utf-8", newline="\n")
             manifest = json.loads((cwd / "package.json").read_text("utf-8"))
             manifest["dependencies"][name] = version
-            (cwd / "package.json").write_text(json.dumps(manifest) + "\n", "utf-8")
+            (cwd / "package.json").write_text(json.dumps(manifest) + "\n", "utf-8", newline="\n")
         return 0, ""
 
 
@@ -227,7 +226,7 @@ class Sim:
     # a run and the publish boundary ------------------------------------------------------------
     def args(self, **over) -> argparse.Namespace:
         out = self.tmp / f"out{self.runs}"
-        base = {"repo": REPO, "lines": None, "force": False, "dev_branch": "development", "scan_workflow": "sca-scan.yml", "scan_artifact": "sca-report",
+        base = {"forge": "github", "repo": REPO, "lines": None, "force": False, "dev_branch": "development", "scan_workflow": "sca-scan.yml", "scan_artifact": "sca-report",
                 "scan_max_age_hours": 48, "app_slug": "app", "policy": None, "line": "1.2", "output_dir": out, "dry_run": False,
                 "min_release_age_days": 3, "trivy_version": "v0.0.0", "clone_url": str(self.origin.path), "cache_dir": None}
         return argparse.Namespace(**{**base, **over})
@@ -246,7 +245,7 @@ class Sim:
         self.registry.now = self.now
         calls = len(self.fake.calls)
         args = self.args(dry_run=dry, **over)
-        code = cli.run_job(args, GitHub("t", self.fake), self.now, self.registry, lambda dest: gitrepo.clone(str(self.origin.path), dest), self.trivy,
+        code = cli.run_job(args, forge_of(self.fake, clone_url=str(self.origin.path)), self.now, self.registry, lambda dest: gitrepo.clone(str(self.origin.path), dest), self.trivy,
                            lambda ref, platform: image.Scanned(frozenset(), frozenset({"musl"})), Locks(Npm(), env={}), self.gradle or Generator())
         assert code == int(failed), [(d.parent.name, json.loads(d.read_text()).get("error")) for d in args.output_dir.glob("*/backport.json")]  # why a lane failed
         assert {m for m, _ in self.fake.calls[calls:]} == {"GET"}  # a run writes nothing to GitHub
@@ -280,10 +279,11 @@ class Sim:
             shutil.copytree(artifact, root / lane)
         assert doc is None or doc == json.loads((root / lane / "backport.json").read_text())
         out = self.tmp / f"publish{self.runs}"
-        args = argparse.Namespace(**{"artifact_dir": root, "repo": REPO, "app_slug": "app", "app_user_id": 42, "dev_branch": "development", "dry_run": False,
+        args = argparse.Namespace(**{"forge": "github", "artifact_dir": root, "repo": REPO, "app_slug": "app", "app_user_id": 42, "dev_branch": "development", "dry_run": False,
                                      "policy": None, "output_dir": out, "line": "1.2", "min_release_age_days": 3, **over})
         calls = len(self.fake.calls)
-        code = cli.publish_job(args, GitHub(READ, self.fake, sleep=lambda s: None), GitHub(APP, self.fake, sleep=lambda s: None),
+        read = forge_of(self.fake, READ, sleep=lambda s: None, user_id=args.app_user_id, slug=args.app_slug)
+        code = cli.publish_job(args, read, writer_of(read, self.fake, APP, lambda s: None),
                                lambda dest: PublishGit.clone(str(self.origin.path), dest), sleep=lambda s: None, registry=self.registry, now=self.now)
         self.published = {name: json.loads((out / name / "publish.json").read_text()) for name in LANES if (out / name / "publish.json").exists()}
         for result in self.published.values():

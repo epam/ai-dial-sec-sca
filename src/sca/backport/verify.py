@@ -15,6 +15,7 @@ from sca.rules import VersionError, compare, norm
 
 from . import bumps, files, hygiene, image, majors, picks, state
 from .change import major_of
+from .forge import Identity
 from .gradle import Poms, declared
 from .locks.parse import parse as parse_lock
 from .registry import RegistryError
@@ -37,7 +38,7 @@ class Refusal(Exception):
 
 
 class InfraError(Exception):
-    """A clone, fetch, GitHub or self-check failure: a retry, not a defect of the artifact (``failed``, exit 1)."""
+    """A clone, fetch, forge or self-check failure: a retry, not a defect of the artifact (``failed``, exit 1)."""
 
 
 @dataclass(frozen=True)
@@ -60,17 +61,6 @@ class Commit:
     entries: tuple[Entry, ...]
     author_date: str = ""  # ISO 8601 with the stored offset; empty when the object has none that reads
     committer_date: str = ""
-
-
-@dataclass(frozen=True)
-class Identity:
-    """The App identity of the published commits (RK4)."""
-    slug: str
-    user_id: int
-
-    @property
-    def author(self) -> str:
-        return f"{self.slug}[bot] <{self.user_id}+{self.slug}[bot]@users.noreply.github.com>"
 
 
 @dataclass(frozen=True)
@@ -223,8 +213,8 @@ def blob(g: Git, sha: str | None) -> str:
     return g.raw("cat-file", "blob", sha).stdout.decode("utf-8", "replace") if sha else ""
 
 
-def check_paths(g: Git, commits: Sequence[Commit]) -> None:
-    """Check 2: regular files only, printable UTF-8 paths, nothing under ``.github/``, dependency files (in an image commit a Dockerfile as
+def check_paths(g: Git, commits: Sequence[Commit], protected: Sequence[str]) -> None:
+    """Check 2: regular files only, printable UTF-8 paths, nothing under the ``protected`` paths of the forge (its CI definitions), dependency files (in an image commit a Dockerfile as
     ``image.dockerfiles`` selects it, the one rule of the image lane), the Gradle wrapper only under the 5.1 rule."""
     for c in commits:
         image_commit = kind(c) == "image"
@@ -234,8 +224,8 @@ def check_paths(g: Git, commits: Sequence[Commit]) -> None:
                 bad = f"mode {e.mode}"
             elif any(unicodedata.category(ch)[0] == "C" or unicodedata.category(ch) in ("Zl", "Zp") for ch in e.path):
                 bad = "a control, format or undecodable character"
-            elif e.path.lower().startswith(".github/") or any(p.lower() in ("", ".", "..", ".git") for p in e.path.split("/")):
-                bad = "under .github/ or a reserved component"
+            elif e.path.lower().startswith(tuple(p.lower() for p in protected)) or any(p.lower() in ("", ".", "..", ".git") for p in e.path.split("/")):
+                bad = f"under {', '.join(protected)} or a reserved component"
             elif not (image.dockerfiles([e.path]) == [e.path] if image_commit else files.is_dep(e.path)):
                 bad = "not a Dockerfile" if image_commit else "not a dependency file"
             elif name == "gradle-wrapper.properties" and not files.wrapper_ok(blob(g, e.old), blob(g, e.new)):
@@ -558,14 +548,14 @@ def check_holds(g: Git, commits: Sequence[Commit], dev_sha: str, policy: Policy,
             raise Refusal(k, f"{c.sha}: the producer holds {sha} (hold: {hold.code} {list(hold.detail)})")
 
 
-def verify(g: Git, doc: Mapping, commits: Sequence[Commit], *, dev_sha: str, policy: Policy, age: hygiene.Age, app: Identity | None = None) -> Verified:
+def verify(g: Git, doc: Mapping, commits: Sequence[Commit], *, dev_sha: str, policy: Policy, age: hygiene.Age, protected: Sequence[str], app: Identity | None = None) -> Verified:
     """Run the checks and return the verified stack; the first failure raises ``Refusal``. The caps run first (no check walks or reads more
     than they allow), then checks 1 to 8 and 10 in their order, the holds (11, registry calls) last. ``dev_sha`` is the anchored dev sha,
-    present in the scratch clone (from origin) before the bundle was unpacked; ``age`` the ``min-age`` input; ``app`` the identity the
-    published commits get."""
+    present in the scratch clone (from origin) before the bundle was unpacked; ``age`` the ``min-age`` input; ``protected`` the paths of
+    the forge no commit touches; ``app`` the identity the published commits get."""
     check_caps(g, commits)
     check_stack_ids(doc, commits)
-    check_paths(g, commits)
+    check_paths(g, commits, protected)
     check_pick(g, commits[0].parents[0], commits, dev_sha)
     check_bump(g, commits)
     check_image(g, commits)

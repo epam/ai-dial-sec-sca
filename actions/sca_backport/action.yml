@@ -265,7 +265,7 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: |
         # -P keeps the checked-out workspace off sys.path: it must not shadow the engine
-        args=(--output-dir "$OUT" --dev-branch "$DEV_BRANCH" --scan-workflow "$SCAN_WORKFLOW" --scan-artifact "$SCAN_ARTIFACT"
+        args=(--forge github --repo "$GITHUB_REPOSITORY" --output-dir "$OUT" --dev-branch "$DEV_BRANCH" --scan-workflow "$SCAN_WORKFLOW" --scan-artifact "$SCAN_ARTIFACT"
               --scan-max-age-hours "$SCAN_MAX_AGE_HOURS")
         if [ "$FORCE" = true ]; then
           args+=(--force)
@@ -307,7 +307,7 @@ runs:
         OUT: ${{ inputs.output-dir }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
-        args=(--line "$LINE" --cache-dir "$CACHE_DIR" --output-dir "$OUT" --dev-branch "$DEV_BRANCH" --scan-workflow "$SCAN_WORKFLOW" --scan-artifact "$SCAN_ARTIFACT"
+        args=(--forge github --repo "$GITHUB_REPOSITORY" --line "$LINE" --cache-dir "$CACHE_DIR" --output-dir "$OUT" --dev-branch "$DEV_BRANCH" --scan-workflow "$SCAN_WORKFLOW" --scan-artifact "$SCAN_ARTIFACT"
               --scan-max-age-hours "$SCAN_MAX_AGE_HOURS" --min-release-age-days "$MIN_RELEASE_AGE_DAYS")
         if [ "$DRY_RUN" = true ]; then
           args+=(--dry-run)

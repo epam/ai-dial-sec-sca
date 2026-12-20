@@ -1,5 +1,4 @@
-"""The state a run reads from GitHub: the marker of the PR body (parse and validate only),
-the newest PR of a line, and the commits on the backport branch."""
+"""The state a run reads from the forge: the marker of a PR (parse and validate only), the newest PR of a line and the commits on the backport branch."""
 
 from __future__ import annotations
 
@@ -9,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
-from .ghapi import GitHub
+from .forge import BEHIND, IDENTICAL, Commit, Forge, Pr
 from .policy import LANES
 
 BRANCH = "sca-backport/{lane}/release-{line}"
@@ -99,55 +98,28 @@ def parse_marker(body: str | None) -> Marker | None:
     return Marker(**{k: m.get(k, []) if k in ("held", "ids") else m.get(k) for k in Marker.__dataclass_fields__}) if ok else None
 
 
-@dataclass(frozen=True)
-class Pr:
-    number: int
-    state: str  # open or closed
-    merged: bool
-    labels: frozenset[str]
-    marker: Marker | None
-    head_sha: str | None
-    merge_sha: str | None = None
-    url: str = ""
-    body: str = ""
-
-
-def pr_of(raw: dict) -> Pr:
-    return Pr(raw["number"], raw["state"], bool(raw.get("merged_at")), frozenset(l["name"] for l in raw.get("labels", ())),
-              parse_marker(raw.get("body")), raw["head"].get("sha"), raw.get("merge_commit_sha"),
-              raw.get("html_url", ""), raw.get("body") or "")
-
-
-def newest_pr(gh: GitHub, repo: str, line: str, lane: str) -> Pr | None:
+def newest_pr(forge: Forge, line: str, lane: str) -> Pr | None:
     """The newest PR on the backport branch of ``lane`` of ``line``, open or closed (10.3)."""
-    head = f"{repo.split('/')[0]}:{BRANCH.format(lane=lane, line=line)}"
-    found = list(gh.pages(f"repos/{repo}/pulls?state=all&head={head}&per_page=100"))
-    return pr_of(max(found, key=lambda raw: raw["number"])) if found else None
+    return forge.pr_of_branch(BRANCH.format(lane=lane, line=line))
 
 
-def open_lines(gh: GitHub, repo: str) -> list[str]:
+def open_lines(forge: Forge) -> list[str]:
     """The lines that have an open backport PR of either lane (a head ``sca-backport/<lane>/release-X.Y``; others are ignored)."""
-    found = (HEAD.fullmatch(raw["head"]["ref"]) for raw in gh.pages(f"repos/{repo}/pulls?state=open&per_page=100"))
+    found = (HEAD.fullmatch(head) for head in forge.open_pr_heads())
     return sorted({m[2] for m in found if m})
 
 
-def released(gh: GitHub, repo: str, merge_sha: str | None, line_tags: list[str]) -> bool:
+def released(forge: Forge, merge_sha: str | None, line_tags: list[str]) -> bool:
     """The merge commit is reachable from the newest ``X.Y.Z`` tag of the line (10.3, Merged)."""
     if not merge_sha or not line_tags:
         return False
-    return gh.get(f"repos/{repo}/compare/{line_tags[-1]}...{merge_sha}?per_page=1")["status"] in ("behind", "identical")
+    return forge.relation(line_tags[-1], merge_sha) in (BEHIND, IDENTICAL)
 
 
-def branch_commits(gh: GitHub, repo: str, base: str, head: str) -> list[dict]:
-    """The commits of the backport branch above Base."""
-    return list(gh.pages(f"repos/{repo}/compare/{base}...{head}?per_page=100", "commits"))
-
-
-def is_own(commit: dict, app_slug: str | None) -> bool:
-    """A backport commit: authored by the App bot ``<app-slug>[bot]`` and carrying a stack trailer (10.2).
-    Any other author, another bot included, is a human commit."""
-    login = (commit.get("author") or {}).get("login")
-    return app_slug is not None and login == f"{app_slug}[bot]" and bool(STACK_TRAILER.search(commit["commit"]["message"]))
+def is_own(commit: Commit) -> bool:
+    """A backport commit: written by the identity of the engine and carrying a stack trailer (10.2). Any other author, another bot included, is a
+    human commit."""
+    return commit.own and bool(STACK_TRAILER.search(commit.message))
 
 
 def trailers(message: str) -> list[str]:

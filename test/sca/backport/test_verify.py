@@ -19,13 +19,17 @@ from sca.backport import bumps, bundle, files, gitrepo, hygiene, image, picks, p
 from sca.backport.policy import Policy
 from sca.backport.publish import PublishGit
 from sca.backport.registry import RegistryError
-from sca.backport.verify import Identity, InfraError, Refusal
+from sca.backport.forge import Identity
+from sca.backport.forge import github
+from sca.backport.forge.github import LIMITS, bot
+from sca.backport.verify import InfraError, Refusal
 
 WRAPPER = "gradle/wrapper/gradle-wrapper.properties"
 GRADLE = "distributionUrl=https\\://services.gradle.org/distributions/gradle-{v}-bin.zip\ndistributionSha256Sum={sha}\n"
 MALLORY = "Mallory <mallory@example.com>"
 WEB = "web/package.json"
-APP = Identity("sca-app", 42)
+APP = bot("sca-app", 42)
+PROTECTED = LIMITS.protected_paths
 
 
 class Aged:
@@ -107,7 +111,7 @@ class World:
     def verified(self, path: Path, doc: dict | None = None, dev: str | None = None, app: Identity | None = None, policy: Policy | None = None) -> verify.Verified:
         g = self.scratch()
         tip = bundle.unpack(g, path, self.base, dev_sha=dev or self.dev)
-        return verify.verify(g, doc or self.doc, verify.read(g, self.base, tip), dev_sha=dev or self.dev,
+        return verify.verify(g, doc or self.doc, verify.read(g, self.base, tip), dev_sha=dev or self.dev, protected=PROTECTED,
                              policy=policy or Policy(), age=hygiene.Age(self.registry, 3, NOW), app=app)
 
     def refused(self, path: Path, doc: dict | None = None, dev: str | None = None, app: Identity | None = None, policy: Policy | None = None) -> str:
@@ -468,7 +472,7 @@ def test_a_forged_dev_commit_carried_by_the_bundle_is_not_a_candidate(world):
     tip = bundle.unpack(g, path, world.base, dev_sha=world.dev)
     assert g.raw("cat-file", "-e", forged).returncode == 0
     with pytest.raises(Refusal) as error:
-        verify.verify(g, doc, verify.read(g, world.base, tip), dev_sha=world.dev, policy=Policy(), age=hygiene.Age(world.sim.registry, 3, NOW))
+        verify.verify(g, doc, verify.read(g, world.base, tip), dev_sha=world.dev, policy=Policy(), protected=PROTECTED, age=hygiene.Age(world.sim.registry, 3, NOW))
     assert error.value.rule == "pick-not-candidate"
 
 
@@ -560,7 +564,7 @@ def test_hostile_repo_config_and_attributes_are_never_read(tmp_path):
             (hooks / name).chmod(0o755)
     base = doc["base"]["sha"]
     commits = verify.read(g, base, bundle.unpack(g, sim.out / "stack.bundle", base))
-    verify.verify(g, doc, commits, dev_sha=doc["dev"]["sha"], policy=Policy(), age=hygiene.Age(sim.registry, 3, NOW))
+    verify.verify(g, doc, commits, dev_sha=doc["dev"]["sha"], policy=Policy(), protected=PROTECTED, age=hygiene.Age(sim.registry, 3, NOW))
     assert not (tmp_path / "SPY").exists()
     gitrepo.Git(g.path).raw("fetch", "-q", str(sim.out / "stack.bundle"), f"refs/heads/{picks.BRANCH}:refs/spied")  # the spies are live
     assert (tmp_path / "SPY").exists()
@@ -576,7 +580,7 @@ def test_git_runs_with_its_own_config_and_no_token_in_the_environment(monkeypatc
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.hooksPath")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "/evil")
     monkeypatch.setenv("GIT_ALTERNATE_OBJECT_DIRECTORIES", "/evil")
-    g = PublishGit(tmp_path, token="read-token")
+    g = PublishGit(tmp_path, github.auth("read-token"))
     g.raw("init", "-q")
     g.raw("status", "--porcelain", auth=True)
     (plain, env), (_, authed) = seen
@@ -689,7 +693,7 @@ def test_picks_are_bytes_under_a_gitattributes_eol_rule(tmp_path, base_attribute
     g = PublishGit.clone(str(o.path), tmp_path / "scratch")
     base = doc["base"]["sha"]
     commits = verify.read(g, base, bundle.unpack(g, sim.out / "stack.bundle", base))
-    verify.verify(g, doc, commits, dev_sha=doc["dev"]["sha"], policy=Policy(), age=hygiene.Age(sim.registry, 3, NOW))
+    verify.verify(g, doc, commits, dev_sha=doc["dev"]["sha"], policy=Policy(), protected=PROTECTED, age=hygiene.Age(sim.registry, 3, NOW))
     tip = commits[-1].sha
     assert g("rev-parse", f"{tip}:package.json") == o.git("rev-parse", f"{dev}:package.json")
     assert g.raw("cat-file", "blob", f"{tip}:package.json").stdout == pkg

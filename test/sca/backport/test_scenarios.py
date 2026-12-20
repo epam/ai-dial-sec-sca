@@ -8,10 +8,9 @@ from datetime import timedelta
 
 import pytest
 from sim import ID, NAME, NAMES, READ, Npm, Sim, locked
-from worlds import vuln
+from worlds import forge_of, vuln
 
 from sca.backport import state
-from sca.backport.ghapi import GitHub
 from sca.backport.locks.solver import Locks
 from sca.backport.publish import exit_code as publish_exit
 
@@ -79,7 +78,7 @@ def test_1_merge_and_release_a_fresh_branch_only_on_a_new_trigger(sim):
     sim.sync()
     doc = sim.run()  # the dev commit is already in Base: nothing to deliver, no new PR
     assert (doc["codes"], actions(doc)) == (["noop", "pending-release", "skip: already-present"], ("noop", "none"))  # fixed in Base, not yet released
-    assert state.newest_pr(GitHub("t", sim.fake), "example/repo", "1.2", "deps").merged
+    assert state.newest_pr(forge_of(sim.fake), "1.2", "deps").merged
     sim.fake.refs["tags/1.2.1"] = tip  # the release is cut and the next scan no longer has the id
     sim.set_findings([])
     assert sim.run()["codes"] == ["skip: no-trigger"]
@@ -417,7 +416,7 @@ def test_a_failing_line_writes_a_failed_document_and_exits_1(sim):
 
     def run(runner=sim.trivy, clone=clone, **over):
         args = sim.args(**over)
-        code = cli.run_job(args, GitHub("t", sim.fake), sim.now, sim.registry, clone, runner, scan)
+        code = cli.run_job(args, forge_of(sim.fake, clone_url=str(sim.origin.path)), sim.now, sim.registry, clone, runner, scan)
         return code, json.loads((args.output_dir / "deps" / "backport.json").read_text()), args
 
     sim.fake.inject("git/ref/heads/sca-backport", 500)
@@ -443,6 +442,6 @@ def test_a_relative_output_dir_works(sim, monkeypatch):
     sim.dev("4.17.21")
     monkeypatch.chdir(sim.tmp)
     args = sim.args(output_dir=Path("rel-out"))
-    assert cli.run_job(args, GitHub("t", sim.fake), sim.now, sim.registry, lambda dest: gitrepo.clone(str(sim.origin.path), dest), sim.trivy,
+    assert cli.run_job(args, forge_of(sim.fake, clone_url=str(sim.origin.path)), sim.now, sim.registry, lambda dest: gitrepo.clone(str(sim.origin.path), dest), sim.trivy,
                        lambda ref, platform: image.Scanned(frozenset(), frozenset()), Locks(Npm(), env={})) == 0
     assert (sim.tmp / "rel-out" / "deps" / "stack.bundle").exists() and json.loads((sim.tmp / "rel-out" / "deps" / "backport.json").read_text())["pr"]["action"] == "created"

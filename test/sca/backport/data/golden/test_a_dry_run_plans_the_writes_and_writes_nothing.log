@@ -1,0 +1,27 @@
+# fake 0
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/git/ref/heads/development"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/contents/.github/sca-backport.toml?ref=<sha1>"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/actions/workflows/sca-scan.yml/runs?status=success&branch=development&per_page=20"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/actions/runs/7/artifacts?name=sca-report"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/actions/artifacts/7000/zip"}
+{"method":"GET","payload":null,"token":"","url":"https://signed.example/7000.zip"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/git/matching-refs/heads/release-?per_page=100"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/git/matching-refs/tags/?per_page=100"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/pulls?state=all&head=example:sca-backport/deps/release-1.2&per_page=100"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/pulls?state=all&head=example:sca-backport/image/release-1.2&per_page=100"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/pulls?state=all&head=example:sca-backport/deps/release-1.2&per_page=100"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/git/ref/heads/sca-backport/deps/release-1.2"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/pulls?state=all&head=example:sca-backport/image/release-1.2&per_page=100"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/git/ref/heads/development"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/contents/.github/sca-backport.toml?ref=<sha1>"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/actions/workflows/sca-scan.yml/runs?status=success&branch=development&per_page=20"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/actions/runs/7/artifacts?name=sca-report"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/actions/artifacts/7000/zip"}
+{"method":"GET","payload":null,"token":"","url":"https://signed.example/7000.zip"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/git/matching-refs/heads/release-?per_page=100"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/git/matching-refs/tags/?per_page=100"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/pulls?state=all&head=example:sca-backport/deps/release-1.2&per_page=100"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/pulls?state=all&head=example:sca-backport/image/release-1.2&per_page=100"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/pulls?state=all&head=example:sca-backport/deps/release-1.2&per_page=100"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/git/ref/heads/sca-backport/deps/release-1.2"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/pulls?state=all&head=example:sca-backport/image/release-1.2&per_page=100"}

@@ -10,16 +10,17 @@ import os
 from datetime import UTC, datetime
 from pathlib import Path
 
+import golden
 import pytest
 import replay
 from conftest import GitRepo
 
 from sca.backport import image
-from sca.backport.ghapi import Response
+from sca.backport.forge.ghapi import Response
 from sca.backport.gitrepo import Git
 
 CASES = sorted(p for p in Path(os.environ["SCA_REPLAY_DIR"]).iterdir() if (p / "cassette.json").exists()) if os.environ.get("SCA_REPLAY_DIR") else []
-FILES = ("backport.json", "pr-body.md")
+FILES = tuple(f"{lane}/{name}" for lane in ("deps", "image") for name in ("backport.json", "pr-body.md"))
 LOCAL = pytest.mark.skipif(not CASES, reason="SCA_REPLAY_DIR is not set: the recorded cases of real repos stay local (data/replay/README.md)")
 NOW = datetime(2026, 12, 16, 12, tzinfo=UTC)
 
@@ -40,6 +41,16 @@ def test_replay_equals_golden(case: Path, tmp_path: Path) -> None:
     assert first == second  # deterministic
     golden = {f: (case / "golden" / f).read_bytes() if (case / "golden" / f).exists() else None for f in FILES}
     assert first == golden
+
+
+@LOCAL
+@pytest.mark.parametrize("case", CASES, ids=lambda p: p.name)
+@pytest.mark.skipif(not os.environ.get("SCA_REPLAY_GOLDEN"), reason="SCA_REPLAY_GOLDEN (the directory of the golden wire logs of the cases) is not set")
+def test_replay_wire_equals_golden(case: Path, tmp_path: Path) -> None:
+    """The GitHub requests of the run, in order: the golden wire log of the case (kept next to the cases, never in this repo)."""
+    replay.WIRE.clear()
+    outputs(case, tmp_path, "one")
+    golden.check(Path(os.environ["SCA_REPLAY_GOLDEN"]) / f"{case.name}.log", ["# replay", *replay.WIRE])
 
 
 @LOCAL

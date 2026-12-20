@@ -1,6 +1,6 @@
 """Release age, published versions and fix versions of packages on their registries: npm, PyPI and Maven Central (Gradle). All
-network access goes through an injectable transport (the ``ghapi`` one: ``(method, url, headers, body) -> Response``), with the retry
-rule of ``ghapi``: 429, or 403 as a rate limit, retried with backoff at most ``RETRIES`` times; no token is sent. Only https URLs of the
+network access goes through an injectable transport (the ``transport`` module's: ``(method, url, headers, body) -> Response``), with the retry
+rule of ``transport``: 429, or 403 as a rate limit, retried with backoff at most ``RETRIES`` times; no token is sent. Only https URLs of the
 registry hosts are fetched (a redirect too); an answer over ``CAP`` bytes is an error; parsed versions and times are cached, not bodies.
 The image part (``digest``, ``image_tags``) speaks the OCI distribution API to a short list of public registries, anonymously (the token
 dance of the registry, its realm on the same list); any other host is ``Denied``, the caller's ``image: private-registry``."""
@@ -23,7 +23,8 @@ from urllib.parse import quote, urlsplit
 
 from sca.rules import VersionError, compare, major
 
-from .ghapi import MAX_WAIT, RETRIES, NoRedirect, Response, rate_limited, wait_of
+from . import transport as shared
+from .transport import MAX_WAIT, RETRIES, NoRedirect, Response
 
 NPM, PYPI, MAVEN = "npm", "pypi", "maven"
 HOSTS = {NPM: "https://registry.npmjs.org", PYPI: "https://pypi.org/pypi", MAVEN: "https://repo1.maven.org/maven2"}
@@ -46,6 +47,14 @@ PRE = re.compile(r"(?i)alpha|beta|\brc|[.\-_]rc|[.\-_]dev|snapshot|preview|[.\-_
 OPENER = urllib.request.OpenerDirector()  # https only: no file: or ftp: handler
 for handler in (NoRedirect(), urllib.request.HTTPSHandler(), urllib.request.HTTPDefaultErrorHandler(), urllib.request.HTTPErrorProcessor()):
     OPENER.add_handler(handler)
+
+
+def rate_limited(response: Response) -> bool:
+    return shared.rate_limited(response, lambda r: r.headers.get("x-ratelimit-remaining") == "0")
+
+
+def wait_of(response: Response, retry: int, now: float) -> float:
+    return shared.wait_of(response, retry, now, lambda r, n: max(0.0, float(r.headers["x-ratelimit-reset"]) - n) if r.headers.get("x-ratelimit-reset") else None)
 
 
 class RegistryError(RuntimeError):

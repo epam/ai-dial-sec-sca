@@ -8,8 +8,9 @@ from datetime import UTC, datetime, timedelta
 
 from fakes import FakeGitHub
 
-from sca.backport import evaluate, findings
-from sca.backport.ghapi import GitHub
+from sca.backport import evaluate
+from sca.backport.forge.ghapi import GitHub
+from sca.backport.forge.github import GitHubForge, GitHubWriter
 from sca.backport.gitrepo import Git
 from sca.backport.policy import WEEKDAYS, parse
 
@@ -18,6 +19,16 @@ NOW = datetime(2026, 12, 14, 12, tzinfo=UTC)
 TODAY = WEEKDAYS[NOW.weekday()]
 OTHER_DAY = WEEKDAYS[(NOW.weekday() + 1) % 7]
 BOT = "app[bot]"
+
+
+def forge_of(fake, token="t", slug="app", user_id=42, repo=REPO, sleep=None, **kwargs):
+    """The GitHub adapter over ``fake`` (the read side; ``slug`` names the App whose commits are the engine's own)."""
+    return GitHubForge(GitHub(token, fake, **({"sleep": sleep} if sleep else {})), repo, slug, user_id, **kwargs)
+
+
+def writer_of(read, fake, token="app-token", sleep=None):
+    """The write side of the GitHub adapter (``token``: the App token) next to the read side ``read``."""
+    return GitHubWriter(GitHub(token, fake, **({"sleep": sleep} if sleep else {})), read)
 
 
 def vuln(id_, severity="HIGH", fixed="2.0.0", cls="lang", pkg="lodash", accepted=None, upgrades=None):
@@ -71,12 +82,12 @@ class World:
                                        "repo": {"full_name": self.fake.repo}},
                               "base": {"ref": f"release-{line}"}})
 
-    def runs(self, policy="", **kwargs):
-        """Every result of a run: ``{(line, lane): Result}``."""
-        gh = GitHub("t", self.fake)
-        params = {"gh": gh, "repo": REPO, "policy": parse("enabled = true\n" + policy),
-                  "findings": findings.fetch(gh, REPO, "sca-scan.yml", "sca-report", "development", timedelta(hours=48), NOW),
-                  "app_slug": "app", "fetch": lambda *shas: self.git, "dev_branch": "development", "dev_sha": self.dev, "now": NOW}
+    def runs(self, policy="", app_slug="app", **kwargs):
+        """Every result of a run: ``{(line, lane): Result}``; ``app_slug`` names the App whose commits are the engine's own."""
+        forge = forge_of(self.fake, slug=app_slug)
+        params = {"forge": forge, "policy": parse("enabled = true\n" + policy),
+                  "findings": forge.scan_findings(timedelta(hours=48), NOW),
+                  "fetch": lambda *shas: self.git, "dev_branch": "development", "dev_sha": self.dev, "now": NOW}
         return {(r.line, r.lane): r for r in evaluate.evaluate(evaluate.Run(**{**params, **kwargs}))}
 
     def run(self, policy="", lane="deps", **kwargs):

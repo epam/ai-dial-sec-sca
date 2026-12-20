@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import base64
 import os
 import shutil
 import subprocess
 import tempfile
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from .candidates import named
@@ -37,6 +36,12 @@ class Git:
     def __call__(self, *args: str) -> str:
         return self.raw(*args).stdout.decode("utf-8", "replace").strip()
 
+    def blob(self, sha: str) -> bytes:
+        return self.raw("cat-file", "blob", sha).stdout
+
+    def tree_of(self, rev: str) -> str:
+        return self("rev-parse", f"{rev}^{{tree}}")
+
     def lines(self, *args: str) -> list[str]:
         out = self(*args)
         return out.split("\n") if out else []  # newline only: a path may hold U+0085, U+2028 or U+2029, which ``splitlines`` would cut
@@ -45,15 +50,6 @@ class Git:
         """The text of ``path`` at ``rev``; empty when the file does not exist there."""
         done = self.raw("show", f"{rev}:{path}", check=False)
         return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else ""
-
-
-def auth(token: str | None) -> dict[str, str]:
-    """The environment of one git call that sends ``token`` as an HTTP header (never in the URL, the argv or the repo's config). The header is scoped
-    to the GitHub server (``http.<server>/.extraheader``, as ``actions/checkout`` does; the server is ``GITHUB_SERVER_URL``, ``https://github.com``
-    by default), so that git and git-lfs never send it to another host: a ``lfs.url`` of the repo's ``.lfsconfig`` or a redirect to a storage host."""
-    scope = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/") + "/"
-    return {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.{scope}.extraheader",
-            "GIT_CONFIG_VALUE_0": "AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode()} if token else {}
 
 
 def neutral_attributes(path: Path | str) -> None:
@@ -65,10 +61,10 @@ def neutral_attributes(path: Path | str) -> None:
     (info / "attributes").write_bytes(b"* -text -eol -ident -filter -working-tree-encoding !merge\n")
 
 
-def clone(url: str, path: Path | str, token: str | None = None) -> Git:
-    """A full clone without checkout (Base and Dev are fetched by the caller's refs), set up so that no attribute or ``core.autocrlf`` converts a file. The ``token`` goes into the environment of this one
-    call as an HTTP header, never into the URL or the repo's config."""
-    done = subprocess.run(["git", *CONFIG, "clone", "-q", "--no-checkout", str(url), str(path)], env={**ENV, **auth(token)}, check=False, capture_output=True)
+def clone(url: str, path: Path | str, auth: Mapping[str, str] | None = None) -> Git:
+    """A full clone without checkout (Base and Dev are fetched by the caller's refs), set up so that no attribute or ``core.autocrlf`` converts a file. ``auth`` (``Forge.remote``) is the environment of this one
+    call that sends the credential as an HTTP header, never in the URL or the repo's config."""
+    done = subprocess.run(["git", *CONFIG, "clone", "-q", "--no-checkout", str(url), str(path)], env={**ENV, **(auth or {})}, check=False, capture_output=True)
     if done.returncode:
         raise GitError(f"git clone failed: {done.stderr.decode('utf-8', 'replace')[-300:]}")
     neutral_attributes(path)
@@ -77,16 +73,16 @@ def clone(url: str, path: Path | str, token: str | None = None) -> Git:
     return g
 
 
-def partial(url: str, token: str | None = None) -> Callable[..., Git]:
+def partial(url: str, auth: Mapping[str, str] | None = None) -> Callable[..., Git]:
     """A bare repo of ``url`` in a scratch directory (removed with it) that fetches the commits and trees (no blobs) of the shas
-    it is given (kept as refs, so that a later fetch negotiates and sends only what is new) and returns the repo. The ``token`` goes into the environment of the fetch only, as in ``clone``."""
+    it is given (kept as refs, so that a later fetch negotiates and sends only what is new) and returns the repo. ``auth`` goes into the environment of the fetch only, as in ``clone``."""
     g = Git(tempfile.mkdtemp(prefix="sca-plan-"))
     weakref.finalize(g, shutil.rmtree, g.path, ignore_errors=True)
     g("init", "-q", "--bare")
     g("remote", "add", "origin", url)
 
     def fetch(*shas: str) -> Git:
-        g.raw("fetch", "-q", "--filter=blob:none", "--no-tags", "--no-write-fetch-head", "origin", *(f"{sha}:refs/sca/{sha}" for sha in shas), env=auth(token))
+        g.raw("fetch", "-q", "--filter=blob:none", "--no-tags", "--no-write-fetch-head", "origin", *(f"{sha}:refs/sca/{sha}" for sha in shas), env=auth or {})
         return g
 
     return fetch

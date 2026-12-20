@@ -12,7 +12,7 @@ from fakes import FakeRegistry
 from sca.backport import image
 from sca.backport.account import account
 from sca.backport.findings import Record, line_findings
-from sca.backport.ghapi import Response
+from sca.backport.forge.ghapi import Response
 from sca.backport.gitrepo import Git
 from sca.backport.registry import Denied, Registry, RegistryError, Truncated
 

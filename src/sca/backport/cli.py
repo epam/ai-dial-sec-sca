@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import dataclasses
 import functools
 import json
@@ -14,38 +13,43 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from sca.lib import dump_json
 from sca.lib.outputs import CONTRACT
 
-from . import baseimage, evaluate, findings, gitrepo, image, job, ownscan, policy, publish, render, resolve
-from .ghapi import GitHub, GitHubError
+from . import baseimage, evaluate, gitrepo, image, job, ownscan, policy, publish, render, resolve
+from .forge import Forge, ForgeError, Setup, github
 from .locks.solver import Locks
 from .registry import Registry
-from .verify import Identity
+
+ADAPTERS = {"github": github}  # the hosts: ``--forge`` names one, nothing is detected from the environment
 
 MATRIX = (evaluate.RUN, evaluate.OWN_SCAN, evaluate.REFRESH_BODY, evaluate.CLOSE_PR)  # the effects whose line goes on to ``run``
 JOBS = {
     "evaluate": "decide whether the lanes of a line need a run (need hash, triggers, evaluate.json)",
     "run": "build the backport of a line, one directory per lane: deps/, image/ (backport.json, pr-body.md, stack.bundle)",
-    "publish": "verify the result and write the branch and the draft PR of each lane (reads with GITHUB_TOKEN, writes with SCA_APP_TOKEN, which a dry run does not need)",
+    "publish": f"verify the result and write the branch and the draft PR of each lane ({github.CREDENTIALS})",
     "summary": "one row per line for the job summary",
 }
 
 
+def add_forge(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--forge", required=True, choices=sorted(ADAPTERS), help="the host of the repo")
+    parser.add_argument("--repo", required=True, help="owner/name")
+
+
 def add_inputs(parser: argparse.ArgumentParser) -> None:
-    """The inputs of RK1 that decide the evaluation; the token comes from ``GH_TOKEN`` or ``GITHUB_TOKEN``."""
-    parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"), help="owner/name (default $GITHUB_REPOSITORY)")
+    """The inputs of RK1 that decide the evaluation; the credential comes from the environment of the forge adapter."""
+    add_forge(parser)
     parser.add_argument("--lines", help="comma list of X.Y: narrows the window, never extends it")
     parser.add_argument("--force", action="store_true", help="on-demand: act at once")
     parser.add_argument("--dev-branch", default="development")
     parser.add_argument("--scan-workflow", default="sca-scan.yml")
     parser.add_argument("--scan-artifact", default="sca-report")
     parser.add_argument("--scan-max-age-hours", type=float, default=48)
-    parser.add_argument("--app-slug", help="slug of the App: its commits are the fixer's own (login <slug>[bot])")
-    parser.add_argument("--policy", type=Path, help=f"a local policy file instead of {policy.PATH} at Dev")
-    parser.add_argument("--clone-url", help="where to clone from (default https://github.com/<repo>.git)")
+    parser.add_argument("--app-slug", help="the write identity: its commits are the backport's own")
+    parser.add_argument("--policy", type=Path, help="a local policy file instead of the policy file of the repo at Dev")
+    parser.add_argument("--clone-url", help="where to clone from (default: the repo on the host)")
 
 
 def add_evaluate_arguments(parser: argparse.ArgumentParser) -> None:
@@ -58,22 +62,22 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
     add_inputs(parser)
     parser.add_argument("--line", required=True, help="the line X.Y to build")
     parser.add_argument("--output-dir", type=Path, default=Path("backport-out"), help="deps/ and image/ with stack.bundle, backport.json, pr-body.md (RK6), and outputs.json (go, status)")
-    parser.add_argument("--dry-run", action="store_true", help="compute everything, write the planned writes into backport.json, write nothing to GitHub")
+    parser.add_argument("--dry-run", action="store_true", help="compute everything, write the planned writes into backport.json, write nothing to the forge")
     parser.add_argument("--min-release-age-days", type=int, default=3)
     parser.add_argument("--trivy-version", default=ownscan.PINNED)
     parser.add_argument("--cache-dir", type=Path, help="the Trivy cache with the databases of `sca db`: every Trivy call of the run (own scan, prediction, images) reads this one snapshot")
 
 
 def add_publish_arguments(parser: argparse.ArgumentParser) -> None:
-    """Reads (and the scratch clone) use ``GITHUB_TOKEN``, writes only ``SCA_APP_TOKEN`` (the App installation token)."""
+    """Reads (and the scratch clone) use the read credential, writes only the write credential (``github.CREDENTIALS``)."""
     parser.add_argument("--artifact-dir", type=Path, required=True, help="the output of `sca backport run`: deps/ and image/ with backport.json, pr-body.md, stack.bundle")
-    parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"), help="owner/name (default $GITHUB_REPOSITORY); the document must be of it")
+    add_forge(parser)
     parser.add_argument("--line", required=True, help="the line X.Y the run built; the documents must be of it")
-    parser.add_argument("--app-slug", required=True, help="slug of the App: the published commits are authored by <slug>[bot]")
-    parser.add_argument("--app-user-id", type=int, help="user id of <slug>[bot] (the noreply email of the commits); default: read from GitHub with the read token")
+    parser.add_argument("--app-slug", required=True, help="the write identity: the published commits are authored by it")
+    parser.add_argument("--app-user-id", type=int, help="the id of the write identity (its noreply email); default: read from the host with the read credential")
     parser.add_argument("--dev-branch", default="development", help="the dev sha of the document must be on it")
     parser.add_argument("--dry-run", action="store_true", help="verify and list the planned writes in publish.json, write nothing")
-    parser.add_argument("--policy", type=Path, help=f"a local policy file instead of {policy.PATH} at the dev branch tip")
+    parser.add_argument("--policy", type=Path, help="a local policy file instead of the policy file of the repo at the dev branch tip")
     parser.add_argument("--min-release-age-days", type=int, default=3, help="as given to `sca backport run`: the min-age hold is judged again")
     parser.add_argument("--output-dir", type=Path, default=Path("publish-out"), help="publish.json of each lane (deps/, image/) and outputs.json (status, pr-urls)")
 
@@ -91,59 +95,55 @@ class Stop(Exception):
         self.code = code
 
 
-def prepare(args: argparse.Namespace, gh: GitHub | None, now: datetime | None, registry: Any = None) -> tuple[policy.Policy, evaluate.Run | None, GitHub, Registry]:
+def prepare(args: argparse.Namespace, forge: Forge | None, now: datetime | None, registry: Any = None) -> tuple[policy.Policy, evaluate.Run | None, Forge, Registry]:
     """The policy and, when it is enabled, the inputs of the evaluation (findings, the base images read before the clone)."""
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if gh is None and not token:
-        raise Stop(2, "no token, set GH_TOKEN or GITHUB_TOKEN")
-    if not args.repo:
-        raise Stop(2, "no repo, give --repo or set GITHUB_REPOSITORY")
-    gh, now = gh or GitHub(token), now or datetime.now(UTC)
+    if forge is None:
+        try:
+            forge = ADAPTERS[args.forge].reader(args)
+        except Setup as error:
+            raise Stop(2, str(error)) from error
+    now = now or datetime.now(UTC)
     try:
-        dev = gh.get(f"repos/{args.repo}/git/ref/heads/{args.dev_branch}")["object"]["sha"]
-    except GitHubError as error:
+        dev = forge.branch_tip(args.dev_branch)
+    except ForgeError as error:
         raise Stop(1, f"dev branch {args.dev_branch}: {error}") from error
     try:
         if args.policy:
             text = args.policy.read_text()
         else:
-            try:
-                text = base64.b64decode(gh.get(f"repos/{args.repo}/contents/{policy.PATH}?ref={dev}")["content"]).decode()
-            except GitHubError as error:
-                if error.status != 404:
-                    raise
-                text = ""  # no policy file: not opted in
+            data = forge.read_file(dev, forge.limits().policy_path)
+            text = "" if data is None else data.decode()  # no policy file: not opted in
         pol = policy.parse(text)
-    except (policy.PolicyError, GitHubError) as error:
+    except (policy.PolicyError, ForgeError) as error:
         raise Stop(1, str(error)) from error
     registry = registry or Registry(base_registry=pol.base_registry, env=os.environ)
     if not pol.enabled:
-        return pol, None, gh, registry
-    found = findings.fetch(gh, args.repo, args.scan_workflow, args.scan_artifact, args.dev_branch, timedelta(hours=args.scan_max_age_hours), now)
+        return pol, None, forge, registry
+    found = forge.scan_findings(timedelta(hours=args.scan_max_age_hours), now)
     lines = tuple(args.lines.split(",")) if args.lines else None
-    fetch = gitrepo.partial(args.clone_url or f"https://github.com/{args.repo}.git", token)
-    return pol, evaluate.Run(gh, args.repo, pol, found, args.dev_branch, dev, now, fetch, lines, args.force, args.app_slug,
-                             base_images=lambda base, images, own: baseimage.fill(gh, args.repo, base, images, registry, own)), gh, registry
+    fetch = gitrepo.partial(*forge.remote())
+    return pol, evaluate.Run(forge, pol, found, args.dev_branch, dev, now, fetch, lines, args.force,
+                             base_images=lambda base, images, own: baseimage.fill(forge, base, images, registry, own)), forge, registry
 
 
-def run_evaluate(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | None = None) -> int:
+def run_evaluate(args: argparse.Namespace, forge: Forge | None = None, now: datetime | None = None) -> int:
     try:
-        code = evaluate_command(args, gh, now)
-    except (Stop, GitHubError) as error:
+        code = evaluate_command(args, forge, now)
+    except (Stop, ForgeError) as error:
         print(f"failed: {error}", file=sys.stderr)
         code = error.code if isinstance(error, Stop) else 1
         write_outputs(args.output_dir, "evaluate", code, str(error), matrix=[], codes={})
     return code
 
 
-def evaluate_command(args: argparse.Namespace, gh: GitHub | None, now: datetime | None) -> int:
+def evaluate_command(args: argparse.Namespace, forge: Forge | None, now: datetime | None) -> int:
     """Read-only: writes ``evaluate.json`` (one entry per line and lane with its code and, for a lane that goes on, the ``toolchain`` of the line) and the
     outputs ``matrix`` (``{line, toolchain}`` of the lines where a lane goes on) and ``codes`` (line -> lane -> code); prints ``line lane code``."""
-    pol, run, gh, _ = prepare(args, gh, now)
-    document = {"repo": args.repo, "dev": {"ref": args.dev_branch, "sha": run.dev_sha if run else ""}, "enabled": pol.enabled, "lines": []}
+    pol, run, forge, _ = prepare(args, forge, now)
+    document = {"repo": forge.repo, "dev": {"ref": args.dev_branch, "sha": run.dev_sha if run else ""}, "enabled": pol.enabled, "lines": []}
     if run:
         document["findings"] = {"state": run.findings.state, "run_id": run.findings.run_id}
-        document["lines"] = [{**dataclasses.asdict(r), "toolchain": evaluate.toolchain(gh, args.repo, r.base_sha, pol.lines.get(r.line)) if r.effect in MATRIX else {}}
+        document["lines"] = [{**dataclasses.asdict(r), "toolchain": evaluate.toolchain(forge, r.base_sha, pol.lines.get(r.line)) if r.effect in MATRIX else {}}
                              for r in evaluate.evaluate(run)]
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output or args.output_dir / "evaluate.json").write_text(json.dumps(document, indent=2) + "\n")
@@ -162,12 +162,12 @@ def evaluate_command(args: argparse.Namespace, gh: GitHub | None, now: datetime 
     return 0
 
 
-def run_job(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | None = None, registry: Any = None, clone: Any = None,
+def run_job(args: argparse.Namespace, forge: Forge | None = None, now: datetime | None = None, registry: Any = None, clone: Any = None,
             runner: Any = None, scan_image: Any = None, locks: Locks | None = None, gradle: Any = None) -> int:
     """``sca backport run``: the lanes of one line; the artifact contents go to ``--output-dir``. The hooks are for the tests."""
     try:
-        pol, run, gh, registry = prepare(args, gh, now, registry)
-    except (Stop, GitHubError) as error:
+        pol, run, forge, registry = prepare(args, forge, now, registry)
+    except (Stop, ForgeError) as error:
         print(f"failed: {error}", file=sys.stderr)
         code = error.code if isinstance(error, Stop) else 1
         write_outputs(args.output_dir, "run", code, str(error), go="false", status="failed")
@@ -176,15 +176,14 @@ def run_job(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | 
         print("policy missing or not enabled: repo not touched", file=sys.stderr)
         write_outputs(args.output_dir, "run", 0, go="false", status="ok")
         return 0
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    url = args.clone_url or f"https://github.com/{args.repo}.git"
+    url, auth = forge.remote()
     entry = pol.lines.get(args.line)
     gpr = {k: v for k, v in os.environ.items() if k.startswith("GPR_")}
     locks = locks or Locks(python=(entry.toolchain.get("python") if entry else None), env=gpr)
     gradle = gradle or resolve.script_generator(gpr)
-    docs = job.execute(job.Job(gh, args.repo, args.line, run, clone or (lambda dest: gitrepo.clone(url, dest, token)), registry,
+    docs = job.execute(job.Job(forge, args.line, run, clone or (lambda dest: gitrepo.clone(url, dest, auth)), registry,
                                runner or ownscan.trivy_runner(args.cache_dir, version=args.trivy_version), scan_image or functools.partial(image.trivy_scan, cache_dir=args.cache_dir), args.output_dir, locks,
-                               args.min_release_age_days, args.trivy_version, args.dry_run, gradle, gitrepo.auth(token)))
+                               args.min_release_age_days, args.trivy_version, args.dry_run, gradle, auth))
     for doc in docs:
         lane = doc["lanes"].get("deps") or doc["lanes"]["image"]
         print(f"{args.line}\t{doc['lane']}\t{', '.join(doc['triggers']) or next((c for c in doc['codes'] if c.startswith(('skip', 'line', 'pr', 'noop', 'failed'))), 'none')}"
@@ -194,35 +193,33 @@ def run_job(args: argparse.Namespace, gh: GitHub | None = None, now: datetime | 
     return int(failed)
 
 
-def publish_job(args: argparse.Namespace, read: GitHub | None = None, write: GitHub | None = None, clone: Any = None, sleep: Any = time.sleep,
+def publish_job(args: argparse.Namespace, read: Forge | None = None, write: Any = None, clone: Any = None, sleep: Any = time.sleep,
                 registry: Any = None, now: datetime | None = None) -> int:
     """``sca backport publish``: verify the artifact and write the branch and the PR; ``publish.json`` says what was done. The hooks are for
-    the tests (two clients over one fake, a clone of a local origin)."""
-    token, app = os.environ.get("GITHUB_TOKEN"), os.environ.get("SCA_APP_TOKEN")
-    if read is None and not token:  # no SCA_APP_TOKEN is no failure here: the action mints none for a dry run, and a lane that must write then fails
-        print("failed: set GITHUB_TOKEN (reads)", file=sys.stderr)
-        write_outputs(args.output_dir, "publish", 2, "no GITHUB_TOKEN", status="failed", **{"pr-urls": ""})
-        return 2
-    if not args.repo:
-        print("failed: no repo, give --repo or set GITHUB_REPOSITORY", file=sys.stderr)
-        write_outputs(args.output_dir, "publish", 2, "no repo", status="failed", **{"pr-urls": ""})
-        return 2
-    url = f"https://github.com/{args.repo}.git"
-    read = read or GitHub(token)
+    the tests (two forge sides over one fake, a clone of a local origin)."""
+    if read is None:
+        try:
+            read = ADAPTERS[args.forge].reader(args, publish=True)
+        except Setup as error:
+            print(f"failed: {error}", file=sys.stderr)
+            write_outputs(args.output_dir, "publish", 2, error.short, status="failed", **{"pr-urls": ""})
+            return 2
+    url, auth = read.remote()
     try:
-        user_id = args.app_user_id or read.get(f"users/{quote(args.app_slug + '[bot]', safe='')}")["id"]
-    except GitHubError as error:
-        print(f"failed: the user id of {args.app_slug}[bot]: {error}", file=sys.stderr)
-        write_outputs(args.output_dir, "publish", 1, f"the user id of {args.app_slug}[bot]: {error}", status="failed", **{"pr-urls": ""})
+        read.identity()
+    except ForgeError as error:
+        print(f"failed: {error}", file=sys.stderr)
+        write_outputs(args.output_dir, "publish", 1, str(error), status="failed", **{"pr-urls": ""})
         return 1
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    can_write = bool(app) or write is not None
-    write = write or GitHub(app or "")
+    can_write = True
+    if write is None:  # no write credential is no failure here: the action mints none for a dry run, and a lane that must write then fails
+        write, can_write = ADAPTERS[args.forge].writer(read)
     outs = []
     for lane in policy.LANES:  # deps, then image: a failure of one lane leaves the other published
         (args.output_dir / lane).mkdir(parents=True, exist_ok=True)
-        outs.append(publish.run(publish.Publish(read, write, args.repo, args.artifact_dir / lane, Identity(args.app_slug, user_id), args.output_dir / lane / "publish.json",
-                                                args.line, lane, clone=clone or (lambda dest: publish.PublishGit.clone(url, dest, token)), sleep=sleep,
+        outs.append(publish.run(publish.Publish(read, write, args.artifact_dir / lane, args.output_dir / lane / "publish.json",
+                                                args.line, lane, clone=clone or (lambda dest: publish.PublishGit.clone(url, dest, auth)), sleep=sleep,
                                                 dev_branch=args.dev_branch, dry_run=args.dry_run, can_write=can_write, policy=args.policy, registry=registry or Registry(),
                                                 min_age_days=args.min_release_age_days, now=now or datetime.now(UTC))))
     for out in outs:

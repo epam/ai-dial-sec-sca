@@ -4,7 +4,7 @@ from email.utils import formatdate
 
 import pytest
 from fakes import FakeGitHub
-from sca.backport.ghapi import BACKOFF, MAX_WAIT, RETRIES, GitHub, GitHubError, Response, wait_of
+from sca.backport.forge.ghapi import BACKOFF, MAX_WAIT, RETRIES, GitHub, GitHubError, Response, wait_of
 
 REPO = "repos/example/repo"
 

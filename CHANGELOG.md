@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Security backport: the host sits behind a `Forge` port with one GitHub adapter, no change of behaviour. `--forge github` and `--repo` are now required options of `evaluate`, `run` and `publish` (the actions pass them).
+
 ## v0.13.0
 
 ### Added

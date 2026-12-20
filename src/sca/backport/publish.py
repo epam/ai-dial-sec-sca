@@ -2,12 +2,11 @@
 the directory of that lane in the artifact; the caller runs the lanes one after the other, deps first, and a failure of one leaves the other
 written). It checks the artifact and the repo state
 (section 2 of the M6 spec: schema, identity of repo, line and lane, policy at the dev branch tip, base moved, dev anchor), then closes a PR that
-left the window or verifies the bundle, re-renders the body, decides and writes the branch (blobs, trees, commits, then the one ref call under a
-lease) and writes the PR; every refusal and failure writes nothing reachable (``publish.json`` says why)."""
+left the window or verifies the bundle, re-renders the body, decides and writes the branch (``ForgeWriter.write_branch``, under a lease) and
+writes the PR; every refusal and failure writes nothing reachable (``publish.json`` says why)."""
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import re
@@ -19,13 +18,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from . import bundle, evaluate, gitrepo, hygiene, job, policy, reconcile, render, state, verify
-from .ghapi import GitHub, GitHubError
+from .forge import AHEAD, IDENTICAL, Conflict, Forge, ForgeError, ForgeWriter, NotFound, Pr
 from .gitrepo import Git
+from .guard import Guarded
 from .registry import Registry
-from .verify import Identity, InfraError, Refusal, Verified
+from .verify import InfraError, Refusal, Verified
 
 SCHEMAS = Path(__file__).resolve().parents[3] / "schema"
 SCHEMA = 2  # of publish.json
@@ -33,8 +32,6 @@ MAX_DOC = 8 << 20  # bytes of backport.json read
 PAUSE = 1.0  # seconds between two mutating calls (secondary rate limits)
 BRANCH_OPS, PR_OPS = {"create-branch", "update-branch"}, {"create-pr", "update-pr"}
 TITLES = {"deps": "chore(deps): security backport release-{line} from {dev}", "image": "chore(deps): security backport release-{line} base images"}
-UPDATE_REFS = "mutation($input:UpdateRefsInput!){updateRefs(input:$input){clientMutationId}}"
-STALE = re.compile(r"Expected [0-9a-f]{40} but ref \S+ is \S+")  # the fake's stale ``beforeOid`` message (O3: real GitHub's is recorded in the pilot)
 CLOSING = {"line: outside-window": "is no longer in the backport window", "line: eol": "is past its end of life", "line: excluded": "is excluded by the repo policy"}
 
 # no hooks, no fsmonitor, every received object checked, no transport unless a call allows one; ``gitrepo.CONFIG`` (of ``run``) stays as is
@@ -49,17 +46,17 @@ def environment() -> dict[str, str]:
 
 
 class PublishGit(Git):
-    """The scratch clone of ``publish``: plumbing only, no checkout. ``token`` (the read token) goes as an HTTP header into the one call that
-    passes ``auth=True``; ``allow`` names the one transport (``file`` or ``https``) a call may use."""
+    """The scratch clone of ``publish``: plumbing only, no checkout. ``credential`` (``Forge.remote``: the environment of a call that sends the read
+    credential as an HTTP header) goes into the one call that passes ``auth=True``; ``allow`` names the one transport (``file`` or ``https``) a call may use."""
 
-    def __init__(self, path: Path | str, token: str | None = None) -> None:
+    def __init__(self, path: Path | str, credential: Mapping[str, str] | None = None) -> None:
         super().__init__(path)
-        self.token = token
+        self.credential = credential
 
     def raw(self, *args: str, input: bytes | None = None, check: bool = True, allow: str | None = None, auth: bool = False,
             cwd: Path | None = None) -> subprocess.CompletedProcess:
         config = [*CONFIG, *(["-c", f"protocol.{allow}.allow=always"] if allow else [])]
-        env = {**environment(), **(gitrepo.auth(self.token) if auth else {})}
+        env = {**environment(), **((self.credential or {}) if auth else {})}
         done = subprocess.run(["git", *config, *args], cwd=cwd or self.path, env=env, input=input, capture_output=True, check=False)
         if check and done.returncode:
             raise RuntimeError(f"git {' '.join(args)}: {done.stderr.decode('utf-8', 'replace')[-500:]}")
@@ -79,9 +76,9 @@ class PublishGit(Git):
                 raise InfraError(f"{sha} is not in origin")
 
     @classmethod
-    def clone(cls, url: str, path: Path | str, token: str | None = None) -> PublishGit:
-        """A clone without checkout over ``https`` (with the read token) or of a local path (the test seam)."""
-        g = cls(path, token)
+    def clone(cls, url: str, path: Path | str, credential: Mapping[str, str] | None = None) -> PublishGit:
+        """A clone without checkout over ``https`` (with the read credential) or of a local path (the test seam)."""
+        g = cls(path, credential)
         done = g.raw("clone", "-q", "--no-checkout", str(url), str(path), check=False, allow="https" if str(url).startswith("https://") else "file",
                      auth=True, cwd=Path(path).parent)
         if done.returncode:
@@ -92,14 +89,12 @@ class PublishGit(Git):
 
 @dataclass
 class Publish:
-    """One publish of the lane ``lane`` of the line ``line``. ``read`` (the workflow token) makes every read, ``write`` (the App token) every write; ``registry``
+    """One publish of the lane ``lane`` of the line ``line``. ``read`` (the read credential) makes every read, ``write`` (the write credential) every write; ``registry``
     (anonymous) gives the release times and poms of the hold re-check. ``writes``, ``branch`` and ``pr`` collect what was written, so that
     ``publish.json`` lists it on every exit."""
-    read: GitHub
-    write: GitHub
-    repo: str
+    read: Forge
+    write: ForgeWriter
     artifact: Path
-    app: Identity
     output: Path
     line: str
     lane: str
@@ -107,7 +102,7 @@ class Publish:
     sleep: Callable[[float], None] = time.sleep
     dev_branch: str = "development"
     dry_run: bool = False
-    can_write: bool = True  # False: no App token (the action mints none when the document says dry run); a write is then an infra error
+    can_write: bool = True  # False: no write credential (the action mints none when the document says dry run); a write is then an infra error
     policy: Path | None = None  # a local policy file instead of the one at the dev branch tip
     registry: Any = field(default_factory=Registry)
     min_age_days: int = 3
@@ -118,9 +113,8 @@ class Publish:
     pr: dict = field(default_factory=dict)
     codes: list[str] = field(default_factory=list)  # codes set on the way that are no failure (``pr: sibling-refresh-failed``)
 
-
-class Conflict(Exception):
-    """The branch or the PR is not in the state the plan was made on (normative 10.2): ``line: write-conflict``, nothing (more) written."""
+    def __post_init__(self) -> None:
+        self.write = Guarded(self.write, self.read.limits().protected_paths, self.line, self.lane)  # the trust invariants, whatever the adapter
 
 
 def exit_code(out: Mapping) -> int:
@@ -183,32 +177,27 @@ def load(p: Publish) -> dict:
 
 def identity(p: Publish, doc: Mapping) -> None:
     """Check 1 (identity): the document is of this repo, line and lane, its branch is the lane's backport branch, its dev sha is a sha."""
-    if doc["repo"] != p.repo or doc["line"] != p.line or doc["lane"] != p.lane or doc["branch"]["name"] != state.BRANCH.format(lane=p.lane, line=p.line):
-        raise Refusal("identity-of-line", f"document of {doc['repo']} {doc['line']} {doc['lane']} {doc['branch']['name']}, publish of {p.repo} {p.line} {p.lane}")
+    if doc["repo"] != p.read.repo or doc["line"] != p.line or doc["lane"] != p.lane or doc["branch"]["name"] != state.BRANCH.format(lane=p.lane, line=p.line):
+        raise Refusal("identity-of-line", f"document of {doc['repo']} {doc['line']} {doc['lane']} {doc['branch']['name']}, publish of {p.read.repo} {p.line} {p.lane}")
     if not re.fullmatch(r"[0-9a-f]{40}", doc["dev"]["sha"]):
         raise Refusal("dev-anchor", f"dev sha {doc['dev']['sha'][:60]!r} is not a commit sha")
 
 
 def dev_tip(p: Publish) -> str:
     """The sha of the dev branch now: the policy is read there and the document's dev sha must be at or behind it."""
-    if not (tip := ref(p, p.dev_branch)):
+    if not (tip := p.read.branch_sha(p.dev_branch)):
         raise InfraError(f"no branch {p.dev_branch}")
     return tip
 
 
 def read_policy(p: Publish, tip: str) -> policy.Policy:
-    """Check 2: the policy of the repo at the dev branch tip ``tip`` (contents API, read client; ``--policy`` overrides), valid: a kill switch
+    """Check 2: the policy of the repo at the dev branch tip ``tip`` (the read credential; ``--policy`` overrides), valid: a kill switch
     or an exclusion committed after the run's dev sha holds."""
     try:
         if p.policy:
             return policy.parse(p.policy.read_text("utf-8"))
-        try:
-            text = base64.b64decode(p.read.get(f"repos/{p.repo}/contents/{policy.PATH}?ref={tip}")["content"]).decode()
-        except GitHubError as error:
-            if error.status != 404:
-                raise
-            text = ""  # no policy file: not opted in
-        return policy.parse(text)
+        data = p.read.read_file(tip, p.read.limits().policy_path)
+        return policy.parse("" if data is None else data.decode())  # no policy file: not opted in
     except (policy.PolicyError, OSError, ValueError) as error:
         raise InfraError(f"policy: {error}") from error
 
@@ -237,11 +226,8 @@ def artifact_files(p: Publish, ops: list[str]) -> None:
 
 
 def scrub(p: Publish, text: str | None) -> str | None:
-    """``text`` without the tokens of the two clients (as given and as the git header carries them)."""
-    for client in (p.read, p.write):
-        if token := getattr(client, "headers", {}).get("Authorization", "").partition(" ")[2]:
-            text = text and text.replace(token, "***").replace(base64.b64encode(f"x-access-token:{token}".encode()).decode(), "***")
-    return text
+    """``text`` without the credentials of the two forge sides."""
+    return p.write.redact(p.read.redact(text))
 
 
 def finish(p: Publish, doc: Mapping | None, codes=(), *, refusal: Refusal | None = None, error: str | None = None, note: str | None = None,
@@ -250,7 +236,7 @@ def finish(p: Publish, doc: Mapping | None, codes=(), *, refusal: Refusal | None
     written last, on every exit."""
     d = doc or {}
     b = d.get("branch") or {}
-    out = {"schema": SCHEMA, "repo": p.repo, "line": d.get("line"), "lane": p.lane, "codes": list(dict.fromkeys([*d.get("codes", []), *codes, *p.codes])),
+    out = {"schema": SCHEMA, "repo": p.read.repo, "line": d.get("line"), "lane": p.lane, "codes": list(dict.fromkeys([*d.get("codes", []), *codes, *p.codes])),
            "branch": {"name": b.get("name"), "action": "noop", "prev_sha": b.get("prev_sha"), "head_sha": b.get("head_sha"), **p.branch},
            "pr": {"number": (d.get("pr") or {}).get("number"), "url": (d.get("pr") or {}).get("url"), "action": "none", **p.pr},
            "writes": list(p.writes if writes is None else writes), "refusal": refusal and {"rule": refusal.rule, "detail": scrub(p, refusal.detail[:500])},
@@ -281,7 +267,7 @@ def run(p: Publish) -> dict:
         return finish(p, doc, ["line: verify-failed"], refusal=refusal)
     except Conflict as conflict:
         return finish(p, doc, ["line: write-conflict"], note=str(conflict))
-    except (InfraError, GitHubError) as error:
+    except (InfraError, ForgeError) as error:
         return finish(p, doc, ["failed"], error=str(error))
     except Exception as error:  # a defect publish did not foresee (a hostile version, a malformed reply): failed, never a crash
         return finish(p, doc, ["failed"], error=f"{type(error).__name__}: {error}")
@@ -295,28 +281,27 @@ def proceed(p: Publish, doc: Mapping, pol: policy.Policy, ops: list[str], tip: s
         return finish(p, doc, ["dry-run"], writes=doc["planned_writes"])
     if not ops:
         return finish(p, doc)
-    if not p.can_write:  # the document said dry run, the policy at the tip does not: no write with any other token
+    if not p.can_write:  # the document said dry run, the policy at the tip does not: no write with any other credential
         raise InfraError("no App token: the document is a dry run, the policy at the dev tip is not")
     line = doc["line"]
-    if BRANCH_OPS & set(ops) and p.read.get(f"repos/{p.repo}/git/ref/heads/release-{line}")["object"]["sha"] != doc["base"]["sha"]:
-        return finish(p, doc, ["line: base-moved"])
+    if BRANCH_OPS & set(ops):
+        if p.read.branch_tip(f"release-{line}") != doc["base"]["sha"]:
+            return finish(p, doc, ["line: base-moved"])
     anchor(p, doc, tip)
     if ops == ["close-pr"]:
         return close_pr(p, doc, pol)
-    repo_id = p.read.graphql("query($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}",
-                             dict(zip(("owner", "name"), p.repo.split("/"))))["repository"]["id"] if BRANCH_OPS & set(ops) else None
-    return publish_bundle(p, doc, pol, ops, repo_id)
+    if BRANCH_OPS & set(ops):
+        p.write.prepare()  # what a branch write needs besides the credential, read before the checks of the plan
+    return publish_bundle(p, doc, pol, ops)
 
 
 def anchor(p: Publish, doc: Mapping, tip: str) -> None:
-    """The dev sha is on the dev branch: ``compare/<dev sha>...<tip>`` is ``identical`` or ``ahead`` (the branch tip is at or past it)."""
+    """The dev sha is on the dev branch: the tip is ``identical`` to it or ``ahead`` (the branch tip is at or past it)."""
     try:
-        status = p.read.get(f"repos/{p.repo}/compare/{doc['dev']['sha']}...{tip}?per_page=1")["status"]
-    except GitHubError as error:
-        if error.status not in (404, 422):
-            raise
-        status = f"unknown to GitHub ({error.status})"
-    if status not in ("identical", "ahead"):
+        status = p.read.relation(doc["dev"]["sha"], tip)
+    except NotFound as error:
+        status = str(error)
+    if status not in (IDENTICAL, AHEAD):
         raise Refusal("dev-anchor", f"{doc['dev']['sha']} is {status} against {p.dev_branch}")
 
 
@@ -326,22 +311,23 @@ def pause(p: Publish) -> None:
     p.wrote = True
 
 
-def mutate(p: Publish, method: str, path: str, payload: Any) -> Any:
-    """A write call: the App client, a pause after the first."""
-    pause(p)
-    return p.write.request(method, path, payload)
+def paced(p: Publish) -> Callable[[], None]:
+    """The pause the verbs of the writer call before each mutating call."""
+    return lambda: pause(p)
 
 
-def ours(p: Publish, raw: Mapping, line: str, lane: str | None = None) -> bool:
-    """``raw`` (``GET pulls/{n}``) is the backport PR of ``lane`` (default: this one) of ``line``: from ``sca-backport/<lane>/release-X.Y`` of this repo into
+def ours(p: Publish, pr: Pr, line: str, lane: str | None = None) -> bool:
+    """``pr`` (``Forge.get_pr``) is the backport PR of ``lane`` (default: this one) of ``line``: from ``sca-backport/<lane>/release-X.Y`` of this repo into
     ``release-X.Y``."""
-    return raw["head"]["ref"] == state.BRANCH.format(lane=lane or p.lane, line=line) and raw["base"]["ref"] == f"release-{line}" and (raw["head"].get("repo") or {}).get("full_name") == p.repo
+    if ok := pr.head == state.BRANCH.format(lane=lane or p.lane, line=line) and pr.base == f"release-{line}" and pr.same_repo:
+        p.write.admit(pr)  # the guard lets the writes of a PR number through only for a PR that passed here (or that it saw created)
+    return ok
 
 
 def window_exit(p: Publish, pol: policy.Policy, line: str) -> str | None:
     """The line code of a window exit as ``evaluate`` derives it now (the window of the repo's branches and tags, then the policy at the dev
     tip), or None for a line in the window."""
-    return "line: outside-window" if line not in evaluate.survey(p.read, p.repo)[2] else pol.line_code(line, p.now.date())
+    return "line: outside-window" if line not in evaluate.survey(p.read)[2] else pol.line_code(line, p.now.date())
 
 
 def close_pr(p: Publish, doc: Mapping, pol: policy.Policy) -> dict:
@@ -349,23 +335,23 @@ def close_pr(p: Publish, doc: Mapping, pol: policy.Policy) -> dict:
     of the line (``state.newest_pr``), open, on ``sca-backport/release-X.Y`` into ``release-X.Y``, with the plan's number; the branch stays.
     The line code must be the one the repo state gives now (``window-exit`` refusal otherwise)."""
     (op,), line = doc["planned_writes"], doc["line"]
-    pr = state.newest_pr(p.read, p.repo, line, p.lane)
+    pr = state.newest_pr(p.read, line, p.lane)
     if pr is None or pr.number != op["number"]:
         bad(f"the newest PR of {line} is {pr and pr.number}, the plan closes {op['number']}")
     p.pr = {"number": pr.number, "url": pr.url or None}
     if pr.state != "open":
         return finish(p, doc)
-    if not ours(p, p.read.get(f"repos/{p.repo}/pulls/{pr.number}"), line):
+    if not ours(p, p.read.get_pr(pr.number), line):
         bad(f"PR {pr.number} is not the backport PR of {line}")
     if not (code := next((c for c in doc["codes"] if c in CLOSING), None)):
         bad("no line code names why the PR closes")
     if (now := window_exit(p, pol, line)) != code:
         raise Refusal("window-exit", f"the document closes PR {pr.number} for {code}, the repo state now gives {now or 'a line in the window'}")
-    base, text = f"repos/{p.repo}", f"Closed by the security backport: {code}. Release line {line} {CLOSING[code]}; the branch {doc['branch']['name']} is kept."
-    if not any(c.get("body") == text and (c.get("user") or {}).get("login") == f"{p.app.slug}[bot]" for c in p.read.pages(f"{base}/issues/{pr.number}/comments")):
-        mutate(p, "POST", f"{base}/issues/{pr.number}/comments", {"body": text})  # once: a rerun after a failed close finds it
+    text = f"Closed by the security backport: {code}. Release line {line} {CLOSING[code]}; the branch {doc['branch']['name']} is kept."
+    if text not in p.read.own_comments(pr.number):
+        p.write.comment(pr.number, text, paced(p))  # once: a rerun after a failed close finds it
         p.writes.append({"op": "comment", "number": pr.number, "code": code})
-    mutate(p, "PATCH", f"{base}/pulls/{pr.number}", {"state": "closed"})
+    p.write.update_pr(pr.number, paced(p), close=True)
     p.writes.append({"op": "close-pr", "number": pr.number})
     p.pr["action"] = "closed"
     relink_sibling(p, None)
@@ -382,51 +368,52 @@ def check_bundle(p: Publish, doc: Mapping, pol: policy.Policy, tmp: Path) -> tup
     base, dev = doc["base"]["sha"], doc["dev"]["sha"]
     g.have(base, dev)
     tip = bundle.unpack(g, p.artifact / job.BUNDLE, base, dev_sha=dev)
-    return g, verify.verify(g, doc, verify.read(g, base, tip), dev_sha=dev, policy=pol, age=hygiene.Age(p.registry, p.min_age_days, p.now), app=p.app)
+    return g, verify.verify(g, doc, verify.read(g, base, tip), dev_sha=dev, policy=pol, age=hygiene.Age(p.registry, p.min_age_days, p.now),
+                         protected=p.read.limits().protected_paths, app=p.read.identity())
 
 
-def publish_bundle(p: Publish, doc: Mapping, pol: policy.Policy, ops: list[str], repo_id: str | None) -> dict:
+def publish_bundle(p: Publish, doc: Mapping, pol: policy.Policy, ops: list[str]) -> dict:
     """Steps 4 to 7: verify the bundle (when there is one), read the PR and re-render its body, decide and write the branch, write the PR. Every
     read and check comes before the first write. An open PR labelled ``state.HOLD`` gets no branch write, whatever the plan says (10.3)."""
     codes = []
     with tempfile.TemporaryDirectory(prefix="sca-publish-", ignore_cleanup_errors=True) as tmp:
         g, verified = check_bundle(p, doc, pol, Path(tmp))
-        raw = target(p, doc, ops)
-        body = rendered(p, doc, raw) if PR_OPS & set(ops) else None
+        pr = target(p, doc, ops)
+        body = rendered(p, doc, pr) if PR_OPS & set(ops) else None
         if doc["pr"]["label"] not in (None, job.label("critical"), job.label("routine")):
             bad(f"not a priority label: {doc['pr']['label']!r}")
-        newest = state.newest_pr(p.read, p.repo, doc["line"], p.lane) if BRANCH_OPS & set(ops) else None
-        held = bool(raw and state.HOLD in {x["name"] for x in raw.get("labels", [])}) or bool(newest and newest.state == "open" and state.HOLD in newest.labels)
+        newest = state.newest_pr(p.read, doc["line"], p.lane) if BRANCH_OPS & set(ops) else None
+        held = bool(pr and state.HOLD in pr.labels) or bool(newest and newest.state == "open" and state.HOLD in newest.labels)
         if held:
             codes.append("line: held")
         elif BRANCH_OPS & set(ops):
-            write_branch(p, g, doc, verified, repo_id)
+            write_branch(p, g, doc, verified)
         else:
             p.branch = {"action": doc["branch"]["action"]}
         if body is not None:
-            write_pr(p, doc, body, raw, held)
+            write_pr(p, doc, body, pr, held)
             if p.pr.get("action") == "created":
                 relink_sibling(p, p.pr["number"])
     return finish(p, doc, codes)
 
 
-def target(p: Publish, doc: Mapping, ops: list[str]) -> dict | None:
-    """The open backport PR of the line (``GET pulls/{n}``), or None when a new one is due. An update needs the planned PR open; a create
+def target(p: Publish, doc: Mapping, ops: list[str]) -> Pr | None:
+    """The open backport PR of the line (``Forge.get_pr``), or None when a new one is due. An update needs the planned PR open; a create
     finds an open one when it was already made (a rerun, a parallel instance) and updates that one instead (4.2)."""
     if not PR_OPS & set(ops):
         return None
     line, planned = doc["line"], next(w.get("number") for w in doc["planned_writes"] if w["op"] in PR_OPS)
-    pr = state.newest_pr(p.read, p.repo, line, p.lane)
+    pr = state.newest_pr(p.read, line, p.lane)
     if pr is None or pr.state != "open":
         if "update-pr" in ops:
-            raise Conflict(f"the planned PR {planned} is not open any more")
+            raise Conflict("state", f"the planned PR {planned} is not open any more")
         return None
     if "update-pr" in ops and pr.number != planned:
-        raise Conflict(f"the open PR of {line} is {pr.number}, the plan updates {planned}")
-    raw = p.read.get(f"repos/{p.repo}/pulls/{pr.number}")
-    if not ours(p, raw, line):
+        raise Conflict("state", f"the open PR of {line} is {pr.number}, the plan updates {planned}")
+    pr = p.read.get_pr(pr.number)
+    if not ours(p, pr, line):
         bad(f"PR {pr.number} is not the backport PR of {line}")
-    return raw
+    return pr
 
 
 def kept(doc: Mapping) -> Sequence[str] | None:
@@ -435,33 +422,33 @@ def kept(doc: Mapping) -> Sequence[str] | None:
     return render.KEEP if doc["branch"]["action"] == "blocked" or "line: held" in doc["codes"] else None
 
 
-def rendered(p: Publish, doc: Mapping, raw: Mapping | None) -> str:
+def rendered(p: Publish, doc: Mapping, pr: Pr | None) -> str:
     """Step 5: the body ``publish`` writes is its own render of the document; it must equal ``pr-body.md``, stay under the limit and carry the
     marker the document implies."""
-    fields, keep = kept(doc), None
+    fields, keep, cap = kept(doc), None, p.read.limits().body_cap
     if fields is None:
-        text = render.body(doc)
-    elif raw is None:
+        text = render.body(doc, p.read)
+    elif pr is None:
         bad("a body that keeps the PR's marker, without an open PR")
     else:
-        keep = state.parse_marker(raw.get("body"))
-        text = render.patch(raw.get("body") or "", doc, keep, fields)
+        keep = pr.marker
+        text = render.patch(pr.body or "", doc, keep, p.read, fields)
     path = p.artifact / job.BODY
-    neutral = lambda body: render.relink(body, p.repo, None)  # noqa: E731  the link to the other lane's PR is read from GitHub below, not from the artifact
-    if path.stat().st_size > 4 * render.LIMIT or neutral(path.read_text("utf-8")) != neutral(text):
+    neutral = lambda body: render.relink(body, p.read, None)  # noqa: E731  the link to the other lane's PR is read from the forge below, not from the artifact
+    if path.stat().st_size > 4 * cap or neutral(path.read_text("utf-8")) != neutral(text):
         bad(f"{job.BODY} is not the body the document renders to")
-    text = render.relink(text, p.repo, sibling(p))
+    text = render.relink(text, p.read, sibling(p))
     implied = {"hash": doc["need"]["hash"], "base_sha": doc["base"]["sha"]}
     implied |= {k: getattr(keep, k) for k in (fields or ()) if keep and k in implied}
     marker = state.parse_marker(text)
-    if len(text) >= render.LIMIT or marker is None or {k: getattr(marker, k) for k in implied} != implied:
+    if len(text) >= cap or marker is None or {k: getattr(marker, k) for k in implied} != implied:
         bad("the body is over the limit or its marker is not the document's")
     return text
 
 
 def sibling(p: Publish) -> int | None:
     """The number of the other lane's open PR of the line (10.3)."""
-    pr = state.newest_pr(p.read, p.repo, p.line, next(x for x in policy.LANES if x != p.lane))
+    pr = state.newest_pr(p.read, p.line, next(x for x in policy.LANES if x != p.lane))
     return pr.number if pr and pr.state == "open" else None
 
 
@@ -469,7 +456,7 @@ def relink_sibling(p: Publish, number: int | None) -> None:
     """The link of the other PR is best effort: this lane's own write is done, a failure of the other PR's refresh is a code, not a failure (10.3)."""
     try:
         refresh_sibling(p, number)
-    except (GitHubError, InfraError):
+    except (ForgeError, InfraError):
         p.codes.append("pr: sibling-refresh-failed")
 
 
@@ -477,64 +464,46 @@ def refresh_sibling(p: Publish, number: int | None) -> None:
     """After this lane's PR was created (``number``) or closed (None) the other lane's open PR links to it: its body only, the marker, the branch and
     the labels as they were (10.3)."""
     other = next(x for x in policy.LANES if x != p.lane)
-    pr = state.newest_pr(p.read, p.repo, p.line, other)
+    pr = state.newest_pr(p.read, p.line, other)
     if pr is None or pr.state != "open":
         return
-    if not ours(p, raw := p.read.get(f"repos/{p.repo}/pulls/{pr.number}"), p.line, other):
+    if not ours(p, pr := p.read.get_pr(pr.number), p.line, other):
         bad(f"PR {pr.number} is not the backport PR of {p.line} {other}")
-    if (text := render.relink(raw.get("body") or "", p.repo, number)) != raw.get("body"):
-        mutate(p, "PATCH", f"repos/{p.repo}/pulls/{pr.number}", {"body": text})
+    if (text := render.relink(pr.body or "", p.read, number)) != pr.body:
+        p.write.update_pr(pr.number, paced(p), body=text)
         p.writes.append({"op": "update-pr", "number": pr.number, "sibling": number})
-
-
-def ref(p: Publish, name: str) -> str | None:
-    try:
-        return p.read.get(f"repos/{p.repo}/git/ref/heads/{name}")["object"]["sha"]
-    except GitHubError as error:
-        if error.status != 404:
-            raise
-        return None
 
 
 def above(p: Publish, base: str, cur: str) -> tuple[str, list[str] | None]:
     """``(tree of cur, messages of base..cur oldest first)``; the messages are None unless the branch runs linear from ``base`` to ``cur``."""
-    tree = p.read.get(f"repos/{p.repo}/git/commits/{cur}")["tree"]["sha"]
+    tree = p.read.commit_tree(cur)
     if cur == base:
         return tree, []
-    listed = list(p.read.pages(f"repos/{p.repo}/compare/{base}...{cur}?per_page=100", "commits"))
-    chain = [base, *(c["sha"] for c in listed)]
-    linear = bool(listed) and chain[-1] == cur and all([x["sha"] for x in c["parents"]] == [prev] for prev, c in zip(chain, listed))
-    return tree, [c["commit"]["message"] for c in listed] if linear else None
+    listed = p.read.commits_above(base, cur)
+    chain = [base, *(c.sha for c in listed)]
+    linear = bool(listed) and chain[-1] == cur and all(c.parents == (prev,) for prev, c in zip(chain, listed))
+    return tree, [c.message for c in listed] if linear else None
 
 
 def rerun(p: Publish, doc: Mapping, verified: Verified, cur: str) -> bool:
     """The rerun rule (4.2): the branch already holds the verified stack: its tip tree is the verified tip tree and the stack ids of
-    ``release-X.Y..tip`` are ``doc.stack``. Content only: shas are never compared (a signed API commit gets a new sha each time)."""
+    ``release-X.Y..tip`` are ``doc.stack``. Content only: shas are never compared (a signed commit gets a new sha each time)."""
     tree, messages = above(p, verified.base, cur)
     return messages is not None and tree == verified.commits[-1].tree and reconcile.stack_of(messages) == list(doc["stack"])
 
 
-def stale_lease(error: GitHubError) -> bool:
-    """The one place that knows the answer of ``updateRefs`` to a stale ``beforeOid`` (O3); any other error is a failure."""
-    return error.status == 200 and any(isinstance(e, dict) and STALE.fullmatch(str(e.get("message", ""))) for e in error.errors)
-
-
-def ref_exists(error: GitHubError) -> bool:
-    return error.status == 422 and "Reference already exists" in str(error)
-
-
-def write_branch(p: Publish, g: Git, doc: Mapping, verified: Verified, repo_id: str | None) -> None:
-    """Step 6: the branch decision on the current ref ``cur`` (the rerun rule first), then the objects and the one ref call. ``created``: no
-    ref yet, ``POST git/refs``; ``updated``: the branch commits are the bundle's first ``k`` (stack ids per commit) and ``tree(cur)`` is the
-    tree of bundle commit ``k``: the rest is appended on ``cur`` (fast-forward); ``rebuilt``: all commits on Base, ``force``. Both under the
-    lease ``beforeOid`` = ``cur``. A lost race re-reads the ref: the rerun rule, else ``Conflict``. Sets ``p.branch``, records the ref write."""
+def write_branch(p: Publish, g: Git, doc: Mapping, verified: Verified) -> None:
+    """Step 6: the branch decision on the current ref ``cur`` (the rerun rule first), then ``ForgeWriter.write_branch``. ``created``: no ref yet;
+    ``updated``: the branch commits are the bundle's first ``k`` (stack ids per commit) and ``tree(cur)`` is the tree of bundle commit ``k``: the
+    rest is appended on ``cur`` (fast-forward); ``rebuilt``: all commits on Base, forced. Both under the lease ``cur``. A lost race re-reads the
+    ref: the rerun rule, else ``Conflict``. Sets ``p.branch``, records the ref write."""
     name, prev, planned = doc["branch"]["name"], doc["branch"]["prev_sha"], doc["branch"]["action"]
-    cur, commits = ref(p, name), verified.commits
+    cur, commits = p.read.branch_sha(name), verified.commits
     if cur and rerun(p, doc, verified, cur):
         p.branch = {"action": "noop", "prev_sha": cur, "head_sha": cur}
         return
     if cur is None and (planned != "created" or prev is not None) or cur is not None and (planned == "created" or cur != prev):
-        raise Conflict(f"the branch is at {cur}, the plan ({planned}) was made on {prev}")
+        raise Conflict("state", f"the branch is at {cur}, the plan ({planned}) was made on {prev}")
     start, parent = 0, verified.base
     if cur:
         tree, messages = above(p, verified.base, cur)
@@ -543,83 +512,51 @@ def write_branch(p: Publish, g: Git, doc: Mapping, verified: Verified, repo_id: 
         if 0 <= k < len(commits) and [state.stack_ids(m) for m in messages] == ids[:k] and tree == (commits[k - 1].tree if k else g("rev-parse", f"{verified.base}^{{tree}}")):
             start, parent = k, cur
     action = "created" if cur is None else "updated" if parent == cur else "rebuilt"
-    tip = write_commits(p, g, commits[start:], parent, commits[start - 1].tree if start else g("rev-parse", f"{verified.base}^{{tree}}"))
     try:
-        if cur is None:
-            mutate(p, "POST", f"repos/{p.repo}/git/refs", {"ref": f"refs/heads/{name}", "sha": tip})
-        else:
-            pause(p)
-            p.write.graphql(UPDATE_REFS, {"input": {"repositoryId": repo_id, "refUpdates": [
-                {"name": f"refs/heads/{name}", "beforeOid": cur, "afterOid": tip, "force": action == "rebuilt"}]}})
-    except GitHubError as error:
-        if not (ref_exists(error) if cur is None else stale_lease(error)):
-            raise
-        now = ref(p, name)
+        tip = p.write.write_branch(name, cur, parent, g, commits[start:], paced(p))
+    except Conflict as error:
+        now = p.read.branch_sha(name)
         if now and rerun(p, doc, verified, now):
             p.branch = {"action": "noop", "prev_sha": now, "head_sha": now}
             return
-        raise Conflict(f"the branch moved to {now} during the write") from error
+        raise Conflict("state", f"the branch moved to {now} during the write") from error
     p.writes.append({"op": "create-branch" if cur is None else "update-branch", "mode": action, "commits": len(commits) - start, "prev_sha": cur, "head_sha": tip})
     p.branch = {"action": action, "prev_sha": cur, "head_sha": tip}
 
 
-def write_commits(p: Publish, g: Git, commits: Sequence[verify.Commit], parent: str, tree: str) -> str:
-    """The verified commits recreated through the API on ``parent`` (whose tree is ``tree``): each blob an entry changes to that this run has
-    not uploaded yet, the tree on the parent's (a self-check against the bundle tree, ``InfraError`` before any ref write), the commit with
-    the App as author and committer and the bundle commit's dates and message. Returns the new tip."""
-    name, email = p.app.author[:-1].split(" <")
-    made: set[str] = set()
-    for c in commits:
-        for e in c.entries:
-            if e.new and e.new != e.old and e.new not in made:
-                data = g.raw("cat-file", "blob", e.new).stdout
-                if mutate(p, "POST", f"repos/{p.repo}/git/blobs", {"content": base64.b64encode(data).decode(), "encoding": "base64"})["sha"] != e.new:
-                    raise InfraError(f"self-check: the blob of {e.path} did not keep its id {e.new}")
-                made.add(e.new)
-        items = [{"path": e.path, "mode": e.mode, "type": "blob", "sha": e.new} for e in c.entries]
-        if (got := mutate(p, "POST", f"repos/{p.repo}/git/trees", {"base_tree": tree, "tree": items})["sha"]) != c.tree:
-            raise InfraError(f"self-check: the tree of {c.sha} came out as {got}, the bundle has {c.tree}")
-        parent = mutate(p, "POST", f"repos/{p.repo}/git/commits", {"message": c.message, "tree": c.tree, "parents": [parent],
-                        "author": {"name": name, "email": email, "date": c.author_date}, "committer": {"name": name, "email": email, "date": c.committer_date}})["sha"]
-        tree = c.tree
-    return parent
-
-
-def write_pr(p: Publish, doc: Mapping, body: str, raw: Mapping | None, held: bool = False) -> None:
+def write_pr(p: Publish, doc: Mapping, body: str, pr: Pr | None, held: bool = False) -> None:
     """Step 7: a new draft PR with the priority label, or the open one updated: its body when it differs, the priority label swapped (the
     other priority label removed); a branch that is not rewritten (``blocked``, held by the document or by the PR's label) gets its body
     only. Never ``hold``, ``draft`` or ``state``. Sets ``p.pr``, records each write."""
     line, label = doc["line"], doc["pr"]["label"]
-    if raw is None:
+    if pr is None:
         try:
-            made = mutate(p, "POST", f"repos/{p.repo}/pulls", {"title": TITLES[p.lane].format(line=line, dev=p.dev_branch), "head": doc["branch"]["name"],
-                                                               "base": f"release-{line}", "body": body, "draft": True})
-        except GitHubError as error:  # made meanwhile (4.2): update that one
-            if not (error.status == 422 and any("already exists" in str(e.get("message", "")) for e in error.errors if isinstance(e, dict))):
+            made = p.write.create_draft_pr(doc["branch"]["name"], f"release-{line}", TITLES[p.lane].format(line=line, dev=p.dev_branch), body, paced(p))
+        except Conflict as error:  # made meanwhile (4.2): update that one
+            if error.kind != "exists":
                 raise
-            raw = target(p, {**doc, "planned_writes": [{"op": "create-pr"}]}, ["create-pr"])
-            if raw is None:
+            pr = target(p, {**doc, "planned_writes": [{"op": "create-pr"}]}, ["create-pr"])
+            if pr is None:
                 raise InfraError("GitHub says the PR exists, none is open") from error
         else:
-            p.pr = {"number": made["number"], "url": made.get("html_url"), "action": "created"}
-            p.writes.append({"op": "create-pr", "number": made["number"], "labels": []})
+            p.pr = {"number": made.number, "url": made.url or None, "action": "created"}
+            p.writes.append({"op": "create-pr", "number": made.number, "labels": []})
             if label:
-                mutate(p, "POST", f"repos/{p.repo}/issues/{made['number']}/labels", {"labels": [label]})
+                p.write.set_label(made.number, label, True, paced(p))
                 p.writes[-1]["labels"] = [label]
             return
-    n, start = raw["number"], len(p.writes)
-    p.pr = {"number": n, "url": raw.get("html_url"), "action": "none"}  # a rerun finds it done
-    if raw.get("body") != body:
-        mutate(p, "PATCH", f"repos/{p.repo}/pulls/{n}", {"body": body})
+    n, start = pr.number, len(p.writes)
+    p.pr = {"number": n, "url": pr.url or None, "action": "none"}  # a rerun finds it done
+    if pr.body != body:
+        p.write.update_pr(n, paced(p), body=body)
         p.writes.append({"op": "update-pr", "number": n})
-    have = {x["name"] for x in raw.get("labels", [])}
     if label and not (held or doc["branch"]["action"] == "blocked" or "line: held" in doc["codes"]):
         other = job.label("routine" if label == job.label("critical") else "critical")
-        if label not in have:
-            mutate(p, "POST", f"repos/{p.repo}/issues/{n}/labels", {"labels": [label]})
+        if label not in pr.labels:
+            p.write.set_label(n, label, True, paced(p))
             p.writes.append({"op": "label", "number": n, "add": label})
-        if other in have:
-            mutate(p, "DELETE", f"repos/{p.repo}/issues/{n}/labels/{quote(other, safe='')}", None)
+        if other in pr.labels:
+            p.write.set_label(n, other, False, paced(p))
             p.writes.append({"op": "label", "number": n, "remove": other})
     if len(p.writes) > start:
         p.pr["action"] = "updated"
