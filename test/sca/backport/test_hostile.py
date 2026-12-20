@@ -144,7 +144,7 @@ class Line:
         return self.repo.commit(message, files, author=author)
 
     def run(self, registry=None, records=None):  # every change of lodash closes an id unless the records are given
-        return picks.run(Git(self.repo.path), "release", "main", Poms(registry or FakeRegistry(NOW)), list(records if records is not None else [Record("CVE-1", "lodash", "lang", "HIGH", False, True, "0")]), age=None)
+        return picks.run(Git(self.repo.path, (".github/",)), "release", "main", Poms(registry or FakeRegistry(NOW)), list(records if records is not None else [Record("CVE-1", "lodash", "lang", "HIGH", False, True, "0")]), age=None)
 
 
 def defined(stack) -> bool:

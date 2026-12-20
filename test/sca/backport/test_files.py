@@ -5,7 +5,7 @@ URL = "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.14-b
 
 
 def test_workflow_files_are_never_dependency_files():
-    assert is_dep("package.json") and not is_dep(".github/package.json") and is_dep("a/.github/pom.xml")
+    assert is_dep("package.json", (".ci/",)) and not is_dep(".ci/package.json", (".ci/",)) and is_dep(".github/package.json", (".ci/",)) and is_dep("a/.ci/pom.xml", (".ci/",))
     assert is_lock("x/Pipfile.lock") and not is_lock("Pipfile") and is_pm_config("web/.npmrc") and not is_pm_config("npmrc")
 
 

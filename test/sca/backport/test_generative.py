@@ -183,9 +183,9 @@ def lane_properties(w: World, doc: dict) -> None:
                 assert patch_id(g, f"{sha}^", sha) == patch_id(g, f"{origin}^1", origin), (sha, origin)
             else:  # the dependency part: dependency files of that commit only
                 assert set(names) <= set(o.git("diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", f"{origin}^1", origin).split()), (sha, origin)
-                assert all(files.is_dep(n) for n in names), names
+                assert all(files.is_dep(n, ()) for n in names), names
         elif "Backport-Bump: " in message:
-            assert all(files.is_dep(n) for n in names), names  # a bump stays in its manifest and lockfile
+            assert all(files.is_dep(n, ()) for n in names), names  # a bump stays in its manifest and lockfile
         else:
             assert all(posix_name(n) == "Dockerfile" or posix_name(n).startswith("Dockerfile") for n in names), names
             for line in o.git("diff-tree", "-p", "-U0", "--no-commit-id", "--no-renames", sha).splitlines():

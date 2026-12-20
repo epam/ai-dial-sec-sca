@@ -39,7 +39,7 @@ class Line:
         return self.repo.commit(message, files, author=author)
 
     def run(self, records=ANY, registry=None, **kw):
-        return picks.run(Git(self.repo.path), "release", "main", Poms(registry or FakeRegistry(NOW)), list(records), **kw)
+        return picks.run(Git(self.repo.path, (".github/",)), "release", "main", Poms(registry or FakeRegistry(NOW)), list(records), **kw)  # the protected paths of GitHub
 
 
 @pytest.fixture
@@ -407,7 +407,7 @@ def test_a_wrapper_change_without_a_checksum_is_held(git_repo):
 def test_a_failing_cherry_pick_is_an_error_and_leaves_the_tree_clean(line):
     blob = Git(line.repo.path)("rev-parse", "HEAD:package.json")
     with pytest.raises(RuntimeError, match="cherry-pick"):
-        picks.apply(Git(line.repo.path), picks.Pick(blob, "x", ["package.json"]), [], [])
+        picks.apply(Git(line.repo.path), picks.Pick(blob, "x", ["package.json"]), [], [], lambda f: f == "package.json")
     assert Git(line.repo.path)("status", "--porcelain") == ""
 
 

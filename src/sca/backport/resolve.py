@@ -62,7 +62,8 @@ def script_generator(env: Mapping[str, str] | None = None) -> Generator:
     def run(tree: Path, seconds: float) -> list[str]:
         limit = {"GRADLE_ATTEMPT_TIMEOUT": f"{max(1, min(ATTEMPT_TIMEOUT, int(seconds)))}s"}
         with tempfile.TemporaryDirectory(prefix="sca-gradle-graph-") as graph, tempfile.TemporaryDirectory(prefix="sca-gradle-out-") as out:
-            # its own session (POSIX): at the budget the whole process group dies, Gradle and its daemons with the script
+            # its own session (POSIX): at the budget the whole process group dies, Gradle and its daemons with the script. ``GITHUB_OUTPUT`` is the output file of
+            # ``generate_lockfiles.sh``, the script the daily scan's GitHub action shares; it is that script's own input contract, no host fact, and the file is a scratch one here
             proc = subprocess.Popen(["bash", str(GENERATOR)], cwd=tree, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
                                     env={**os.environ, **limit, **(env or {}), "PYTHON": sys.executable, "GRAPH_DIR": f"{graph}/graph", "GITHUB_OUTPUT": f"{out}/output"})
             try:

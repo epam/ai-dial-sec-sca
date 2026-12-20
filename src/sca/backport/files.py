@@ -37,9 +37,9 @@ def matches(path: str, patterns: tuple[str, ...]) -> bool:
     return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
 
 
-def is_dep(path: str) -> bool:
-    """A dependency file; the backport never changes ``.github/``."""
-    return not path.startswith(".github/") and matches(path, DEPENDENCY_FILES)
+def is_dep(path: str, protected: tuple[str, ...]) -> bool:
+    """A dependency file; the backport never changes a path under ``protected`` (the CI definitions of the host, ``Forge.limits``)."""
+    return not path.startswith(protected) and matches(path, DEPENDENCY_FILES)
 
 
 def is_lock(path: str) -> bool:
@@ -98,7 +98,7 @@ def wrapper_ok(before: str, after: str) -> bool:
     return bool(url and sha and urlparse(url).hostname == WRAPPER_HOST and url != old.get(WRAPPER_URL) and sha != old.get(WRAPPER_SHA))
 
 
-def restore_non_dependency(g: Git, prev: str, keep=is_dep) -> None:
+def restore_non_dependency(g: Git, prev: str, keep) -> None:
     """Return every changed path that ``keep`` (dependency files of the live ecosystems) does not name to its state at ``prev`` (index and tree)."""
     other = [p for p in g.lines("diff", "--cached", "--name-only", "--no-renames", prev) if not keep(p)]
     if not other:

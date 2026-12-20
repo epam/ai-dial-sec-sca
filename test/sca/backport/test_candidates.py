@@ -6,9 +6,9 @@ from sca.backport.files import is_dep, is_lock
 
 
 def test_dependency_and_lock_file_classes():
-    assert all(is_dep(p) for p in ["package.json", "a/b/requirements-dev.txt", "x/settings.gradle.kts", "gradle/wrapper/gradle-wrapper.properties",
+    assert all(is_dep(p, ()) for p in ["package.json", "a/b/requirements-dev.txt", "x/settings.gradle.kts", "gradle/wrapper/gradle-wrapper.properties",
                                    "svc/uv.lock", "a.lockfile", "pom.xml", "libs.versions.toml", "constraints.txt"])
-    assert not any(is_dep(p) for p in ["Dockerfile", ".trivyignore", ".github/workflows/a.yml", "src/a.js", "README.md"])
+    assert not any(is_dep(p, ()) for p in ["Dockerfile", ".trivyignore", ".github/workflows/a.yml", "src/a.js", "README.md"])
     assert is_lock("a/poetry.lock") and is_lock("gradle.lockfile") and not is_lock("requirements.txt") and not is_lock("package.json")
 
 

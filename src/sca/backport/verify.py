@@ -226,7 +226,7 @@ def check_paths(g: Git, commits: Sequence[Commit], protected: Sequence[str]) -> 
                 bad = "a control, format or undecodable character"
             elif e.path.lower().startswith(tuple(p.lower() for p in protected)) or any(p.lower() in ("", ".", "..", ".git") for p in e.path.split("/")):
                 bad = f"under {', '.join(protected)} or a reserved component"
-            elif not (image.dockerfiles([e.path]) == [e.path] if image_commit else files.is_dep(e.path)):
+            elif not (image.dockerfiles([e.path]) == [e.path] if image_commit else files.is_dep(e.path, tuple(protected))):
                 bad = "not a Dockerfile" if image_commit else "not a dependency file"
             elif name == "gradle-wrapper.properties" and not files.wrapper_ok(blob(g, e.old), blob(g, e.new)):
                 bad = "a wrapper change outside the 5.1 rule"
@@ -238,7 +238,7 @@ def live_of(g: Git, base: str):
     """The producer's ``live`` predicate (``picks.run``): a dependency file outside the ecosystems ``files.unsupported_lines`` names at Base."""
     tree = g.raw("ls-tree", "-r", "-z", "--name-only", base).stdout.decode("utf-8", "surrogateescape").split("\0")
     dead = files.unsupported_lines((p, g.show(base, p)) for p in tree if p and files.is_lock(p))
-    return lambda path: files.is_dep(path) and files.ecosystem(path) not in dead
+    return lambda path: files.is_dep(path, g.protected) and files.ecosystem(path) not in dead
 
 
 _GIT_OK: set[str] = set()  # the clone paths whose git is checked: once per process and clone
@@ -542,8 +542,8 @@ def check_holds(g: Git, commits: Sequence[Commit], dev_sha: str, policy: Policy,
             continue
         sha = state.stack_ids(c.message)[0][:40] if k == "pick" else c.sha
         paths = list(between(g, parse(sha, objects(g, [sha])[sha]).parents[0], sha)) if k == "pick" else [e.path for e in c.entries]
-        deps = [p for p in paths if (live(p) if k == "pick" else files.is_dep(p))]
-        judged = [p for p in paths if live(p) or not files.is_dep(p)] if k == "pick" else paths
+        deps = [p for p in paths if (live(p) if k == "pick" else files.is_dep(p, g.protected))]
+        judged = [p for p in paths if live(p) or not files.is_dep(p, g.protected)] if k == "pick" else paths
         if hold := hygiene.judge(g, sha, judged, majors.diff(g, sha, deps, poms, base), sources, age):
             raise Refusal(k, f"{c.sha}: the producer holds {sha} (hold: {hold.code} {list(hold.detail)})")
 

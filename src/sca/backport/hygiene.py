@@ -283,7 +283,7 @@ def too_young(introduces: set[tuple[str, str, str]], age: Age) -> Hold | None:
 
 def commit_packages(g: Git, sha: str, poms, any_host: bool = False) -> set[tuple[str, str]]:
     """The ``(normalized package, version)`` that a commit of the stack introduces (the lock diff and the changed declarations)."""
-    files = [p for p in g.lines("diff", "--name-only", "--no-renames", f"{sha}^1", sha) if is_dep(p)]
+    files = [p for p in g.lines("diff", "--name-only", "--no-renames", f"{sha}^1", sha) if is_dep(p, g.protected)]
     return {(norm(name), version) for _, name, version in introduced(g, sha, files, declared_diff(g, sha, files, poms), any_host)}
 
 
@@ -294,7 +294,7 @@ def judge(g: Git, sha: str, files: list[str], diff: Diff, sources: tuple[str, st
     parent = f"{sha}^1"
     if found := pm_config_changed(g, sha, files):
         return Hold("pm-config", tuple(found))
-    paths = [p for p in files if is_dep(p)]
+    paths = [p for p in files if is_dep(p, g.protected)]
     if bad := [p for p in paths if posixpath.basename(p) == "gradle-wrapper.properties" and not wrapper_ok(g.show(parent, p), g.show(sha, p))]:
         return Hold("wrapper", tuple(bad))
     if bad := [p for p in paths if unsupported_lock(p, g.show(sha, p))]:

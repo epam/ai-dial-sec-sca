@@ -12,7 +12,9 @@ from pathlib import Path
 
 from .candidates import named
 
-ENV = {**os.environ, "GIT_COMMITTER_NAME": "sca-backport", "GIT_COMMITTER_EMAIL": "sca-backport@users.noreply.github.com",
+NAME, EMAIL = "sca-backport", "sca-backport@users.noreply.github.com"
+AUTHOR = f"{NAME} <{EMAIL}>"  # the identity of the scratch commits (bumps, images): they live in the bundle only, ``publish`` re-derives every commit with ``Forge.identity()``
+ENV = {**os.environ, "GIT_COMMITTER_NAME": NAME, "GIT_COMMITTER_EMAIL": EMAIL,
        "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true"}
 # no background gc or maintenance in the throwaway clones: a detached ``gc --auto`` still writing the pack dir breaks the removal of the clone
 CONFIG = ["-c", "core.autocrlf=false", "-c", "core.quotepath=false", "-c", "commit.gpgsign=false", "-c", "core.safecrlf=false", "-c", "gc.auto=0",
@@ -24,8 +26,10 @@ class GitError(RuntimeError):
 
 
 class Git:
-    def __init__(self, path: Path | str) -> None:
-        self.path = Path(path)
+    """A scratch repo. ``protected``: the paths of the host's CI definitions (``Forge.limits``), which no dependency file of the backport is under."""
+
+    def __init__(self, path: Path | str, protected: tuple[str, ...] = ()) -> None:
+        self.path, self.protected = Path(path), tuple(protected)
 
     def raw(self, *args: str, input: bytes | None = None, check: bool = True, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         done = subprocess.run(["git", *CONFIG, *args], cwd=self.path, env={**ENV, **(env or {})}, input=input, capture_output=True, check=False)
@@ -61,22 +65,22 @@ def neutral_attributes(path: Path | str) -> None:
     (info / "attributes").write_bytes(b"* -text -eol -ident -filter -working-tree-encoding !merge\n")
 
 
-def clone(url: str, path: Path | str, auth: Mapping[str, str] | None = None) -> Git:
+def clone(url: str, path: Path | str, auth: Mapping[str, str] | None = None, protected: tuple[str, ...] = ()) -> Git:
     """A full clone without checkout (Base and Dev are fetched by the caller's refs), set up so that no attribute or ``core.autocrlf`` converts a file. ``auth`` (``Forge.remote``) is the environment of this one
     call that sends the credential as an HTTP header, never in the URL or the repo's config."""
     done = subprocess.run(["git", *CONFIG, "clone", "-q", "--no-checkout", str(url), str(path)], env={**ENV, **(auth or {})}, check=False, capture_output=True)
     if done.returncode:
         raise GitError(f"git clone failed: {done.stderr.decode('utf-8', 'replace')[-300:]}")
     neutral_attributes(path)
-    g = Git(path)
+    g = Git(path, protected)
     g("config", "core.autocrlf", "false")
     return g
 
 
-def partial(url: str, auth: Mapping[str, str] | None = None) -> Callable[..., Git]:
+def partial(url: str, auth: Mapping[str, str] | None = None, protected: tuple[str, ...] = ()) -> Callable[..., Git]:
     """A bare repo of ``url`` in a scratch directory (removed with it) that fetches the commits and trees (no blobs) of the shas
     it is given (kept as refs, so that a later fetch negotiates and sends only what is new) and returns the repo. ``auth`` goes into the environment of the fetch only, as in ``clone``."""
-    g = Git(tempfile.mkdtemp(prefix="sca-plan-"))
+    g = Git(tempfile.mkdtemp(prefix="sca-plan-"), protected)
     weakref.finalize(g, shutil.rmtree, g.path, ignore_errors=True)
     g("init", "-q", "--bare")
     g("remote", "add", "origin", url)

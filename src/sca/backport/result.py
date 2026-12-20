@@ -66,7 +66,7 @@ def lockfiles(stack: Stack | None, bumps: Bumps) -> list[dict]:
 
 
 def file_class(path: str) -> str:
-    return "lockfile" if is_lock(path) else "manifest" if is_dep(path) else "Dockerfile" if DOCKERFILE.fullmatch(path) else "other"
+    return "lockfile" if is_lock(path) else "manifest" if is_dep(path, ()) else "Dockerfile" if DOCKERFILE.fullmatch(path) else "other"
 
 
 def skipped_inputs(g: Git, stack: Stack | None, bumps: Bumps, base: str, dev: str) -> list[dict]:

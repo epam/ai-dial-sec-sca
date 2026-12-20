@@ -77,5 +77,5 @@ def golden_wire(request, monkeypatch):
 
     monkeypatch.setattr(FakeGitHub, "__init__", tracked)
     yield
-    if getattr(request.node, "passed", False):
-        golden.check(golden.DIR / f"{golden.name_of(request.node.name)}.log", golden.wire(made))
+    if getattr(request.node, "passed", False) and made:  # the golden wire log is the one of the GitHub world (the port world has no wire)
+        golden.check(golden.DIR / f"{golden.name_of(request.node.name.removesuffix('[github]'))}.log", golden.wire(made))

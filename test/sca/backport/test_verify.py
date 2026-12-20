@@ -631,7 +631,7 @@ def test_a_pick_of_a_dev_commit_the_producer_holds_is_refused(world, hold):
     changes, how = HOLDS[hold]
     dev = world.side(f"held-{str(hold).replace(' ', '-').strip('()')}", (lodash("4.17.15"), "Dev <dev@example.com>"), (changes, "Dev <dev@example.com>"))
     pick = {"message": produced(world, dev, how), "author": "Dev <dev@example.com>",
-            "changes": {p: ("100644", world.blob(t)) for p, t in changes.items() if files.is_dep(p)}}
+            "changes": {p: ("100644", world.blob(t)) for p, t in changes.items() if files.is_dep(p, ())}}
     doc = {**world.doc, "stack": [f"{dev}:{how}"], "lockfiles": []}
     if hold is None:
         assert world.verified(world.build([pick]), doc, dev=dev).commits

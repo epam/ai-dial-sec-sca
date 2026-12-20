@@ -1,4 +1,4 @@
-"""The policy of a repo, ``.github/sca-backport.toml``: parsing, validation, defaults,
+"""The policy of a repo (the file named by ``Forge.limits().policy_path``): parsing, validation, defaults,
 the hashed policy of a line and the narrowing of the window."""
 
 from __future__ import annotations
@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
-PATH = ".github/sca-backport.toml"
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DEFAULT_REGISTRIES = ("files.pythonhosted.org", "pypi.org", "registry.npmjs.org")  # sorted: the hashed form
 TOOLCHAIN = ("node", "python", "java")
@@ -101,11 +100,11 @@ def parse_line(line: str, table: Any) -> LinePolicy:
 
 
 def parse(text: str) -> Policy:
-    """The policy of a ``.github/sca-backport.toml`` text; ``PolicyError`` when invalid."""
+    """The policy of a policy file text; ``PolicyError`` when invalid."""
     try:
         table = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
-        raise PolicyError(f"{PATH}: not valid TOML: {error}") from error
+        raise PolicyError(f"policy: not valid TOML: {error}") from error
     unknown(table, ("enabled", "dry_run", "assist", "schedule", "allowed_registries", "base_registry", "lines"), "")
     schedule = typed(table, "schedule", str, "", "mon")
     if schedule not in WEEKDAYS:

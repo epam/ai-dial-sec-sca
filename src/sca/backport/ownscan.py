@@ -67,7 +67,7 @@ def export(g: Git, rev: str, dest: Path) -> None:
     paths = []
     for line in g.lines("ls-tree", "-r", "--full-tree", rev):
         info, _, path = line.partition("\t")
-        if info.split()[0] != "120000" and is_dep(path.strip('"')):
+        if info.split()[0] != "120000" and is_dep(path.strip('"'), g.protected):
             paths.append(path.strip('"'))
     for i in range(0, len(paths), CHUNK):
         data = g.raw("archive", "--format=tar", rev, "--", *(f":(literal){p}" for p in paths[i : i + CHUNK])).stdout
