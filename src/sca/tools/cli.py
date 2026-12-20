@@ -45,7 +45,7 @@ def fetch(url: str, target: Path) -> None:
     """Download ``url`` to ``target``, a few attempts."""
     for attempt in range(1, len(PAUSES) + 2):
         try:
-            with urllib.request.urlopen(url, timeout=60) as response, target.open("wb") as f:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "ai-dial-sec-sca"}), timeout=60) as response, target.open("wb") as f:
                 shutil.copyfileobj(response, f, CHUNK)
             return
         except (OSError, http.client.HTTPException) as error:

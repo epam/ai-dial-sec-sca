@@ -1,0 +1,95 @@
+# Security backport of a GitLab project: per release line of the policy (.gitlab/sca-backport.toml) up to two draft merge requests, built
+# by `sca backport`. Include it from the project and run it on the repo's pipeline schedule (or by hand), see "Security backport on GitLab" in README.md.
+#
+# Jobs: `sca-backport-evaluate` decides the lines and their toolchains (read token); `sca-backport` runs a child pipeline with `backport-X.Y`
+# (read token, the repo's build code runs here) and `publish-X.Y` (the only job in the protected environment `sca-backport-publish`, which holds the
+# write token; it runs no repo code) per line, and a `summary`. A failing line never stops the others. Every value below is written into the scripts
+# as a literal, so a pipeline variable of a manual run cannot replace the engine or the identity. `SCA_BACKPORT_LINE` (X.Y, comma list) narrows a
+# run to those lines and acts at once.
+spec:
+  inputs:
+    commit_identity:
+      type: string
+      description: "`Name <email>` of the commits the backport writes: one stable identity per GitLab installation, not tied to the token's user"
+    gitlab_bot:
+      type: string
+      description: Username of the user of the write token (project access token bot); its merge request notes are the backport's own
+    dev_branch:
+      type: string
+      default: development
+      description: The development branch
+    scan_ref:
+      type: string
+      default: sca-daily
+      description: Ref of the pipelines whose scan job gives the findings
+    scan_job:
+      type: string
+      default: sca-scan
+      description: Name of the scan job (the artifact report.json is the findings)
+    min_release_age_days:
+      type: number
+      default: 3
+      description: Minimum age of a released version for a bump
+    # The default is the engine of this release (bumped by the release commit, CONTRIBUTING.md). A wheel hash cannot be
+    # known before the release is built; pin the release wheel with --hash= here for the strongest supply-chain pin
+    engine:
+      type: string
+      default: "ai-dial-sec-sca @ git+https://github.com/epam/ai-dial-sec-sca@v0.13.0"
+      description: Requirement line of the engine for pip; with --hash= it is installed with hash checking
+    engine_ref:
+      type: string
+      default: v0.13.0
+      description: Ref of the engine shown in the documents
+    runner_tags:
+      type: array
+      default: [AWS, DockerExecutor]
+      description: Tags of an ephemeral executor runner (Docker or Kubernetes, one container per job); a shell executor is refused by the jobs
+    image:
+      type: string
+      default: python:3.12-slim@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704
+      description: Image of every job (Python 3.12, Debian); the toolchain of a line is installed by `sca toolchain install`, not taken from the image
+    stage:
+      type: string
+      default: .post
+---
+sca-backport-evaluate:
+  stage: $[[ inputs.stage ]]
+  tags: $[[ inputs.runner_tags ]]
+  image: $[[ inputs.image ]]
+  needs: []
+  variables:
+    GIT_STRATEGY: none
+    SCA_RUN_ENGINE_REF: $[[ inputs.engine_ref ]]
+  rules:
+    - if: $CI_PIPELINE_SOURCE =~ /^(schedule|web|api)$/ && $CI_COMMIT_REF_PROTECTED == "true"
+  script:
+    - set -eu
+    - '[ -f /.dockerenv ] || [ -f /run/.containerenv ] || [ -n "${KUBERNETES_SERVICE_HOST:-}" ] || { echo "refused: no container executor (a shell executor ignores image:); use a Docker or Kubernetes runner" >&2; exit 1; }'
+    - apt-get -o Acquire::Retries=3 update -qq && apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends git ca-certificates > /dev/null
+    - python -m venv /tmp/venv && printf '%s\n' '$[[ inputs.engine ]]' > /tmp/engine.txt
+    - 'case "$(cat /tmp/engine.txt)" in *--hash=*) pin=--require-hashes;; *) pin=;; esac; /tmp/venv/bin/pip install -q $pin --no-deps -r /tmp/engine.txt'
+    - export PATH=/tmp/venv/bin:$PATH TMPDIR=/tmp/sca-tmp && mkdir -p "$TMPDIR"
+    - sca backport evaluate --forge gitlab --repo "$CI_PROJECT_ID" --gitlab-api "$CI_API_V4_URL" --commit-identity '$[[ inputs.commit_identity ]]' --dev-branch '$[[ inputs.dev_branch ]]' --gitlab-scan-ref '$[[ inputs.scan_ref ]]' --gitlab-scan-job '$[[ inputs.scan_job ]]' ${SCA_BACKPORT_LINE:+--lines "$SCA_BACKPORT_LINE" --force} --output-dir evaluate-out
+    - sca gitlab pipeline --evaluate-dir evaluate-out --output child.yml --output-dir child-out --image '$[[ inputs.image ]]' --tags '$[[ inputs.runner_tags ]]' --engine '$[[ inputs.engine ]]' --engine-ref '$[[ inputs.engine_ref ]]' --commit-identity '$[[ inputs.commit_identity ]]' --gitlab-bot '$[[ inputs.gitlab_bot ]]' --dev-branch '$[[ inputs.dev_branch ]]' --scan-ref '$[[ inputs.scan_ref ]]' --scan-job '$[[ inputs.scan_job ]]' --min-release-age-days $[[ inputs.min_release_age_days ]] --lines "${SCA_BACKPORT_LINE:-}"
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - child.yml
+      - evaluate-out/
+
+# The trigger job holds the lock for the whole child pipeline (strategy: depend), one run per project at a time. The queue order is the
+# resource group's process mode, a project setting: set it to oldest_first (Settings, CI/CD, Resource group), see README.md
+sca-backport:
+  stage: $[[ inputs.stage ]]
+  needs: [sca-backport-evaluate]
+  resource_group: sca-backport-$CI_PROJECT_ID
+  variables:
+    PARENT_PIPELINE_ID: $CI_PIPELINE_ID
+  rules:
+    - if: $CI_PIPELINE_SOURCE =~ /^(schedule|web|api)$/ && $CI_COMMIT_REF_PROTECTED == "true"
+  trigger:
+    include:
+      - artifact: child.yml
+        job: sca-backport-evaluate
+    strategy: depend

@@ -135,9 +135,47 @@ include:
 
 Other inputs: `registry_user` and `registry_password` (default the CI variables `ARTIFACTORY_USER` and `ARTIFACTORY_PASS`; use a read-only credential; none is anonymous), `release_lines`, `engine` (pip requirement line, hash-checked with `--hash=`), `engine_ref`, `runner_tags`, `stage`. The job needs a Docker executor runner that reaches the registry (no Docker daemon is needed) and a full clone (`GIT_DEPTH: 0`; a shallow checkout fails the run). It runs on schedule, web, api and default-branch pushes (manually on merge requests). The artifacts `report.json`, `summary.md` and `sca-out/` of the job are what the notifier reads. Credential variables: masked and Raw (not expanded, so a `$` in the password survives); a protected variable is empty on unprotected branches and merge requests, and the job then reads the registry anonymously. Java sources are scanned without a JDK or build tool (no `sca java` step), so Gradle and Maven projects get less coverage than in the GitHub flow.
 
+## Security backport on GitLab
+
+`gitlab/sca-backport.gitlab-ci.yml` runs the security backport of a GitLab project (adapter `--forge gitlab`; policy file `.gitlab/sca-backport.toml`, same fields as on GitHub). Include it next to the scan template and run it on a pipeline schedule or by hand (sources `schedule`, `web`, `api`, on a protected ref only):
+
+```yml
+include:
+  - remote: https://raw.githubusercontent.com/epam/ai-dial-sec-sca/<40-char-commit-sha-or-tag>/gitlab/sca-backport.gitlab-ci.yml
+    inputs:
+      commit_identity: "DIAL SCA Backport <sca-backport@example.com>"
+      gitlab_bot: project_123_bot_abc
+```
+
+Inputs: `commit_identity` and `gitlab_bot` (required: the author and committer of the backport's commits, one stable identity per GitLab installation, and the username of the write token's bot), `dev_branch`, `scan_ref` and `scan_job` (where the daily scan's `report.json` is read), `min_release_age_days`, `engine`, `engine_ref`, `runner_tags`, `image` (pinned by digest), `stage`. The values are written into the job scripts as literals, so a pipeline variable cannot replace them. `dry_run` is the policy's field; the template has no flag for it. The variable `SCA_BACKPORT_LINE` (X.Y or a comma list) narrows a run to those lines and acts at once (it is what the "How to rerun" text of a merge request names).
+
+Jobs: `sca-backport-evaluate` (read token) decides the lines and their toolchains and writes the child pipeline (`sca gitlab pipeline`); `sca-backport` triggers it (`strategy: depend`) and holds `resource_group: sca-backport-<project id>`. The child pipeline has per line `backport-X.Y` (30 min; the repo's build code runs here with the read token; the toolchain of the line comes from `sca toolchain install`; the result is a job artifact) and `publish-X.Y` (`needs` its backport, the only job with `environment: sca-backport-publish`, runs no repo code, installs no toolchain), then `summary` (artifact `summary-out/summary.md`, `expose_as` shows it in merge request pipelines). A failing line never stops the others. No job checks the repo out (`GIT_STRATEGY: none`).
+
+Executor: every job needs an ephemeral container (Docker or Kubernetes runner, chosen by `runner_tags`). A shell executor ignores `image:` and would run repo code on the runner host; GitLab gives the job no way to ask for the executor, so each job refuses to run unless it is inside a container (`/.dockerenv`, `/run/.containerenv`) or a pod (`KUBERNETES_SERVICE_HOST`). That is a guard, not a guarantee: the owner chooses the tags and keeps runner volumes and caches off the backport runners.
+
+Tokens (project access tokens, expiry at most one year):
+
+| Token | Role and scopes | Where | Variable |
+|---|---|---|---|
+| read | Reporter, `read_api` + `read_repository` | every job; repo code in `backport` can reach it | `SCA_GITLAB_READ_TOKEN`, masked, protected |
+| write | Developer, `api` + `write_repository` | only the protected environment `sca-backport-publish` (allowed deployers: Maintainers) | `SCA_GITLAB_WRITE_TOKEN`, masked, scoped to that environment |
+
+Owner steps at onboarding:
+
+- Protect `release-*` and the development branch (no push for Developers), so the write token can push only the unprotected `sca-backport/*` branches.
+- Require a merge request pipeline on the release branches (the repo's CI is the only gate; the backport never merges).
+- Check the push rules (author must be a GitLab user, message regex, signed commits): they can reject the bot commits.
+- Set the resource group `sca-backport-<project id>` to process mode `oldest_first` (Settings, CI/CD, Resource group; a project setting the template cannot set).
+- Create the protected environment `sca-backport-publish` and the two variables; add `.gitlab/sca-backport.toml` (`enabled = true`, `dry_run = true` first).
+- Optional: `BASE_REGISTRY_USER` and `BASE_REGISTRY_PASSWORD` for a private base image registry of the policy.
+
+Kill switch: `enabled = false` in the policy (read at the development branch tip by `publish`), or revoke the write token.
+
 ## Tools
 
 `sca tools install --dir DIR [--tools trivy,osv-scanner,oras,crane] [--trivy-version vX.Y.Z] [--trivy-sha256 HEX] [--output-dir DIR]` downloads the tools from their GitHub releases into `DIR` (Linux amd64 and arm64; any other platform is an error). The versions and the sha256 of every artifact are one table, `src/sca/tools/pins.py` (Trivy v0.76.2, osv-scanner v2.7.1, oras v1.3.4, crane v0.22.1); the checksums file of a release is not trusted by itself. `DIR` is resolved to an absolute path and has two subdirectories. `DIR/downloads` keeps the verified release artifacts: a file found there is verified again on every run and downloaded again if it does not match, a download that does not match is an error, and any other entry is ignored (never executed or extracted). `DIR/bin` is recreated empty on every run and holds only the binaries just placed from verified artifacts; it is the only directory on `PATH`. A Trivy version that is not in the table needs `--trivy-sha256` (exit 2 otherwise); `--trivy-version` must have the form `vX.Y.Z`. `outputs.json` has `dir` (the absolute path of `DIR/bin`), `downloads` (the absolute path of `DIR/downloads`) and `versions` (tool to version). `sca tools key` takes the same options and writes the outputs `key`, the cache key of the downloads (the platform, the tools and their pinned versions and checksums), and `downloads`. The actions cache `downloads` with `actions/cache` under that key, never the binaries; a poisoned cache is harmless because every cached download is verified again and the binaries are rebuilt from the verified artifacts on every run. The key and install steps of the actions show their annotations and outputs also when the command fails.
+
+`sca toolchain install --toolchain JSON --dir DIR [--output-dir DIR]` provisions the toolchain that `sca backport evaluate` decided for a line (the `toolchain` of its matrix entry: `node`, `npm`, `python`, `poetry`, `uv`, `java`, `gradle`) on Linux amd64 or arm64, for hosts without the GitHub setup actions. It writes `DIR/env.sh` (source it: `PATH`, `JAVA_HOME`, `JAVA_HOME_<v>_<arch>`) and `outputs.json` (`dir`, `env-file`, `path`, `versions`). Node.js is always installed (`lts/*` unless named; `X`, `X.Y`, `X.x`, `X.Y.Z`, `lts/<name>`, `latest`), checked against the `SHASUMS256.txt` of its release; `java` and the four JDKs of `gradle` (11, 17, 21, 25; the last is the default `JAVA_HOME`, as in the action) are the latest Temurin of the feature version, checked against the Adoptium API checksum; `uv` is a pin of the engine (`src/sca/toolchain/kinds.py`, sha256 verified); `python` (`X.Y` or `X.Y.Z`) is a uv managed download that uv checks against its own checksums; `npm` (`npm@MAJOR` through the npm of Node.js) and `poetry` (`poetry==MAJOR.*` by pip in its own venv, on the Python of the line) come from their registries, with the integrity check of npm and only TLS for pip. Other value forms (a Java patch version, a Python range) are an error, never approximated. `uv` is on `PATH` only when the line asks for it.
 
 ## Trivy
 
