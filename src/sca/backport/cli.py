@@ -35,7 +35,7 @@ JOBS = {
 
 def add_forge(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--forge", required=True, choices=sorted(ADAPTERS), help="the host of the repo")
-    parser.add_argument("--repo", help=f"owner/name (default ${github.REPO_ENV})")
+    parser.add_argument("--repo", required=True, help="owner/name")
 
 
 def add_inputs(parser: argparse.ArgumentParser) -> None:
@@ -104,11 +104,9 @@ def prepare(args: argparse.Namespace, forge: Forge | None, now: datetime | None,
             raise Stop(2, str(error)) from error
     now = now or datetime.now(UTC)
     try:
-        dev = forge.branch_sha(args.dev_branch)
+        dev = forge.branch_tip(args.dev_branch)
     except ForgeError as error:
         raise Stop(1, f"dev branch {args.dev_branch}: {error}") from error
-    if dev is None:
-        raise Stop(1, f"dev branch {args.dev_branch}: not found")
     try:
         if args.policy:
             text = args.policy.read_text()
@@ -124,7 +122,7 @@ def prepare(args: argparse.Namespace, forge: Forge | None, now: datetime | None,
     found = forge.scan_findings(timedelta(hours=args.scan_max_age_hours), now)
     lines = tuple(args.lines.split(",")) if args.lines else None
     fetch = gitrepo.partial(*forge.remote())
-    return pol, evaluate.Run(forge, forge.repo, pol, found, args.dev_branch, dev, now, fetch, lines, args.force,
+    return pol, evaluate.Run(forge, pol, found, args.dev_branch, dev, now, fetch, lines, args.force,
                              base_images=lambda base, images, own: baseimage.fill(forge, base, images, registry, own)), forge, registry
 
 
@@ -183,7 +181,7 @@ def run_job(args: argparse.Namespace, forge: Forge | None = None, now: datetime 
     gpr = {k: v for k, v in os.environ.items() if k.startswith("GPR_")}
     locks = locks or Locks(python=(entry.toolchain.get("python") if entry else None), env=gpr)
     gradle = gradle or resolve.script_generator(gpr)
-    docs = job.execute(job.Job(forge, forge.repo, args.line, run, clone or (lambda dest: gitrepo.clone(url, dest, auth)), registry,
+    docs = job.execute(job.Job(forge, args.line, run, clone or (lambda dest: gitrepo.clone(url, dest, auth)), registry,
                                runner or ownscan.trivy_runner(args.cache_dir, version=args.trivy_version), scan_image or functools.partial(image.trivy_scan, cache_dir=args.cache_dir), args.output_dir, locks,
                                args.min_release_age_days, args.trivy_version, args.dry_run, gradle, auth))
     for doc in docs:
@@ -220,7 +218,7 @@ def publish_job(args: argparse.Namespace, read: Forge | None = None, write: Any 
     outs = []
     for lane in policy.LANES:  # deps, then image: a failure of one lane leaves the other published
         (args.output_dir / lane).mkdir(parents=True, exist_ok=True)
-        outs.append(publish.run(publish.Publish(read, write, read.repo, args.artifact_dir / lane, args.output_dir / lane / "publish.json",
+        outs.append(publish.run(publish.Publish(read, write, args.artifact_dir / lane, args.output_dir / lane / "publish.json",
                                                 args.line, lane, clone=clone or (lambda dest: publish.PublishGit.clone(url, dest, auth)), sleep=sleep,
                                                 dev_branch=args.dev_branch, dry_run=args.dry_run, can_write=can_write, policy=args.policy, registry=registry or Registry(),
                                                 min_age_days=args.min_release_age_days, now=now or datetime.now(UTC))))
@@ -295,8 +293,6 @@ def main(argv: Sequence[str] | None = None, prog: str = "sca backport") -> int:
             job_parser.add_argument("paths", nargs="+", type=Path, help="backport.json, publish.json or evaluate.json files, or directories of them")
             job_parser.add_argument("--output-dir", type=Path, help="also write summary.md here (for the step summary of the action)")
     args = parser.parse_args(argv)
-    if getattr(args, "forge", None) and not args.repo:
-        args.repo = ADAPTERS[args.forge].default_repo()
     if args.job == "evaluate":
         return run_evaluate(args)
     if args.job == "run":

@@ -94,7 +94,6 @@ class Publish:
     ``publish.json`` lists it on every exit."""
     read: Forge
     write: ForgeWriter
-    repo: str
     artifact: Path
     output: Path
     line: str
@@ -178,8 +177,8 @@ def load(p: Publish) -> dict:
 
 def identity(p: Publish, doc: Mapping) -> None:
     """Check 1 (identity): the document is of this repo, line and lane, its branch is the lane's backport branch, its dev sha is a sha."""
-    if doc["repo"] != p.repo or doc["line"] != p.line or doc["lane"] != p.lane or doc["branch"]["name"] != state.BRANCH.format(lane=p.lane, line=p.line):
-        raise Refusal("identity-of-line", f"document of {doc['repo']} {doc['line']} {doc['lane']} {doc['branch']['name']}, publish of {p.repo} {p.line} {p.lane}")
+    if doc["repo"] != p.read.repo or doc["line"] != p.line or doc["lane"] != p.lane or doc["branch"]["name"] != state.BRANCH.format(lane=p.lane, line=p.line):
+        raise Refusal("identity-of-line", f"document of {doc['repo']} {doc['line']} {doc['lane']} {doc['branch']['name']}, publish of {p.read.repo} {p.line} {p.lane}")
     if not re.fullmatch(r"[0-9a-f]{40}", doc["dev"]["sha"]):
         raise Refusal("dev-anchor", f"dev sha {doc['dev']['sha'][:60]!r} is not a commit sha")
 
@@ -237,7 +236,7 @@ def finish(p: Publish, doc: Mapping | None, codes=(), *, refusal: Refusal | None
     written last, on every exit."""
     d = doc or {}
     b = d.get("branch") or {}
-    out = {"schema": SCHEMA, "repo": p.repo, "line": d.get("line"), "lane": p.lane, "codes": list(dict.fromkeys([*d.get("codes", []), *codes, *p.codes])),
+    out = {"schema": SCHEMA, "repo": p.read.repo, "line": d.get("line"), "lane": p.lane, "codes": list(dict.fromkeys([*d.get("codes", []), *codes, *p.codes])),
            "branch": {"name": b.get("name"), "action": "noop", "prev_sha": b.get("prev_sha"), "head_sha": b.get("head_sha"), **p.branch},
            "pr": {"number": (d.get("pr") or {}).get("number"), "url": (d.get("pr") or {}).get("url"), "action": "none", **p.pr},
            "writes": list(p.writes if writes is None else writes), "refusal": refusal and {"rule": refusal.rule, "detail": scrub(p, refusal.detail[:500])},
@@ -291,7 +290,9 @@ def proceed(p: Publish, doc: Mapping, pol: policy.Policy, ops: list[str], tip: s
     anchor(p, doc, tip)
     if ops == ["close-pr"]:
         return close_pr(p, doc, pol)
-    return publish_bundle(p, doc, pol, ops, p.read.write_handle() if BRANCH_OPS & set(ops) else None)
+    if BRANCH_OPS & set(ops):
+        p.write.prepare()  # what a branch write needs besides the credential, read before the checks of the plan
+    return publish_bundle(p, doc, pol, ops)
 
 
 def anchor(p: Publish, doc: Mapping, tip: str) -> None:
@@ -318,7 +319,9 @@ def paced(p: Publish) -> Callable[[], None]:
 def ours(p: Publish, pr: Pr, line: str, lane: str | None = None) -> bool:
     """``pr`` (``Forge.get_pr``) is the backport PR of ``lane`` (default: this one) of ``line``: from ``sca-backport/<lane>/release-X.Y`` of this repo into
     ``release-X.Y``."""
-    return pr.head == state.BRANCH.format(lane=lane or p.lane, line=line) and pr.base == f"release-{line}" and pr.same_repo
+    if ok := pr.head == state.BRANCH.format(lane=lane or p.lane, line=line) and pr.base == f"release-{line}" and pr.same_repo:
+        p.write.admit(pr)  # the guard lets the writes of a PR number through only for a PR that passed here (or that it saw created)
+    return ok
 
 
 def window_exit(p: Publish, pol: policy.Policy, line: str) -> str | None:
@@ -369,7 +372,7 @@ def check_bundle(p: Publish, doc: Mapping, pol: policy.Policy, tmp: Path) -> tup
                          protected=p.read.limits().protected_paths, app=p.read.identity())
 
 
-def publish_bundle(p: Publish, doc: Mapping, pol: policy.Policy, ops: list[str], handle: str | None) -> dict:
+def publish_bundle(p: Publish, doc: Mapping, pol: policy.Policy, ops: list[str]) -> dict:
     """Steps 4 to 7: verify the bundle (when there is one), read the PR and re-render its body, decide and write the branch, write the PR. Every
     read and check comes before the first write. An open PR labelled ``state.HOLD`` gets no branch write, whatever the plan says (10.3)."""
     codes = []
@@ -384,7 +387,7 @@ def publish_bundle(p: Publish, doc: Mapping, pol: policy.Policy, ops: list[str],
         if held:
             codes.append("line: held")
         elif BRANCH_OPS & set(ops):
-            write_branch(p, g, doc, verified, handle)
+            write_branch(p, g, doc, verified)
         else:
             p.branch = {"action": doc["branch"]["action"]}
         if body is not None:
@@ -429,7 +432,7 @@ def rendered(p: Publish, doc: Mapping, pr: Pr | None) -> str:
         bad("a body that keeps the PR's marker, without an open PR")
     else:
         keep = pr.marker
-        text = render.patch(pr.body, doc, keep, p.read, fields)
+        text = render.patch(pr.body or "", doc, keep, p.read, fields)
     path = p.artifact / job.BODY
     neutral = lambda body: render.relink(body, p.read, None)  # noqa: E731  the link to the other lane's PR is read from the forge below, not from the artifact
     if path.stat().st_size > 4 * cap or neutral(path.read_text("utf-8")) != neutral(text):
@@ -466,7 +469,7 @@ def refresh_sibling(p: Publish, number: int | None) -> None:
         return
     if not ours(p, pr := p.read.get_pr(pr.number), p.line, other):
         bad(f"PR {pr.number} is not the backport PR of {p.line} {other}")
-    if (text := render.relink(pr.body, p.read, number)) != pr.body:
+    if (text := render.relink(pr.body or "", p.read, number)) != pr.body:
         p.write.update_pr(pr.number, paced(p), body=text)
         p.writes.append({"op": "update-pr", "number": pr.number, "sibling": number})
 
@@ -489,7 +492,7 @@ def rerun(p: Publish, doc: Mapping, verified: Verified, cur: str) -> bool:
     return messages is not None and tree == verified.commits[-1].tree and reconcile.stack_of(messages) == list(doc["stack"])
 
 
-def write_branch(p: Publish, g: Git, doc: Mapping, verified: Verified, handle: str | None) -> None:
+def write_branch(p: Publish, g: Git, doc: Mapping, verified: Verified) -> None:
     """Step 6: the branch decision on the current ref ``cur`` (the rerun rule first), then ``ForgeWriter.write_branch``. ``created``: no ref yet;
     ``updated``: the branch commits are the bundle's first ``k`` (stack ids per commit) and ``tree(cur)`` is the tree of bundle commit ``k``: the
     rest is appended on ``cur`` (fast-forward); ``rebuilt``: all commits on Base, forced. Both under the lease ``cur``. A lost race re-reads the
@@ -510,8 +513,7 @@ def write_branch(p: Publish, g: Git, doc: Mapping, verified: Verified, handle: s
             start, parent = k, cur
     action = "created" if cur is None else "updated" if parent == cur else "rebuilt"
     try:
-        tip = p.write.write_branch(name, cur, parent, commits[start - 1].tree if start else g("rev-parse", f"{verified.base}^{{tree}}"), commits[start:],
-                                   lambda sha: g.raw("cat-file", "blob", sha).stdout, paced(p), handle)
+        tip = p.write.write_branch(name, cur, parent, g, commits[start:], paced(p))
     except Conflict as error:
         now = p.read.branch_sha(name)
         if now and rerun(p, doc, verified, now):

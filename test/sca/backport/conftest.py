@@ -64,6 +64,11 @@ def golden_wire(request, monkeypatch):
     import golden
     from fakes import FakeGitHub
 
+    from sca.backport import gitrepo
+
+    for name in ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"):  # the commits of a run carry one clock, so that their ids do not depend on the second they were made in
+        monkeypatch.setenv(name, "2026-01-02T03:04:05Z")
+        monkeypatch.setitem(gitrepo.ENV, name, "2026-01-02T03:04:05Z")
     made, init = [], FakeGitHub.__init__
 
     def tracked(self, *args, **kwargs):

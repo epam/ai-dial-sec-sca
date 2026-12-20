@@ -416,7 +416,7 @@ def run(case: Path, cassette: Cassette, transport_gh: Callable, transport_reg: C
     state = dataclasses.replace(state, fetch=lambda *shas: clone(Path(tempfile.mkdtemp(dir=planning))))  # the candidates read the frozen repo, not the network
     entry = pol.lines.get(meta["line"])
     locks = Locks(runner=locks_runner, python=entry.toolchain.get("python") if entry else None)
-    j = job.Job(forge, meta["repo"], meta["line"], state, clone, registry, runner, scan_image, output, locks, dry_run=True)
+    j = job.Job(forge, meta["line"], state, clone, registry, runner, scan_image, output, locks, dry_run=True)
     with frozen_git(now):
         return job.execute(j)
 

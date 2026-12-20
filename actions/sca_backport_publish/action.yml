@@ -101,7 +101,7 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: |
         # -P keeps the checked-out workspace off sys.path: it must not shadow the engine
-        args=(--forge github --artifact-dir "$ARTIFACT_DIR" --line "$LINE" --app-slug "$APP_SLUG" --dev-branch "$DEV_BRANCH"
+        args=(--forge github --repo "$GITHUB_REPOSITORY" --artifact-dir "$ARTIFACT_DIR" --line "$LINE" --app-slug "$APP_SLUG" --dev-branch "$DEV_BRANCH"
               --min-release-age-days "$MIN_RELEASE_AGE_DAYS" --output-dir "$OUT")
         if [ "$DRY_RUN" = true ]; then
           args+=(--dry-run)

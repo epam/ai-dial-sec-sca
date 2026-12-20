@@ -14,7 +14,7 @@ from .. import findings
 from ..state import parse_marker
 from . import github_ci
 from .ghapi import GitHub, GitHubError
-from .port import (Ci, Commit, Conflict, ForgeError, Identity, Limits, NotFound, Pr, Setup, Tree)
+from .port import (Ci, Commit, Objects, Conflict, ForgeError, Identity, Limits, NotFound, Pr, Setup, Tree)
 
 CREDENTIALS = "reads with GITHUB_TOKEN, writes with SCA_APP_TOKEN, which a dry run does not need"
 UPDATE_REFS = "mutation($input:UpdateRefsInput!){updateRefs(input:$input){clientMutationId}}"
@@ -63,13 +63,14 @@ def stale_lease(error: GitHubError) -> bool:
     return error.status == 200 and any(isinstance(e, dict) and STALE.fullmatch(str(e.get("message", ""))) for e in error.errors)
 
 
-def pr_of(raw: Mapping, repo: str) -> Pr:
-    """The PR of a ``pulls`` answer; ``body`` is the text as stored, the marker its last line."""
-    body = raw.get("body") or ""
-    head, base = raw.get("head") or {}, raw.get("base") or {}
+def pr_of(raw: Mapping, repo: str, strict: bool = False) -> Pr:
+    """The PR of a ``pulls`` answer; ``body`` is the text as stored, the marker its last line. ``strict`` (``get_pr``, the answer of one PR): the
+    branches are read as the answer gives them, a malformed one is a ``KeyError``, a failure of the run."""
+    body, head, base = raw.get("body"), raw["head"], raw.get("base") or {}
+    ref, base_ref = (head["ref"], raw["base"]["ref"]) if strict else (head.get("ref") or "", base.get("ref") or "")
     return Pr(raw["number"], raw["state"], bool(raw.get("merged_at")), frozenset(l["name"] for l in raw.get("labels", ())), parse_marker(body), head.get("sha"),
               raw.get("merge_commit_sha"), raw.get("html_url", ""), body,
-              head.get("ref") or "", base.get("ref") or "", (head.get("repo") or {}).get("full_name") == repo, bool(raw.get("draft")))
+              ref, base_ref, (head.get("repo") or {}).get("full_name") == repo, bool(raw.get("draft")))
 
 
 class GitHubForge:
@@ -119,11 +120,11 @@ class GitHubForge:
     def list_tags(self) -> list[str]:
         return [r["ref"].removeprefix("refs/tags/") for r in self.gh.pages(f"repos/{self.repo}/git/matching-refs/tags/")]
 
-    def read_file(self, ref: str, path: str) -> bytes | None:
+    def read_file(self, ref: str, path: str, required: bool = False) -> bytes | None:
         try:
             return base64.b64decode(self.gh.get(f"repos/{self.repo}/contents/{quote(path)}?ref={ref}")["content"])
         except GitHubError as error:
-            if error.status != 404:
+            if required or error.status != 404:
                 raise
             return None
 
@@ -159,15 +160,15 @@ class GitHubForge:
         return [raw["head"]["ref"] for raw in self.gh.pages(f"repos/{self.repo}/pulls?state=open&per_page=100")]
 
     def get_pr(self, number: int) -> Pr:
-        return pr_of(self.gh.get(f"repos/{self.repo}/pulls/{number}"), self.repo)
+        return pr_of(self.gh.get(f"repos/{self.repo}/pulls/{number}"), self.repo, strict=True)
 
     def own_comments(self, number: int) -> list[str]:
         return [c.get("body") for c in self.gh.pages(f"repos/{self.repo}/issues/{number}/comments") if (c.get("user") or {}).get("login") == f"{self.slug}[bot]"]
 
     # CI and findings
-    def ci_states(self, branch: str, shas: Sequence[str]) -> list[Ci]:
-        names = github_ci.required(self.gh, self.repo, branch)
-        return [github_ci.read(self.gh, self.repo, names, sha) for sha in shas]
+    def ci_states(self, base_branch: str, pr: Pr, base_sha: str) -> tuple[Ci, Ci]:
+        names = github_ci.required(self.gh, self.repo, base_branch)
+        return github_ci.read(self.gh, self.repo, names, pr.head_sha), github_ci.read(self.gh, self.repo, names, base_sha)
 
     def scan_findings(self, max_age, now: datetime) -> findings.Findings:
         """The latest successful run of the scan workflow on the scan branch that is not a pull request run. A repo without the workflow (404 there) is
@@ -190,17 +191,18 @@ class GitHubForge:
             return findings.Findings(findings.MISSING, run["id"])
         return findings.from_archive(self.gh.send("GET", found[0]["archive_download_url"]).body, run["id"])
 
-    def write_handle(self) -> str:
-        """The node id of the repository, which the ref update of a branch write needs."""
-        owner, name = self.repo.split("/")
-        return self.gh.graphql(REPOSITORY_ID, {"owner": owner, "name": name})["repository"]["id"]
-
 
 class GitHubWriter:
     """The writes, with the App token: the Git Data API (blob, tree, commit: GitHub signs them) and one ref call; ``read`` gives the identity."""
 
     def __init__(self, gh: GitHub, read: GitHubForge) -> None:
         self.gh, self.read, self.repo = gh, read, read.repo
+        self.node: str | None = None
+
+    def prepare(self) -> None:
+        """The node id of the repository, which the ref update of a branch write needs; read with the read credential, before the checks of the plan."""
+        owner, name = self.repo.split("/")
+        self.node = self.read.gh.graphql(REPOSITORY_ID, {"owner": owner, "name": name})["repository"]["id"]
 
     def redact(self, text: str | None) -> str | None:
         return redacted(self.gh, text)
@@ -209,19 +211,18 @@ class GitHubWriter:
         pause()
         return self.gh.request(method, f"repos/{self.repo}/{path}", payload)
 
-    def write_branch(self, name: str, prev: str | None, parent: str, parent_tree: str, commits: Sequence, blob: Callable[[str], bytes], pause: Callable[[], None],
-                     handle: str | None = None) -> str:
-        """The verified commits recreated through the API on ``parent`` (whose tree is ``parent_tree``): each blob an entry changes to that this run
-        has not uploaded yet, the tree on the parent's (a self-check against the bundle tree before any ref write), the commit with the App as author
+    def write_branch(self, name: str, prev: str | None, parent: str, source: Objects, commits: Sequence, pause: Callable[[], None]) -> str:
+        """The verified commits recreated through the API on ``parent`` (whose tree is that of the parent of the first commit): each blob an entry
+        changes to that this run has not uploaded yet (read from ``source``), the tree on the parent's (a self-check against the bundle tree before any ref write), the commit with the App as author
         and committer and the bundle commit's dates and message; then ``POST git/refs`` (``prev`` None) or ``updateRefs`` under the lease ``beforeOid``
         = ``prev`` (forced when the tip does not descend from ``prev``). Returns the new tip."""
         who, email = self.read.identity().author[:-1].split(" <")
         made: set[str] = set()
-        tree, tip = parent_tree, parent
+        tree, tip = source.tree_of(commits[0].parents[0]) if commits else None, parent
         for c in commits:
             for e in c.entries:
                 if e.new and e.new != e.old and e.new not in made:
-                    if self.call(pause, "POST", "git/blobs", {"content": base64.b64encode(blob(e.new)).decode(), "encoding": "base64"})["sha"] != e.new:
+                    if self.call(pause, "POST", "git/blobs", {"content": base64.b64encode(source.blob(e.new)).decode(), "encoding": "base64"})["sha"] != e.new:
                         raise ForgeError(f"self-check: the blob of {e.path} did not keep its id {e.new}")
                     made.add(e.new)
             items = [{"path": e.path, "mode": e.mode, "type": "blob", "sha": e.new} for e in c.entries]
@@ -235,7 +236,7 @@ class GitHubWriter:
                 self.call(pause, "POST", "git/refs", {"ref": f"refs/heads/{name}", "sha": tip})
             else:
                 pause()
-                self.gh.graphql(UPDATE_REFS, {"input": {"repositoryId": handle, "refUpdates": [
+                self.gh.graphql(UPDATE_REFS, {"input": {"repositoryId": self.node, "refUpdates": [
                     {"name": f"refs/heads/{name}", "beforeOid": prev, "afterOid": tip, "force": parent != prev}]}})
         except GitHubError as error:
             if prev is None and error.status == 422 and "Reference already exists" in str(error):
@@ -252,7 +253,7 @@ class GitHubWriter:
             if error.status == 422 and any("already exists" in str(e.get("message", "")) for e in error.errors if isinstance(e, dict)):
                 raise Conflict("exists", str(error)) from error
             raise
-        return Pr(made["number"], "open", False, frozenset(), None, None, url=made.get("html_url") or "")
+        return Pr(made["number"], "open", False, frozenset(), None, None, url=made.get("html_url") or "", head=head, base=base, draft=bool(made.get("draft")))
 
     def update_pr(self, number: int, pause: Callable[[], None], *, body: str | None = None, close: bool = False) -> None:
         self.call(pause, "PATCH", f"pulls/{number}", {"state": "closed"} if close else {"body": body})
@@ -267,22 +268,14 @@ class GitHubWriter:
         self.call(pause, "POST", f"issues/{number}/comments", {"body": text})
 
 
-REPO_ENV = "GITHUB_REPOSITORY"
-
-
-def default_repo() -> str | None:
-    return os.environ.get(REPO_ENV)
-
-
 def reader(args, publish: bool = False) -> GitHubForge:
     """The read side from the CLI inputs and the environment; ``Setup`` (text, short text for the outputs) when a credential or the repo is missing."""
     token = os.environ.get("GITHUB_TOKEN") if publish else os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if not token:
         raise Setup("set GITHUB_TOKEN (reads)" if publish else "no token, set GH_TOKEN or GITHUB_TOKEN", "no GITHUB_TOKEN")
-    repo = args.repo or default_repo()
-    if not repo:
-        raise Setup("no repo, give --repo or set GITHUB_REPOSITORY", "no repo")
-    return GitHubForge(GitHub(token), repo, getattr(args, "app_slug", None), getattr(args, "app_user_id", None), token, None if publish else getattr(args, "clone_url", None),
+    if not args.repo:
+        raise Setup("no repo, give --repo", "no repo")
+    return GitHubForge(GitHub(token), args.repo, getattr(args, "app_slug", None), getattr(args, "app_user_id", None), token, None if publish else getattr(args, "clone_url", None),
                        getattr(args, "scan_workflow", "sca-scan.yml"), getattr(args, "scan_artifact", "sca-report"), getattr(args, "dev_branch", "development"))
 
 

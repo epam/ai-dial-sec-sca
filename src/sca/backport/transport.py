@@ -1,5 +1,5 @@
 """HTTP over ``urllib`` with an injected transport: the response type, the rate-limit rule (429, or a 403 that says so) and its backoff. Shared by the
-forge clients and the registry clients; nothing here names a host."""
+forge clients and the registry clients; what a host says in its own rate-limit headers is the client's predicate."""
 
 from __future__ import annotations
 
@@ -56,23 +56,19 @@ def parse_error(response: Response) -> tuple[str, list]:
     return response.body.decode(errors="replace")[:200], []
 
 
-def rate_limited(response: Response) -> bool:
-    """429, or a 403 that is a rate limit (``retry-after``, ``x-ratelimit-remaining: 0`` or its message)."""
+def rate_limited(response: Response, limit: Callable[[Response], bool] = lambda response: False) -> bool:
+    """429, or a 403 that is a rate limit (``retry-after``, its message, or what the host's own ``limit`` says of the headers)."""
     if response.status == 429:
         return True
-    return response.status == 403 and (
-        "retry-after" in response.headers
-        or response.headers.get("x-ratelimit-remaining") == "0"
-        or "rate limit" in parse_error(response)[0].lower()
-    )
+    return response.status == 403 and ("retry-after" in response.headers or limit(response) or "rate limit" in parse_error(response)[0].lower())
 
 
-def wait_of(response: Response, retry: int, now: float) -> float:
-    """Seconds to wait: ``retry-after`` (seconds or an HTTP date), else until ``x-ratelimit-reset``, else the backoff."""
+def wait_of(response: Response, retry: int, now: float, reset: Callable[[Response, float], float | None] = lambda response, now: None) -> float:
+    """Seconds to wait: ``retry-after`` (seconds or an HTTP date), else what the host's ``reset`` says of the headers, else the backoff."""
     if after := response.headers.get("retry-after"):
         if after.isdigit():
             return float(after)
         return max(0.0, email.utils.parsedate_to_datetime(after).timestamp() - now)
-    if reset := response.headers.get("x-ratelimit-reset"):
-        return max(0.0, float(reset) - now)
+    if (until := reset(response, now)) is not None:
+        return until
     return BACKOFF * (retry + 1)

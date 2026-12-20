@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from . import image
-from .forge import Forge, NotFound
+from .forge import Forge
 
 
 def fill(forge: Forge, base: str, images: Mapping[str, str], registry, own: bool = False) -> tuple[dict[str, str], dict[str, str]]:
@@ -16,9 +16,7 @@ def fill(forge: Forge, base: str, images: Mapping[str, str], registry, own: bool
     paths = [path for path, _ in forge.list_tree(base).files]
 
     def read(path: str) -> str:
-        if (data := forge.read_file(base, path)) is None:
-            raise NotFound(f"{path} is not in {base}")
-        return data.decode("utf-8", "replace")
+        return forge.read_file(base, path, required=True).decode("utf-8", "replace")
 
     pins, digests, seen = {}, {}, set()
     named = {p: p for p in image.dockerfiles(paths)} if own else {}

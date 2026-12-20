@@ -85,7 +85,7 @@ class World:
     def runs(self, policy="", app_slug="app", **kwargs):
         """Every result of a run: ``{(line, lane): Result}``; ``app_slug`` names the App whose commits are the engine's own."""
         forge = forge_of(self.fake, slug=app_slug)
-        params = {"forge": forge, "repo": REPO, "policy": parse("enabled = true\n" + policy),
+        params = {"forge": forge, "policy": parse("enabled = true\n" + policy),
                   "findings": forge.scan_findings(timedelta(hours=48), NOW),
                   "fetch": lambda *shas: self.git, "dev_branch": "development", "dev_sha": self.dev, "now": NOW}
         return {(r.line, r.lane): r for r in evaluate.evaluate(evaluate.Run(**{**params, **kwargs}))}

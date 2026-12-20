@@ -33,7 +33,6 @@ BUNDLE, DOC, BODY = "stack.bundle", "backport.json", "pr-body.md"
 @dataclass
 class Job:
     forge: Forge
-    repo: str
     line: str
     run: evaluate.Run
     clone: Callable[[Path], Git]  # destination directory -> the clone
@@ -92,7 +91,7 @@ def empty_lane(lane: str) -> dict:
 def skeleton(j: Job, lane: str, ev: evaluate.Result | None, *, codes=(), note: str = "", **over: Any) -> dict:
     """The document of a lane that did not build (the evaluation ended it, or it failed)."""
     zero = "0" * 64
-    base = {"lane": lane, "repo": j.repo, "line": j.line, "dev_branch": j.run.dev_branch, "base": (ev and ev.base_sha) or "", "dev": j.run.dev_sha,
+    base = {"lane": lane, "repo": j.forge.repo, "line": j.line, "dev_branch": j.run.dev_branch, "base": (ev and ev.base_sha) or "", "dev": j.run.dev_sha,
             "triggers": ev.triggers if ev else [], "priority": (ev and ev.priority) or "routine",
             "need": {"hash": zero, "fixable_ids": []} | ((ev and ev.need) or {}), "source": (ev and ev.findings_source) or "artifact", "stack": [], "lane_doc": empty_lane(lane),
             "acct_leftovers": [], "ci": ev.ci if ev else None, "codes": list(ev.codes if ev else []) + list(codes),
@@ -165,7 +164,7 @@ def sibling(t: Tools, lane: str) -> int | None:
 
 def build(t: Tools, ev: evaluate.Result) -> tuple[dict, str | None]:
     j, run, lane = t.j, t.run, ev.lane
-    forge, repo, line, policy = j.forge, j.repo, j.line, run.policy
+    forge, repo, line, policy = j.forge, j.forge.repo, j.line, run.policy
     found = run.findings.line(line) or run.own[line]
     base_sha, dev_sha, name = ev.base_sha, run.dev_sha, state.BRANCH.format(lane=lane, line=line)
     pr = state.newest_pr(forge, line, lane)
@@ -407,4 +406,4 @@ def frozen(t: Tools, ev: evaluate.Result, found, pr, open_pr, marker, mode: str,
                    writes=[{"op": "update-pr", "number": pr.number, "labels": [label_] if label_ else []}] if on_pr else [], **({"deps": deps} if lane == "deps" else {}))
     if not on_pr:
         return doc, None
-    return doc, render.patch(pr.body, doc, marker, j.forge)
+    return doc, render.patch(pr.body or "", doc, marker, j.forge)

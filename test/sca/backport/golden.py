@@ -17,14 +17,22 @@ MOMENT = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\
 
 
 def normalise(text: str) -> str:
-    """Object ids (the commits of a run carry the clock of the run) and timestamps are each one name."""
-    text = HEX.sub(lambda m: "<hash>" if len(m[0]) == 64 else "<sha>", MOMENT.sub("<time>", text))
+    """Timestamps are one name; object ids are numbered by first appearance (``<sha1>``, ``<hash1>``; the short sha of a commit link carries the number of
+    the sha it starts: ``<sha1:12>``), so that the log still tells which request names which commit."""
+    seen: dict[str, str] = {}
+
+    def number(m: re.Match) -> str:
+        kind = "hash" if len(m[0]) == 64 else "sha"
+        return seen.setdefault(m[0], f"<{kind}{sum(v.startswith('<' + kind) for v in seen.values()) + 1}>")
+
+    text = HEX.sub(number, MOMENT.sub("<time>", text))
+    for full, name in list(seen.items()):
+        text = re.sub(rf"(?<![0-9a-zA-Z<]){full[:12]}(?![0-9a-zA-Z>])", name[:-1] + ":12>", text)
     return SHORT.sub("<short>", text)
 
 
 def entry(method: str, url: str, token: str, payload: object) -> str:
-    line = {"method": method, "url": url, "token": token, "payload": payload}
-    return normalise(json.dumps(line, sort_keys=True, separators=(",", ":")))
+    return json.dumps({"method": method, "url": url, "token": token, "payload": payload}, sort_keys=True, separators=(",", ":"))
 
 
 def wire(fakes: Iterable) -> list[str]:
@@ -41,7 +49,7 @@ def recording() -> bool:
 
 
 def check(path: Path, lines: list[str]) -> None:
-    text = "\n".join(lines) + "\n"
+    text = normalise("\n".join(lines) + "\n")
     if recording():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, "utf-8", newline="\n")

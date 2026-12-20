@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Security backport: `sca backport` reaches the host through a `Forge` port (`src/sca/backport/forge/`) with one adapter, GitHub; behaviour and the wire calls are unchanged. `--forge github` is a required option of `evaluate`, `run` and `publish`; the actions `sca_backport` and `sca_backport_publish` pass it themselves, so callers need no change.
+- Security backport: the host sits behind a `Forge` port with one GitHub adapter, no change of behaviour. `--forge github` and `--repo` are now required options of `evaluate`, `run` and `publish` (the actions pass them).
 
 ## v0.13.0
 

@@ -1,6 +1,6 @@
 # fake 0
 {"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/git/ref/heads/development"}
-{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/contents/.github/sca-backport.toml?ref=<sha>"}
+{"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/contents/.github/sca-backport.toml?ref=<sha1>"}
 {"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/actions/workflows/sca-scan.yml/runs?status=success&branch=development&per_page=20"}
 {"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/actions/runs/7/artifacts?name=sca-report"}
 {"method":"GET","payload":null,"token":"t","url":"https://api.github.com/repos/example/repo/actions/artifacts/7000/zip"}

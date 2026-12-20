@@ -132,7 +132,7 @@ def test_a_missing_token_or_dev_branch_is_a_clean_error(tmp_path, monkeypatch, c
     w = World()
     del w.fake.refs["heads/development"]
     assert run_evaluate(args_for(tmp_path), fg(w), NOW) == 1
-    assert "dev branch development" in capsys.readouterr().err
+    assert capsys.readouterr().err.strip() == "failed: dev branch development: https://api.github.com/repos/example/repo/git/ref/heads/development: HTTP 404: Not Found"
     w = World()
     w.fake.contents[".github/sca-backport.toml"] = "enabled = true"
     w.fake.inject("actions/workflows", *[500] * 6)
@@ -340,3 +340,29 @@ def test_without_an_app_token_a_run_that_must_write_fails_clearly_and_writes_not
                                   min_release_age_days=3, output_dir=tmp_path / "o")
     cli.publish_job(args)
     assert [p.can_write for p in seen] == [False, False]
+
+
+def test_the_production_wiring_over_a_fake_transport_reads_with_the_env_tokens_scans_the_dev_branch_and_clones_from_the_host(tmp_path, monkeypatch):
+    """No injected forge: ``main`` builds the adapter from the arguments and the environment; the transport is the only fake."""
+    from sca.backport import cli
+
+    w = World()
+    w.fake.refs["heads/trunk"] = w.fake.refs["heads/development"]
+    w.fake.contents[".github/sca-backport.toml"] = f'enabled = true\nschedule = "{TODAY}"\n'
+    monkeypatch.setenv("GH_TOKEN", "read-token")
+    monkeypatch.setenv("SCA_APP_TOKEN", "app-token")
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    made = []
+    monkeypatch.setattr(github, "GitHub", lambda token: made.append(token) or GitHub(token, w.fake))
+    monkeypatch.setattr(cli.job, "execute", lambda j: [])
+    assert main(["backport", "evaluate", "--forge", "github", "--repo", REPO, "--dev-branch", "trunk", "--output-dir", str(tmp_path)]) == 0
+    assert made == ["read-token"] and set(w.fake.tokens) == {"read-token"}
+    assert any("sca-scan.yml/runs" in url and "branch=trunk" in url for (_, url) in w.fake.calls)  # the scan branch is the dev branch
+    seen = []
+    monkeypatch.setenv("GITHUB_TOKEN", "publish-read")
+    monkeypatch.setattr(publish, "run", lambda p: seen.append(p) or {"line": "1.2", "lane": p.lane, "codes": ["noop"], "branch": {"action": "noop"}, "pr": {"action": "none", "url": None},
+                                                                     "refusal": None, "error": None})
+    made.clear()
+    cli.publish_job(argparse.Namespace(forge="github", artifact_dir=tmp_path, repo=REPO, line="1.2", app_slug="app", app_user_id=1, dev_branch="trunk", dry_run=False, policy=None,
+                                       min_release_age_days=3, output_dir=tmp_path / "o", clone_url="https://elsewhere.example/x.git"))
+    assert made == ["publish-read", "app-token"] and {p.read.remote()[0] for p in seen} == {f"https://github.com/{REPO}.git"}  # reads and writes use their own tokens; the clone url is the host's

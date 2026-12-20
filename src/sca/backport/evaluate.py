@@ -11,7 +11,7 @@ from typing import Any
 from . import candidates, image, need, state, window
 from .files import NPM_LOCKS, matches
 from .findings import Findings, LineFindings
-from .forge import Forge, ForgeError, Tree
+from .forge import Forge, ForgeError, Pr, Tree
 from .gitrepo import Git, GitError
 from .hygiene import LOCKS
 from .locks.parse import LockError, parse
@@ -27,7 +27,6 @@ NONE, CLOSE_PR, REFRESH_BODY, RUN, OWN_SCAN = "none", "close-pr", "refresh-body"
 @dataclass(frozen=True)
 class Run:
     forge: Forge
-    repo: str
     policy: Policy
     findings: Findings
     dev_branch: str
@@ -124,7 +123,7 @@ def evaluate_line(run: Run, line: str, in_window: bool, base_sha: str | None, li
     return out
 
 
-def evaluate_lane(sh: Shared, lane: str, pr: state.Pr | None, result: Result, line_tags: list[str]) -> Result:
+def evaluate_lane(sh: Shared, lane: str, pr: Pr | None, result: Result, line_tags: list[str]) -> Result:
     """Steps 3 to 9 of one lane, which read its PR (``pr``: the newest of its branch) and its marker."""
     run, line, base_sha, found = sh.run, sh.line, sh.base_sha, sh.found
     policy, today = run.policy, run.now.date()
@@ -161,7 +160,7 @@ def evaluate_lane(sh: Shared, lane: str, pr: state.Pr | None, result: Result, li
         name = state.BRANCH.format(lane=lane, line=line)
         branch = run.forge.commits_above(base_sha, name)
         on_branch = candidates.named([c.message for c in branch])
-        head, base = run.forge.ci_states(f"release-{line}", (open_pr.head_sha, base_sha))  # the CI of the PR head and of Base is recorded only (RD18)
+        head, base = run.forge.ci_states(f"release-{line}", open_pr, base_sha)  # the CI of the PR head and of Base is recorded only (RD18)
         result.ci = {"state": head.state, "head_sha": head.sha, "base_state": base.state, "failed": list(head.failed)}
         human = not all(state.is_own(c) for c in branch)
         if human:

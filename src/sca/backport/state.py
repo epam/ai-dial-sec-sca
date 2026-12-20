@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
-from .forge import BEHIND, IDENTICAL, Commit, Forge, Pr  # noqa: F401
+from .forge import BEHIND, IDENTICAL, Commit, Forge, Pr
 from .policy import LANES
 
 BRANCH = "sca-backport/{lane}/release-{line}"

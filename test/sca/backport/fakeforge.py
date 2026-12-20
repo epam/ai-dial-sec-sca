@@ -21,6 +21,7 @@ class FakeForge:
         self.prs: dict[int, dict] = {}
         self.comments: dict[int, list[str]] = {}
         self.writes: list[tuple] = []
+        self.draft_answer = True  # what the host says of the draft flag of a PR just created
 
     # facts
     def identity(self) -> Identity:
@@ -34,9 +35,6 @@ class FakeForge:
 
     def redact(self, text):
         return text
-
-    def write_handle(self):
-        return None
 
     # repo reads
     def branch_sha(self, name):
@@ -53,7 +51,7 @@ class FakeForge:
     def list_tags(self):
         return list(self.tags)
 
-    def read_file(self, ref, path):
+    def read_file(self, ref, path, required=False):
         return self.files.get(path)
 
     def list_tree(self, ref):
@@ -113,14 +111,17 @@ class FakeForge:
     def own_comments(self, number):
         return list(self.comments.get(number, []))
 
-    def ci_states(self, branch, shas):
-        return [Ci("green", sha) for sha in shas]
+    def ci_states(self, base_branch, pr, base_sha):
+        return Ci("green", pr.head_sha), Ci("green", base_sha)
 
     def scan_findings(self, max_age, now):
         return None
 
     # writes
-    def write_branch(self, name, prev, parent, parent_tree, commits: Sequence, blob: Callable[[str], bytes], pause, handle=None):
+    def prepare(self):
+        pass
+
+    def write_branch(self, name, prev, parent, source, commits: Sequence, pause):
         pause()
         cur = self.branches.get(name)
         if prev is None and cur is not None:
@@ -143,7 +144,7 @@ class FakeForge:
         number = len(self.prs) + 1
         self.prs[number] = {"state": "open", "merged": False, "labels": set(), "body": body, "head": head, "base": base, "draft": True, "title": title}
         self.writes.append(("create_draft_pr", head, base))
-        return Pr(number, "open", False, frozenset(), None, None, url=f"https://example.invalid/pull/{number}")
+        return Pr(number, "open", False, frozenset(), None, None, url=f"https://example.invalid/pull/{number}", head=head, base=base, draft=self.draft_answer)
 
     def update_pr(self, number, pause, *, body=None, close=False):
         pause()

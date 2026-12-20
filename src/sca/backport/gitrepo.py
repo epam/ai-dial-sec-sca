@@ -36,6 +36,12 @@ class Git:
     def __call__(self, *args: str) -> str:
         return self.raw(*args).stdout.decode("utf-8", "replace").strip()
 
+    def blob(self, sha: str) -> bytes:
+        return self.raw("cat-file", "blob", sha).stdout
+
+    def tree_of(self, rev: str) -> str:
+        return self("rev-parse", f"{rev}^{{tree}}")
+
     def lines(self, *args: str) -> list[str]:
         out = self(*args)
         return out.split("\n") if out else []  # newline only: a path may hold U+0085, U+2028 or U+2029, which ``splitlines`` would cut

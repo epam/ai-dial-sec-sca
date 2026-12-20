@@ -9,12 +9,23 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
-from ..transport import BACKOFF, MAX_WAIT, RETRIES, Response, Transport, parse_error, rate_limited, urllib_transport, wait_of  # noqa: F401
+from .. import transport
+from ..transport import BACKOFF, MAX_WAIT, RETRIES, Response, Transport, parse_error, urllib_transport  # noqa: F401
 from . import ForgeError
 
 API = "https://api.github.com"
 PAGES = 1000  # the pages of one listing read at most
 NEXT = re.compile(r'<([^>]+)>;\s*rel="next"')
+
+
+def rate_limited(response: Response) -> bool:
+    """The rule of ``transport`` and GitHub's ``x-ratelimit-remaining: 0``."""
+    return transport.rate_limited(response, lambda r: r.headers.get("x-ratelimit-remaining") == "0")
+
+
+def wait_of(response: Response, retry: int, now: float) -> float:
+    """The wait of ``transport`` and, without a ``retry-after``, the time to GitHub's ``x-ratelimit-reset``."""
+    return transport.wait_of(response, retry, now, lambda r, n: max(0.0, float(r.headers["x-ratelimit-reset"]) - n) if r.headers.get("x-ratelimit-reset") else None)
 
 
 class GitHubError(ForgeError):

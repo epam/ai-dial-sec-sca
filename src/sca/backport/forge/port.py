@@ -73,7 +73,7 @@ class Pr:
     head_sha: str | None
     merge_sha: str | None = None
     url: str = ""
-    body: str = ""  # the text as stored, byte for byte (the marker is its last line)
+    body: str | None = ""  # the text as stored, byte for byte (the marker is its last line); None: the host holds none
     head: str = ""  # the head branch
     base: str = ""  # the base branch
     same_repo: bool = True  # the head branch is in this repo (not a fork)
@@ -97,6 +97,12 @@ GREEN, RED, PENDING = "green", "red", "pending"
 IDENTICAL, AHEAD, BEHIND, DIVERGED = "identical", "ahead", "behind", "diverged"  # ``Forge.relation``
 
 
+class Objects(Protocol):
+    """The verified scratch repo a branch is written from."""
+    def blob(self, sha: str) -> bytes: ...
+    def tree_of(self, rev: str) -> str: ...
+
+
 class Forge(Protocol):
     """Read-only; every job holds one. ``repo`` is the opaque id the documents carry."""
     repo: str
@@ -114,7 +120,8 @@ class Forge(Protocol):
         """The tip of a branch that must be there: the error of the host (a ``ForgeError``) when it is not."""
     def list_branches(self, prefix: str) -> dict[str, str]: ...
     def list_tags(self) -> list[str]: ...
-    def read_file(self, ref: str, path: str) -> bytes | None: ...
+    def read_file(self, ref: str, path: str, required: bool = False) -> bytes | None:
+        """The file at ``ref``; None when it is not there, or with ``required`` the error of the host (a ``ForgeError``)."""
     def list_tree(self, ref: str) -> Tree: ...
     def read_blob(self, sha: str) -> bytes: ...
     def commit_tree(self, sha: str) -> str: ...
@@ -131,11 +138,8 @@ class Forge(Protocol):
     def own_comments(self, number: int) -> list[str]:
         """The texts of the comments of the PR written by the identity of the engine."""
 
-    def write_handle(self) -> str | None:
-        """What a branch write needs besides the credential (read with the read credential, before the first write); None when nothing."""
-
-    def ci_states(self, branch: str, shas: Sequence[str]) -> list[Ci]:
-        """The CI record of each commit over the required checks of ``branch``."""
+    def ci_states(self, base_branch: str, pr: Pr, base_sha: str) -> tuple[Ci, Ci]:
+        """The CI record of the head of ``pr`` and of ``base_sha`` over the checks the base branch requires."""
     def scan_findings(self, max_age: Any, now: Any) -> Any:
         """The report of the latest scan (``findings.Findings``): missing, stale (with the run id) or the report."""
 
@@ -146,9 +150,11 @@ class ForgeWriter(Protocol):
     def redact(self, text: str | None) -> str | None:
         """``text`` without the write credential."""
 
-    def write_branch(self, name: str, prev: str | None, parent: str, parent_tree: str, commits: Sequence[Any], blob: Callable[[str], bytes],
-                     pause: Callable[[], None], handle: str | None = None) -> str:
-        """Create (``prev`` None) or move the branch ``name`` to a new tip: ``commits`` (verified, oldest first) on ``parent`` (whose tree is ``parent_tree``).
+    def prepare(self) -> None:
+        """What a branch write needs besides the credential, read (with the read credential) before the checks of the plan."""
+
+    def write_branch(self, name: str, prev: str | None, parent: str, source: Objects, commits: Sequence[Any], pause: Callable[[], None]) -> str:
+        """Create (``prev`` None) or move the branch ``name`` to a new tip: ``commits`` (verified, oldest first, their objects in ``source``) on ``parent``.
         The old tip is a lease (``Conflict("lease")``; ``Conflict("exists")`` when a created branch is already there); a tip that does not descend
         from ``prev`` moves the branch by force. Returns the tip."""
     def create_draft_pr(self, head: str, base: str, title: str, body: str, pause: Callable[[], None]) -> Pr:
