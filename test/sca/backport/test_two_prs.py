@@ -4,11 +4,16 @@ between them; scenarios of implementation-plan section 4 that touch the PR count
 from datetime import timedelta
 
 import pytest
-from sim import NAMES, Sim
-from test_scenarios import actions, writes
+from sim import NAMES, READ, Sim
+from test_scenarios import actions
 from worlds import vuln
 
 from sca.backport import state
+
+
+def writes(sim, start):
+    """The calls from ``start`` that are no read (``(method, path)``)."""
+    return [(m, u.split(f"/repos/{sim.fake.repo}/")[-1].removeprefix("https://api.github.com/")) for (m, u), t in list(zip(sim.fake.calls, sim.fake.tokens))[start:] if m != "GET" and t != READ]
 
 
 @pytest.fixture

@@ -46,7 +46,7 @@ class World:
         vulns = vulns or (vuln("CVE-1"),)
         self.fake = FakeGitHub(REPO)
         self.tmp = tempfile.TemporaryDirectory()
-        self.git = self.fake.mirror = Git(self.tmp.name)  # the repo the evaluation reads; ``url`` is its clone url
+        self.git = self.fake.mirror = Git(self.tmp.name, protected=())  # the repo the evaluation reads; ``url`` is its clone url
         self.url = self.tmp.name
         self.git("init", "-q", "--bare")
         self.git("config", "uploadpack.allowFilter", "true")

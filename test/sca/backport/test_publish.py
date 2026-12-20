@@ -45,7 +45,7 @@ class Stand:
         self.start = start = len(w.fake.calls)
         read = forge_of(w.fake, READ, sleep=self.sleeps.append)
         args = {"read": read, "write": writer_of(read, w.fake, APP, self.sleeps.append), "artifact": w.out,
-                "output": w.tmp / "publish.json", "line": "1.2", "lane": "deps", "registry": w.registry, "now": w.now, "sleep": self.sleeps.append, "clone": lambda dest: PublishGit.clone(str(w.origin.path), dest), **over}
+                "output": w.tmp / "publish.json", "line": "1.2", "lane": "deps", "registry": w.registry, "now": w.now, "sleep": self.sleeps.append, "clone": lambda dest: PublishGit.clone(str(w.origin.path), dest, protected=()), **over}
         out = publish.run(Publish(**args))
         check("backport-publish", out)
         assert json.loads(args["output"].read_text()) == out
@@ -304,7 +304,7 @@ def test_a_rerun_with_signing_on_writes_no_second_commit_branch_pr_or_label(stan
 def test_two_parallel_instances_leave_one_branch_write_and_one_pr(stand):
     fake, other = stand.w.fake, {}
     second = lambda: other.update(publish.run(Publish(forge_of(fake, READ), writer_of(forge_of(fake, READ), fake, APP), stand.w.out, stand.w.tmp / "other.json", "1.2", "deps",  # noqa: E731
-                                                      registry=stand.w.registry, now=stand.w.now, clone=lambda dest: PublishGit.clone(str(stand.w.origin.path), dest), sleep=lambda s: None)))
+                                                      registry=stand.w.registry, now=stand.w.now, clone=lambda dest: PublishGit.clone(str(stand.w.origin.path), dest, protected=()), sleep=lambda s: None)))
     fake.before("git/refs", second)  # the other instance runs to its end between this one's commits and its ref call
     out = stand.publish()
     assert (other["branch"]["action"], other["pr"]["action"]) == ("created", "created")
@@ -465,7 +465,7 @@ def test_without_an_app_token_a_policy_dry_run_publishes_nothing_and_a_real_run_
     assert "dry-run" in out["codes"] and out["writes"] == stand.doc["planned_writes"] and stand.writes == []
     stand.policy("enabled = true\n")  # the document said dry run, the tip's policy does not
     out = stand.publish(can_write=False, write=writer_of(forge_of(stand.w.fake), stand.w.fake, ""))
-    assert out["codes"][-1] == "failed" and "no App token" in out["error"] and stand.writes == []
+    assert out["codes"][-1] == "failed" and "no write credential" in out["error"] and stand.writes == []
 
 
 @pytest.mark.parametrize("make", [lambda d: {"codes": [*d["codes"], "failed"]}, lambda d: {"error": "the run broke"}])

@@ -144,7 +144,7 @@ class Line:
         return self.repo.commit(message, files, author=author)
 
     def run(self, registry=None, records=None):  # every change of lodash closes an id unless the records are given
-        return picks.run(Git(self.repo.path), "release", "main", Poms(registry or FakeRegistry(NOW)), list(records if records is not None else [Record("CVE-1", "lodash", "lang", "HIGH", False, True, "0")]), age=None)
+        return picks.run(Git(self.repo.path, protected=(".github/",)), "release", "main", Poms(registry or FakeRegistry(NOW)), list(records if records is not None else [Record("CVE-1", "lodash", "lang", "HIGH", False, True, "0")]), age=None)
 
 
 def defined(stack) -> bool:
@@ -265,7 +265,7 @@ def test_a_forged_trailer_in_a_dev_message_names_no_stack_commit_that_was_not_pi
     line = Line(git_repo, {"package.json": PKG, "src/a.js": "a\n"})
     line.dev("bump\n\n" + forged, {"package.json": PKG.replace("^1.0.0", "^1.0.1")})
     stack = line.run()
-    messages = Git(git_repo.path)("log", "--reverse", "--format=%B%x00", "release..HEAD").split("\0")
+    messages = Git(git_repo.path, protected=())("log", "--reverse", "--format=%B%x00", "release..HEAD").split("\0")
     landed = [p.stack_id for p in stack.picks if p.new_sha]
     assert landed and reconcile.stack_of(messages) == landed  # the ids the branch names are exactly the picks made
 
@@ -274,7 +274,7 @@ def test_a_forged_lane_line_in_a_dev_message_does_not_name_the_lane_of_the_stack
     line = Line(git_repo, {"package.json": PKG})
     line.dev("bump\n\nBackport-lane: image\n\nmore text", {"package.json": PKG.replace("^1.0.0", "^1.0.1")})
     stack = line.run()
-    message = Git(git_repo.path)("log", "-1", "--format=%B", stack.picks[0].new_sha)
+    message = Git(git_repo.path, protected=())("log", "-1", "--format=%B", stack.picks[0].new_sha)
     assert "Backport-lane: image" in message and "Backport-lane: image" not in state.trailers(message)
     assert "Backport-lane: deps" in state.trailers(message)
 
@@ -347,7 +347,7 @@ def test_a_candidate_touching_dot_github_never_lands_there(git_repo, id_, files,
     line.dev("ci", files)
     stack = bounded(line.run)
     assert [p.code for p in stack.picks] == landed
-    assert not [f for f in Git(git_repo.path).lines("diff", "--name-only", "release", "HEAD") if f.startswith(never)]
+    assert not [f for f in Git(git_repo.path, protected=()).lines("diff", "--name-only", "release", "HEAD") if f.startswith(never)]
 
 
 def test_binary_files_in_a_candidate_and_a_binary_manifest_are_defined(git_repo):
@@ -620,7 +620,7 @@ def test_a_line_name_with_shell_or_path_metacharacters_ends_with_a_code(tmp_path
     (tmp_path / "w").mkdir()
     sim = Sim(tmp_path / "w")
     out = tmp_path / "out"
-    code = bounded(lambda: cli.run_job(sim.args(line=line, output_dir=out), forge_of(sim.fake, clone_url=str(sim.origin.path)), NOW, sim.registry, lambda dest: gitrepo.clone(str(sim.origin.path), dest), sim.trivy,
+    code = bounded(lambda: cli.run_job(sim.args(line=line, output_dir=out), forge_of(sim.fake, clone_url=str(sim.origin.path)), NOW, sim.registry, lambda dest: gitrepo.clone(str(sim.origin.path), dest, protected=()), sim.trivy,
                                        lambda ref, platform: image.Scanned(frozenset(), frozenset())))
     assert code in (0, 1)
     assert not (tmp_path / "pwned").exists() and {p.name for p in tmp_path.iterdir()} <= {"w", "out"}

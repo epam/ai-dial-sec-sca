@@ -61,7 +61,7 @@ class World:
         self.work = tmp / "work"
         subprocess.run(["git", "clone", "-q", "--no-checkout", str(sim.origin.path), str(self.work)], check=True, capture_output=True)
         self.git("fetch", "-q", str(self.path), f"refs/heads/{picks.BRANCH}:refs/heads/orig")
-        self.commits = verify.read(PublishGit(self.work), self.base, self.git("rev-parse", "orig"))
+        self.commits = verify.read(PublishGit(self.work, protected=()), self.base, self.git("rev-parse", "orig"))
 
     def git(self, *args: str, input: bytes | None = None, env: dict | None = None) -> str:
         # core.protectNTFS off: a path NTFS cannot hold is still valid in a git tree
@@ -106,7 +106,7 @@ class World:
 
     def scratch(self) -> PublishGit:
         self.n += 1
-        return PublishGit.clone(str(self.sim.origin.path), self.tmp / f"scratch{self.n}")
+        return PublishGit.clone(str(self.sim.origin.path), self.tmp / f"scratch{self.n}", protected=())
 
     def verified(self, path: Path, doc: dict | None = None, dev: str | None = None, app: Identity | None = None, policy: Policy | None = None) -> verify.Verified:
         g = self.scratch()
@@ -183,7 +183,7 @@ def two_picks(w, s):
 
 def produced(w, sha: str, how: str) -> str:
     """The message ``picks.py`` commits for a pick of ``sha`` (``git commit -m`` cleans it up as ``git stripspace`` does)."""
-    g = gitrepo.Git(w.origin)
+    g = gitrepo.Git(w.origin, protected=())
     return g.raw("stripspace", input=picks.message(g, sha, how == "full").encode()).stdout.decode()
 
 
@@ -377,7 +377,7 @@ def partly_in_base(repo, base_text: str, release_text: str, dev_text: str, attri
     line.base("release fix", {"package.json": release_text})
     dev = line.dev("bump a and b", {"package.json": dev_text, "poetry.lock": "lock 2\n"})
     stack = line.run()
-    g = gitrepo.Git(repo.path)
+    g = gitrepo.Git(repo.path, protected=())
     assert [p.code for p in stack.picks] == ["picked: full"]
     return g, dev, stack.base, verify.read(g, stack.base, stack.head)
 
@@ -418,7 +418,7 @@ def test_a_repo_merge_driver_does_not_change_the_verify_result(git_repo, tmp_pat
     the worktree's and the index's, never the tree's: a clone without checkout is immune, one with a checkout is not); the clone's ``info/attributes`` wins."""
     base, release, dev_text = manifest_a_b("1.0.0", "1.0.0"), manifest_a_b("1.0.1", "1.0.0"), manifest_a_b("1.0.1", "1.0.1", "2")
     g, dev, base_sha, commits = partly_in_base(git_repo, base, release, dev_text, attributes=f"package.json {driver}\n")
-    scratch = PublishGit.clone(str(git_repo.path), tmp_path / "scratch")
+    scratch = PublishGit.clone(str(git_repo.path), tmp_path / "scratch", protected=())
     verify.check_pick(scratch, base_sha, commits, dev)
     scratch.raw("checkout", "-q", "--detach", base_sha)  # a worktree with the repo's .gitattributes
     verify.check_pick(scratch, base_sha, commits, dev)
@@ -530,7 +530,7 @@ def test_paths_are_read_with_nul_separators_never_c_quoted(world):
     s = world.stack()
     odd = ['q"x/package.json', "b\\s/package.json", "t\tab/package.json", "\u00e9/package.json", "nl\n/package.json"]
     path = world.build([{**s[0], "changes": {**s[0]["changes"], **{p: ("100644", world.blob(p)) for p in odd}}}, s[1]])
-    g = PublishGit.clone(str(world.sim.origin.path), world.tmp / "nul-separated")
+    g = PublishGit.clone(str(world.sim.origin.path), world.tmp / "nul-separated", protected=())
     commits = verify.read(g, world.base, bundle.unpack(g, path, world.base))
     assert set(odd) <= {e.path for e in commits[0].entries}
 
@@ -552,7 +552,7 @@ def test_hostile_repo_config_and_attributes_are_never_read(tmp_path):
     sim.sync()
     doc = sim.run()
     assert len(doc["stack"]) == 1, (doc["codes"], doc.get("error"))
-    g = PublishGit.clone(str(sim.origin.path), tmp_path / "scratch")
+    g = PublishGit.clone(str(sim.origin.path), tmp_path / "scratch", protected=())
     command = f"sh {spy.as_posix()}"
     for key, value in (("filter.spy.clean", command), ("filter.spy.smudge", command), ("diff.spy.textconv", command), ("diff.spy.command", command),
                        ("merge.spy.driver", command), ("core.fsmonitor", spy.as_posix()), ("core.hooksPath", (tmp_path / "hooks").as_posix())):
@@ -566,7 +566,7 @@ def test_hostile_repo_config_and_attributes_are_never_read(tmp_path):
     commits = verify.read(g, base, bundle.unpack(g, sim.out / "stack.bundle", base))
     verify.verify(g, doc, commits, dev_sha=doc["dev"]["sha"], policy=Policy(), protected=PROTECTED, age=hygiene.Age(sim.registry, 3, NOW))
     assert not (tmp_path / "SPY").exists()
-    gitrepo.Git(g.path).raw("fetch", "-q", str(sim.out / "stack.bundle"), f"refs/heads/{picks.BRANCH}:refs/spied")  # the spies are live
+    gitrepo.Git(g.path, protected=()).raw("fetch", "-q", str(sim.out / "stack.bundle"), f"refs/heads/{picks.BRANCH}:refs/spied")  # the spies are live
     assert (tmp_path / "SPY").exists()
 
 
@@ -580,7 +580,7 @@ def test_git_runs_with_its_own_config_and_no_token_in_the_environment(monkeypatc
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.hooksPath")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "/evil")
     monkeypatch.setenv("GIT_ALTERNATE_OBJECT_DIRECTORIES", "/evil")
-    g = PublishGit(tmp_path, github.auth("read-token"))
+    g = PublishGit(tmp_path, github.auth("read-token"), protected=())
     g.raw("init", "-q")
     g.raw("status", "--porcelain", auth=True)
     (plain, env), (_, authed) = seen
@@ -594,12 +594,12 @@ def test_git_runs_with_its_own_config_and_no_token_in_the_environment(monkeypatc
 
 def test_no_transport_is_allowed_unless_the_call_names_one(git_repo, tmp_path):
     git_repo.commit("one", {"a": "1"})
-    g = PublishGit(tmp_path)
+    g = PublishGit(tmp_path, protected=())
     g.raw("init", "-q")
     assert g.raw("fetch", "-q", str(git_repo.path), "main", check=False).returncode
     assert g.raw("fetch", "-q", str(git_repo.path), "main", allow="file").returncode == 0
     with pytest.raises(InfraError):
-        PublishGit.clone(str(tmp_path / "absent"), tmp_path / "clone")
+        PublishGit.clone(str(tmp_path / "absent"), tmp_path / "clone", protected=())
 
 
 def test_the_messages_are_the_producers_templates(world, iworld):
@@ -631,7 +631,7 @@ def test_a_pick_of_a_dev_commit_the_producer_holds_is_refused(world, hold):
     changes, how = HOLDS[hold]
     dev = world.side(f"held-{str(hold).replace(' ', '-').strip('()')}", (lodash("4.17.15"), "Dev <dev@example.com>"), (changes, "Dev <dev@example.com>"))
     pick = {"message": produced(world, dev, how), "author": "Dev <dev@example.com>",
-            "changes": {p: ("100644", world.blob(t)) for p, t in changes.items() if files.is_dep(p)}}
+            "changes": {p: ("100644", world.blob(t)) for p, t in changes.items() if files.is_dep(p, ())}}
     doc = {**world.doc, "stack": [f"{dev}:{how}"], "lockfiles": []}
     if hold is None:
         assert world.verified(world.build([pick]), doc, dev=dev).commits
@@ -690,7 +690,7 @@ def test_picks_are_bytes_under_a_gitattributes_eol_rule(tmp_path, base_attribute
     sim.sync()
     doc = sim.run()
     assert len(doc["stack"]) == 1, (doc["codes"], doc.get("error"))
-    g = PublishGit.clone(str(o.path), tmp_path / "scratch")
+    g = PublishGit.clone(str(o.path), tmp_path / "scratch", protected=())
     base = doc["base"]["sha"]
     commits = verify.read(g, base, bundle.unpack(g, sim.out / "stack.bundle", base))
     verify.verify(g, doc, commits, dev_sha=doc["dev"]["sha"], policy=Policy(), protected=PROTECTED, age=hygiene.Age(sim.registry, 3, NOW))

@@ -24,7 +24,7 @@ from . import hygiene, majors
 from .change import major_of
 from .files import ecosystem, is_dep, matches
 from .findings import Record
-from .gitrepo import Git
+from .gitrepo import AUTHOR, Git
 from .gradle import RE_SUBSTITUTED, Poms, declared
 from .locks.parse import LockError, parse, requirers
 from .locks.solver import UNSATISFIABLE, Locks
@@ -33,7 +33,6 @@ from .registry import RegistryError
 
 LANE = "Backport-lane: deps"
 LOCK_ONLY = "Lock-only (transitive)"  # the line of the message of a bump that changes lockfiles only
-AUTHOR = "sca-backport <sca-backport@users.noreply.github.com>"
 REASONS = {NO_FIXED_VERSION: "no-fix", NEEDS_MAJOR: "major-only", VERSION_UNPARSABLE: "version-unparsable"}
 SUPPORTED = ("package.json", "pyproject.toml", "requirements*.txt", "constraints*.txt")
 LOCK_NAMES = {"package.json": ("package-lock.json", "npm-shrinkwrap.json"), "pyproject.toml": ("poetry.lock", "uv.lock")}
@@ -647,7 +646,7 @@ def land(g: Git, bump: Bump, prev: str, locks: Locks | None, lockfiles: list[str
     g("commit", "-q", "--author", AUTHOR, "-m", message(bump.pkg, bump.old, bump.new, bump.ids, moved, bump.transitive))
     sha = g("rev-parse", "HEAD")
     files = g.lines("diff", "--name-only", "--no-renames", f"{sha}^1", sha)
-    if hold := hygiene.judge(g, sha, files, majors.diff(g, sha, [f for f in files if is_dep(f)], poms), sources, age):
+    if hold := hygiene.judge(g, sha, files, majors.diff(g, sha, [f for f in files if is_dep(f, g.protected)], poms), sources, age):
         bump.until = hold.until
         return undo(f"hold: {hold.code}", hold.detail)
     for lock in lockfiles if locks else ():

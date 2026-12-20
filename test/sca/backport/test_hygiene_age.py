@@ -74,7 +74,7 @@ def test_new_id_is_quiet_when_the_ids_are_in_the_base_scan_and_drops_the_lane_at
 
 
 def lane(line, fake):
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     poms = Poms(fake)
 
     def build(held):
@@ -94,7 +94,7 @@ def test_new_id_with_the_pick_loop_holds_the_pick_that_introduced_the_package_an
     codes = [(p.sha, p.code, p.detail) for p in built.stack.picks]
     if always:  # no commit to blame: the whole lane is dropped, Base is the tree
         assert info.dropped and codes == [(a, "hold: new-id", ("CVE-X",)), (b, "hold: new-id", ("CVE-X",))]
-        assert Git(line.repo.path)("rev-parse", "HEAD") == built.stack.base
+        assert Git(line.repo.path, protected=())("rev-parse", "HEAD") == built.stack.base
     else:
         assert (info.rounds, info.dropped, info.held) == (1, False, {b: ("CVE-X",)})
         assert [c[:2] for c in codes] == [(a, "picked: full"), (b, "hold: new-id")]

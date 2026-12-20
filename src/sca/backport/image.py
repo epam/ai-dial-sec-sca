@@ -16,10 +16,9 @@ from pathlib import Path
 from sca.rules import norm
 
 from .findings import Record
-from .gitrepo import Git
+from .gitrepo import AUTHOR, Git
 from .registry import DIGEST, NAME, TAG, Denied, RegistryError, Truncated
 
-AUTHOR = "sca-backport <sca-backport@users.noreply.github.com>"
 FROM = re.compile(r"(\s*FROM\s+)(\S.*?)(\s*)", re.IGNORECASE)
 PATCH = re.compile(r"(\d+)\.(\d+)\.(\d+)([-_+].*)?")
 VAR = re.compile(r"\$(\w+)|\$\{(\w+)(?:(:?[-+])([^}$]*))?\}")

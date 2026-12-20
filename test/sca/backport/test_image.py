@@ -83,7 +83,7 @@ def repo(git_repo, files):
             target.write_bytes(content if isinstance(content, bytes) else content.encode())
     git_repo.git("add", "-A")
     git_repo.git("commit", "-q", "-m", "base")
-    return Git(git_repo.path), git_repo.git("rev-parse", "HEAD")
+    return Git(git_repo.path, protected=()), git_repo.git("rev-parse", "HEAD")
 
 
 def os_rec(id_, images=(), fixed="1.1", cls="os"):
@@ -526,7 +526,7 @@ def test_a_symlinked_dockerfile_and_dotted_paths_are_refused(git_repo):
     git_repo.git("add", "Dockerfile.real")
     git_repo.git("commit", "-q", "-m", "x")
     base = git_repo.git("rev-parse", "HEAD")
-    assert "Dockerfile" not in image.tree(Git(git_repo.path), base) and "Dockerfile.real" in image.tree(Git(git_repo.path), base)
+    assert "Dockerfile" not in image.tree(Git(git_repo.path, protected=()), base) and "Dockerfile.real" in image.tree(Git(git_repo.path, protected=()), base)
     assert image.safe("a/b/Dockerfile") and not image.safe("../Dockerfile") and not image.safe("a/../Dockerfile") and not image.safe("a//b") and not image.safe("./a")
     assert image.discover("x", ["../Dockerfile", "a/../Dockerfile"], lambda p: "") == (None, "image: no-dockerfile")
 

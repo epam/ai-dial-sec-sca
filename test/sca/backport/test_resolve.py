@@ -40,7 +40,7 @@ def versions(git_repo):
         git_repo.commit("base", base)
         b = git_repo.git("rev-parse", "HEAD")
         git_repo.commit("head", head | {"marker": "head\n"})
-        g = Git(git_repo.path)
+        g = Git(git_repo.path, protected=())
         return resolve.read(g, b, gradle), resolve.read(g, "HEAD", gradle)
     return read
 
@@ -136,7 +136,7 @@ def gradle_repo(git_repo):
     git_repo.commit("base", GRADLE | {"gradle.properties": "v=1\n"})
     base = git_repo.git("rev-parse", "HEAD")
     git_repo.commit("head", {"gradle.properties": "v=2\n"})
-    return Git(git_repo.path), base
+    return Git(git_repo.path, protected=()), base
 
 
 def test_the_generated_gradle_lockfiles_give_the_versions_and_stay_out_of_the_repo(git_repo):
@@ -157,7 +157,7 @@ def test_the_generated_gradle_lockfiles_give_the_versions_and_stay_out_of_the_re
 def test_a_tree_without_a_gradle_build_is_not_resolved(git_repo):
     git_repo.commit("x", {"package.json": "{}"})
     gen = Generator()
-    assert resolve.Gradle(gen).lockfiles(Git(git_repo.path), "HEAD") == {} and gen.trees == []
+    assert resolve.Gradle(gen).lockfiles(Git(git_repo.path, protected=()), "HEAD") == {} and gen.trees == []
 
 
 @pytest.mark.parametrize("reason", [resolve.GRADLE_FAILED, resolve.RATE_LIMIT])
@@ -285,7 +285,7 @@ def script_repo(git_repo, gradlew):
     git_repo.commit("gradle", GRADLE | {"gradlew": gradlew, "gradle/wrapper/gradle-wrapper.properties": "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.10-bin.zip\n"})
     git_repo.git("update-index", "--chmod=+x", "gradlew")
     git_repo.git("commit", "-q", "-m", "exec")
-    return Git(git_repo.path)
+    return Git(git_repo.path, protected=())
 
 
 def script_env(tmp_path):
@@ -394,7 +394,7 @@ def test_a_pin_moved_to_a_safe_pin_closes_and_a_lock_entry_removed_still_closes(
 
 def build_repo(git_repo):
     git_repo.commit("base", GRADLE | {"versions.properties": "a=1\n", "build-logic/settings.gradle.kts": "x\n", "build-logic/src/Plugin.kt": "1\n", "app/src/App.java": "1\n", "docs/readme.md": "1\n"})
-    return Git(git_repo.path)
+    return Git(git_repo.path, protected=())
 
 
 @pytest.mark.parametrize(("path", "again"), [("versions.properties", True), ("build-logic/src/Plugin.kt", True), ("libs.versions.toml", True), ("app/src/App.java", False), ("docs/readme.md", False)])
@@ -464,7 +464,7 @@ def lfs_repo(git_repo):
     store.mkdir(parents=True)
     (store / oid).write_bytes(data)
     git_repo.commit("lfs", GRADLE | {".gitattributes": "*.jar filter=lfs diff=lfs merge=lfs -text\n", "gradle/wrapper/gradle-wrapper.jar": pointer})
-    return Git(git_repo.path)
+    return Git(git_repo.path, protected=())
 
 
 @pytest.mark.skipif(subprocess.run(["git", "lfs", "version"], capture_output=True, check=False).returncode != 0, reason="git-lfs")
@@ -573,7 +573,7 @@ def credited(git_repo, base, steps, ids=("CVE-1",), pkg="lodash"):
     for i, files in enumerate(steps):
         git_repo.commit(f"step {i}", files)
         shas.append((f"s{i}:full", git_repo.git("rev-parse", "HEAD")))
-    return resolve.credit(Git(git_repo.path), [rec(i, pkg) for i in ids], ids, b, shas)
+    return resolve.credit(Git(git_repo.path, protected=()), [rec(i, pkg) for i in ids], ids, b, shas)
 
 
 def test_a_lock_only_step_is_credited_by_the_versions_its_lockfile_resolves(git_repo):
@@ -600,4 +600,4 @@ def test_an_id_with_no_record_to_judge_is_not_credited_to_the_first_step(git_rep
     git_repo.commit("base", {"package-lock.json": npm_lock(lodash="4.17.15")})
     b = git_repo.git("rev-parse", "HEAD")
     git_repo.commit("step", {"other": "x\n"})
-    assert resolve.credit(Git(git_repo.path), [], ["CVE-9"], b, [("s0:full", git_repo.git("rev-parse", "HEAD"))]) == {}
+    assert resolve.credit(Git(git_repo.path, protected=()), [], ["CVE-9"], b, [("s0:full", git_repo.git("rev-parse", "HEAD"))]) == {}

@@ -31,7 +31,7 @@ def chain(g: Git, merge_base: str, dev: str) -> list[tuple[str, list[str]]]:
 
 def find(g: Git, base: str, dev: str) -> Candidates:
     merge_base = g("merge-base", base, dev)
-    return Candidates(merge_base, tuple(sorted(sha for sha, paths in chain(g, merge_base, dev) if any(map(is_dep, paths)))))
+    return Candidates(merge_base, tuple(sorted(sha for sha, paths in chain(g, merge_base, dev) if any(is_dep(p, g.protected) for p in paths))))
 
 
 def named(messages: list[str]) -> set[str]:

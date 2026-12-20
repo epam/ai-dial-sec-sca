@@ -268,6 +268,14 @@ class GitHubWriter:
         self.call(pause, "POST", f"issues/{number}/comments", {"body": text})
 
 
+def add_arguments(parser, publish: bool = False) -> None:
+    """The arguments of this adapter: the App whose commits are the engine's own (``--app-slug``, with ``--app-user-id`` on a publish)."""
+    group = parser.add_argument_group("github", CREDENTIALS if publish else None)
+    group.add_argument("--app-slug", help="the write identity: " + ("the published commits are authored by it" if publish else "its commits are the backport's own"))
+    if publish:
+        group.add_argument("--app-user-id", type=int, help="the id of the write identity (its noreply email); default: read from the host with the read credential")
+
+
 def reader(args, publish: bool = False) -> GitHubForge:
     """The read side from the CLI inputs and the environment; ``Setup`` (text, short text for the outputs) when a credential or the repo is missing."""
     token = os.environ.get("GITHUB_TOKEN") if publish else os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
@@ -275,6 +283,8 @@ def reader(args, publish: bool = False) -> GitHubForge:
         raise Setup("set GITHUB_TOKEN (reads)" if publish else "no token, set GH_TOKEN or GITHUB_TOKEN", "no GITHUB_TOKEN")
     if not args.repo:
         raise Setup("no repo, give --repo", "no repo")
+    if publish and not args.app_slug:
+        raise Setup("no App, give --app-slug", "no app slug")
     return GitHubForge(GitHub(token), args.repo, getattr(args, "app_slug", None), getattr(args, "app_user_id", None), token, None if publish else getattr(args, "clone_url", None),
                        getattr(args, "scan_workflow", "sca-scan.yml"), getattr(args, "scan_artifact", "sca-report"), getattr(args, "dev_branch", "development"))
 

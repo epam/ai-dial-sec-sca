@@ -58,7 +58,7 @@ def test_replay_wire_equals_golden(case: Path, tmp_path: Path) -> None:
 def test_frozen_repo_holds_what_the_run_needs(case: Path, tmp_path: Path) -> None:
     """The shallow repo has the shas of Base and Dev and no object is missing in it (a boundary that moved fails here, loudly)."""
     meta = json.loads((case / "cassette.json").read_text("utf-8"))["meta"]
-    g = Git(replay.thaw(case, tmp_path))
+    g = Git(replay.thaw(case, tmp_path), protected=())
     for sha in (meta["base"], meta["dev"]):
         assert g("cat-file", "-t", sha) == "commit"
     g.raw("fsck", "--connectivity-only")
@@ -177,7 +177,7 @@ def test_freeze_and_thaw_give_a_shallow_repo_with_the_same_shas(tmp_path: Path) 
     case = tmp_path / "case"
     replay.freeze(r.path, {"release-1.0": base, "development": dev}, case / "git")
     (tmp_path / "t").mkdir()
-    g = Git(replay.thaw(case, tmp_path / "t"))
+    g = Git(replay.thaw(case, tmp_path / "t"), protected=())
     assert g("rev-parse", "refs/heads/release-1.0") == base and g("rev-parse", "refs/heads/development") == dev
     assert g("merge-base", base, dev) == mb and g("cat-file", "-t", mb) == "commit"
     assert (case / "git" / "shallow").read_text().split() and g.raw("cat-file", "-e", mb + "~1", check=False).returncode != 0  # cut above the merge base

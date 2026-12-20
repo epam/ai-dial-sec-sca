@@ -430,7 +430,7 @@ def replay(case: Path, output: Path, tmp: Path) -> list[dict]:
     def clone(dest: Path) -> Git:
         if bare is None:
             raise Unrecorded("the run cloned the repo, the case has no frozen git data")
-        return gitrepo.clone(str(bare), dest)
+        return gitrepo.clone(str(bare), dest, protected=(".github/",))
 
     return run(case, cassette, transport, transport, clone, replay_runner(cassette), replay_images(cassette), replay_locks(cassette), output)
 
@@ -449,7 +449,7 @@ def record(case: Path) -> None:
 
     def clone(dest: Path) -> Git:
         cloned.append(dest)
-        return gitrepo.clone(url, dest, token)
+        return gitrepo.clone(url, dest, token, protected=(".github/",))
 
     transport_gh = record_http(cassette, urllib_transport)
     live = run(case, cassette, transport_gh, record_http(cassette, registry_transport), clone, record_runner(cassette, ownscan.trivy_runner()),
@@ -459,7 +459,7 @@ def record(case: Path) -> None:
         sys.exit(f"the live run failed, nothing written: {[d.get('error') for d in live]}")
     if cloned:  # the clone of the run is gone with its temporary directory: the frozen repo is cut from a new one (same shas)
         doc = live[0]
-        since = freeze(gitrepo.clone(url, tmp / "full", token).path, {f"release-{meta['line']}": doc["base"]["sha"], meta["dev_branch"]: doc["dev"]["sha"]}, case / "git")
+        since = freeze(gitrepo.clone(url, tmp / "full", token, protected=()).path, {f"release-{meta['line']}": doc["base"]["sha"], meta["dev_branch"]: doc["dev"]["sha"]}, case / "git")
         cassette.meta |= {"base": doc["base"]["sha"], "dev": doc["dev"]["sha"], "shallow_exclude": since}
     cassette.save()
     out = case / "golden"

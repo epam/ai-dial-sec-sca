@@ -65,8 +65,8 @@ def lockfiles(stack: Stack | None, bumps: Bumps) -> list[dict]:
              "entries_without_integrity": x["entries_without_integrity"], **{k: x[k] for k in ("npm_major_source", "python_source") if x.get(k)}} for x in stack.lockfiles]
 
 
-def file_class(path: str) -> str:
-    return "lockfile" if is_lock(path) else "manifest" if is_dep(path) else "Dockerfile" if DOCKERFILE.fullmatch(path) else "other"
+def file_class(path: str, protected: tuple[str, ...]) -> str:
+    return "lockfile" if is_lock(path) else "manifest" if is_dep(path, protected) else "Dockerfile" if DOCKERFILE.fullmatch(path) else "other"
 
 
 def skipped_inputs(g: Git, stack: Stack | None, bumps: Bumps, base: str, dev: str) -> list[dict]:
@@ -76,7 +76,7 @@ def skipped_inputs(g: Git, stack: Stack | None, bumps: Bumps, base: str, dev: st
     out = []
     for item, code, files, sha in items:
         hunks = [l for l in g.lines("diff-tree", "-p", "-U0", "--no-renames", f"{sha}^1", sha, "--", *files) if l.startswith("@@")][:HUNKS] if sha and files else []
-        out.append({"item": item, "code": code, "base_sha": base, "dev_sha": dev, "file_class": file_class(posixpath.normpath(files[0])) if files else "other", "hunks": hunks})
+        out.append({"item": item, "code": code, "base_sha": base, "dev_sha": dev, "file_class": file_class(posixpath.normpath(files[0]), g.protected) if files else "other", "hunks": hunks})
     return out
 
 

@@ -28,14 +28,17 @@ MATRIX = (evaluate.RUN, evaluate.OWN_SCAN, evaluate.REFRESH_BODY, evaluate.CLOSE
 JOBS = {
     "evaluate": "decide whether the lanes of a line need a run (need hash, triggers, evaluate.json)",
     "run": "build the backport of a line, one directory per lane: deps/, image/ (backport.json, pr-body.md, stack.bundle)",
-    "publish": f"verify the result and write the branch and the draft PR of each lane ({github.CREDENTIALS})",
+    "publish": "verify the result and write the branch and the draft PR of each lane (the credentials are those of the forge adapter)",
     "summary": "one row per line for the job summary",
 }
 
 
-def add_forge(parser: argparse.ArgumentParser) -> None:
+def add_forge(parser: argparse.ArgumentParser, publish: bool = False) -> None:
+    """``--forge`` and ``--repo``; every adapter registers the arguments of its own (its identity, its credentials) next to them."""
     parser.add_argument("--forge", required=True, choices=sorted(ADAPTERS), help="the host of the repo")
     parser.add_argument("--repo", required=True, help="owner/name")
+    for adapter in ADAPTERS.values():
+        adapter.add_arguments(parser, publish)
 
 
 def add_inputs(parser: argparse.ArgumentParser) -> None:
@@ -47,7 +50,6 @@ def add_inputs(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--scan-workflow", default="sca-scan.yml")
     parser.add_argument("--scan-artifact", default="sca-report")
     parser.add_argument("--scan-max-age-hours", type=float, default=48)
-    parser.add_argument("--app-slug", help="the write identity: its commits are the backport's own")
     parser.add_argument("--policy", type=Path, help="a local policy file instead of the policy file of the repo at Dev")
     parser.add_argument("--clone-url", help="where to clone from (default: the repo on the host)")
 
@@ -69,12 +71,10 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def add_publish_arguments(parser: argparse.ArgumentParser) -> None:
-    """Reads (and the scratch clone) use the read credential, writes only the write credential (``github.CREDENTIALS``)."""
+    """Reads (and the scratch clone) use the read credential, writes only the write credential (the adapter says which in its help)."""
     parser.add_argument("--artifact-dir", type=Path, required=True, help="the output of `sca backport run`: deps/ and image/ with backport.json, pr-body.md, stack.bundle")
-    add_forge(parser)
+    add_forge(parser, publish=True)
     parser.add_argument("--line", required=True, help="the line X.Y the run built; the documents must be of it")
-    parser.add_argument("--app-slug", required=True, help="the write identity: the published commits are authored by it")
-    parser.add_argument("--app-user-id", type=int, help="the id of the write identity (its noreply email); default: read from the host with the read credential")
     parser.add_argument("--dev-branch", default="development", help="the dev sha of the document must be on it")
     parser.add_argument("--dry-run", action="store_true", help="verify and list the planned writes in publish.json, write nothing")
     parser.add_argument("--policy", type=Path, help="a local policy file instead of the policy file of the repo at the dev branch tip")
@@ -121,7 +121,7 @@ def prepare(args: argparse.Namespace, forge: Forge | None, now: datetime | None,
         return pol, None, forge, registry
     found = forge.scan_findings(timedelta(hours=args.scan_max_age_hours), now)
     lines = tuple(args.lines.split(",")) if args.lines else None
-    fetch = gitrepo.partial(*forge.remote())
+    fetch = gitrepo.partial(*forge.remote(), protected=forge.limits().protected_paths)
     return pol, evaluate.Run(forge, pol, found, args.dev_branch, dev, now, fetch, lines, args.force,
                              base_images=lambda base, images, own: baseimage.fill(forge, base, images, registry, own)), forge, registry
 
@@ -181,7 +181,7 @@ def run_job(args: argparse.Namespace, forge: Forge | None = None, now: datetime 
     gpr = {k: v for k, v in os.environ.items() if k.startswith("GPR_")}
     locks = locks or Locks(python=(entry.toolchain.get("python") if entry else None), env=gpr)
     gradle = gradle or resolve.script_generator(gpr)
-    docs = job.execute(job.Job(forge, args.line, run, clone or (lambda dest: gitrepo.clone(url, dest, auth)), registry,
+    docs = job.execute(job.Job(forge, args.line, run, clone or (lambda dest: gitrepo.clone(url, dest, auth, protected=forge.limits().protected_paths)), registry,
                                runner or ownscan.trivy_runner(args.cache_dir, version=args.trivy_version), scan_image or functools.partial(image.trivy_scan, cache_dir=args.cache_dir), args.output_dir, locks,
                                args.min_release_age_days, args.trivy_version, args.dry_run, gradle, auth))
     for doc in docs:
@@ -219,7 +219,7 @@ def publish_job(args: argparse.Namespace, read: Forge | None = None, write: Any 
     for lane in policy.LANES:  # deps, then image: a failure of one lane leaves the other published
         (args.output_dir / lane).mkdir(parents=True, exist_ok=True)
         outs.append(publish.run(publish.Publish(read, write, args.artifact_dir / lane, args.output_dir / lane / "publish.json",
-                                                args.line, lane, clone=clone or (lambda dest: publish.PublishGit.clone(url, dest, auth)), sleep=sleep,
+                                                args.line, lane, clone=clone or (lambda dest: publish.PublishGit.clone(url, dest, auth, protected=read.limits().protected_paths)), sleep=sleep,
                                                 dev_branch=args.dev_branch, dry_run=args.dry_run, can_write=can_write, policy=args.policy, registry=registry or Registry(),
                                                 min_age_days=args.min_release_age_days, now=now or datetime.now(UTC))))
     for out in outs:

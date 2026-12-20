@@ -31,14 +31,14 @@ SRC = None  # the fake takes no objects
 
 
 def commit(tree="t1", path="package.json", message="bump"):
-    return SimpleNamespace(tree=tree, message=message, entries=(SimpleNamespace(path=path),))
+    return SimpleNamespace(tree=tree, message=message, entries=(SimpleNamespace(path=path),), author_date="2026-01-02T03:04:05Z", committer_date="2026-01-02T03:04:05Z")
 
 
 def stand():
     f = FakeForge()
     f.branches["release-1.2"] = f.root = "r" * 40
     f.commits[f.root] = {"parents": (), "tree": "t0", "message": "root", "own": False}
-    return f, Guarded(f, (".github/",), "1.2", "deps")
+    return f, Guarded(f, f.limits().protected_paths, "1.2", "deps")
 
 
 def admitted(f, w):
@@ -73,8 +73,8 @@ def test_a_pr_is_a_draft_with_its_marker_and_a_second_for_the_head_is_refused():
 @pytest.mark.parametrize("call", [
     lambda w, f: w.write_branch("release-1.2", f.root, f.root, SRC, [commit()], NOW),
     lambda w, f: w.write_branch("development", None, f.root, SRC, [commit()], NOW),
-    lambda w, f: w.write_branch("sca-backport/deps/release-1.2", None, f.root, SRC, [commit(path=".github/workflows/ci.yml")], NOW),
-    lambda w, f: w.write_branch("sca-backport/deps/release-1.2", None, f.root, SRC, [commit(path=".GitHub/workflows/ci.yml")], NOW),
+    lambda w, f: w.write_branch("sca-backport/deps/release-1.2", None, f.root, SRC, [commit(path=".forge-ci/workflows/ci.yml")], NOW),
+    lambda w, f: w.write_branch("sca-backport/deps/release-1.2", None, f.root, SRC, [commit(path=".Forge-CI/workflows/ci.yml")], NOW),
     lambda w, f: w.create_draft_pr("sca-backport/deps/release-1.2", "main", "t", "b", NOW),
     lambda w, f: w.create_draft_pr("feature/x", "release-1.2", "t", "b", NOW),
     lambda w, f: w.set_label(1, state.HOLD, True, NOW),

@@ -119,7 +119,7 @@ def project(git_repo, tmp_path, case):
 
 def run(line, case):
     records = [Record("CVE-1", "ms" if case.name == "npm" else "six", "lang", "HIGH", False, True, "0")]  # every change of the dependency closes an id (G13)
-    return picks.run(Git(line.repo.path), "release", "main", Poms(FakeRegistry(NOW)), records, locks=case.locks())
+    return picks.run(Git(line.repo.path, protected=()), "release", "main", Poms(FakeRegistry(NOW)), records, locks=case.locks())
 
 
 def test_a_real_lock_is_consistent_and_regeneration_keeps_its_entries(git_repo, tmp_path, case):

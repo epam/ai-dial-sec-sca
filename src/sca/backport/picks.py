@@ -111,7 +111,7 @@ def would_close(g: Git, sha: str, changes: list[Change], records: list[Record], 
     return sorted(ids), sorted(via)
 
 
-def apply(g: Git, pick: Pick, changes: list[Change], records: list[Record], live=is_dep, regen=None) -> None:
+def apply(g: Git, pick: Pick, changes: list[Change], records: list[Record], live, regen=None) -> None:
     """Apply ``pick`` on HEAD; fills the code and the result. ``live`` names the dependency files of the ecosystems whose lane runs;
     ``regen(path)`` regenerates a lockfile that kept the Base side and returns the failure, or None."""
     sha, prev = pick.sha, g("rev-parse", "HEAD")
@@ -205,7 +205,7 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
     base_sha, dev_sha = g("rev-parse", f"{base}^{{commit}}"), g("rev-parse", f"{dev}^{{commit}}")
     merge_base = g("merge-base", base_sha, dev_sha)
     dead = unsupported_lines((p, g.show(base_sha, p)) for p in g.lines("ls-tree", "-r", "--name-only", base_sha) if is_lock(p))
-    live = lambda f: is_dep(f) and ecosystem(f) not in dead  # noqa: E731
+    live = lambda f: is_dep(f, g.protected) and ecosystem(f) not in dead  # noqa: E731
     above = {r.pkg: ancestors(parents, r.pkg) for r in records} if parents else None
     sources = None if allowed is None else (base_sha, dev_sha, tuple(allowed))
     show = lambda path: g.show(base_sha, path)  # noqa: E731
@@ -228,7 +228,7 @@ def run(g: Git, base: str, dev: str, poms: Poms, records: list[Record] = (), bra
             elif held and (pick.sha in held or "*" in held):
                 pick.code, pick.detail = "hold: new-id", held.get(pick.sha) or held["*"]
                 pick.held_ids = pick.direct
-            elif hold := hygiene.judge(g, pick.sha, [f for f in pick.files if live(f) or not is_dep(f)], diffs[pick.sha], sources, age):
+            elif hold := hygiene.judge(g, pick.sha, [f for f in pick.files if live(f) or not is_dep(f, g.protected)], diffs[pick.sha], sources, age):
                 pick.code, pick.detail, pick.until = f"hold: {hold.code}", hold.detail, hold.until
                 pick.held_ids = pick.direct
             else:

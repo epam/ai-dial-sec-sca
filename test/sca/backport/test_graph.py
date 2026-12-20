@@ -49,7 +49,7 @@ def test_a_commit_that_changes_a_parent_of_the_vulnerable_package_is_a_closing_c
     line = Line(git_repo, {"package.json": manifest(), LOCK: npm_lock()})
     line.dev("bump parent", {"package.json": manifest("1.1.0"), LOCK: npm_lock("1.1.0")})
     records = [Record("CVE-C", "child", "lang", "HIGH", False, True, "1.0.5")]
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     base = graph.parents([LOCK], lambda path: g.show("release", path))
     stack = line.run(records, parents=base)
     first = stack.picks[0]
@@ -63,7 +63,7 @@ def test_a_pick_that_closes_by_its_own_package_is_direct_even_when_a_path_links_
     line = Line(git_repo, {"package.json": manifest(), LOCK: npm_lock()})
     line.dev("bump parent", {"package.json": manifest("1.5.0"), LOCK: npm_lock("1.5.0", "1.0.0")})
     records = [Record("CVE-P", "parent", "lang", "HIGH", False, True, "1.2.0"), Record("CVE-C", "child", "lang", "HIGH", False, True, "1.0.5")]
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     pick = line.run(records, parents=graph.parents([LOCK], lambda path: g.show("release", path))).picks[0]
     assert (pick.closing, pick.via_path, pick.closes, pick.closes_by) == (["CVE-C", "CVE-P"], ["CVE-C"], ["CVE-P"], "direct")
 
@@ -96,7 +96,7 @@ class Generator:
 
 def test_the_gradle_edges_come_from_the_run_that_wrote_the_lockfiles_once_per_build(git_repo):
     git_repo.commit("base", GRADLE)
-    g = Git(git_repo.path)
+    g = Git(git_repo.path, protected=())
     gradle = resolve.Gradle(Generator())
     texts = gradle.edges(g, "HEAD")
     assert len(texts) == 1 and graph.ancestors(graph.parents([], None, texts), "io-x:leaf") == {"io-x:mid", "io-x:other", "io-x:app-lib"}
@@ -112,7 +112,7 @@ def test_a_gradle_property_pick_that_moves_a_parent_closes_by_path(git_repo):
     line.dev("bump the lib", {"gradle.properties": "libVersion=1.1\n"})
     records = [Record("CVE-L", "io-x:leaf", "lang", "HIGH", False, True, "1.0.5")]
     gradle = resolve.Gradle(Generator())
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     parents = graph.parents([], None, gradle.edges(g, "release"))
     pick = picks.run(g, "release", "main", Poms(FakeRegistry(NOW)), records, parents=parents).picks[0]
     assert (pick.code, pick.closing, pick.closes_by) == ("picked: full", ["CVE-L"], "path")
@@ -206,7 +206,7 @@ def test_a_path_pick_that_fails_leaves_no_not_applied_id_and_starts_no_prerequis
     line.dev("bump q", {"package.json": manifest_of(m="1.0.0", q="1.0.1"), LOCK: lock_of(q="2")})  # a non-closing candidate on the same files
     line.dev("bump lodash", {"package.json": manifest_of("1.2.0", m="1.0.0", q="1.0.1"), LOCK: lock_of("1.2.0", q="2")})
     r = lock_runner(regen=lambda cwd: '"^1.2.0"' in (cwd / "package.json").read_text("utf-8"))
-    stack = picks.run(Git(line.repo.path), "release", "main", Poms(FakeRegistry(NOW)), [record], locks=Locks(r, env={}), parents=parents)
+    stack = picks.run(Git(line.repo.path, protected=()), "release", "main", Poms(FakeRegistry(NOW)), [record], locks=Locks(r, env={}), parents=parents)
     pick = stack.picks[1]
     assert (pick.code, pick.retry_trials, pick.not_applied) == ("skip: lock", retries, not_applied)
 
@@ -214,7 +214,7 @@ def test_a_path_pick_that_fails_leaves_no_not_applied_id_and_starts_no_prerequis
 def stacked(git_repo, bumps):
     """The picks of ``parent_line`` run to a built stack, as ``job.build`` has it: the checkout is on the stack branch."""
     line = parent_line(git_repo, bumps)
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     stack = line.run(CHILD, parents=PARENTS)
     return g, stack, SimpleNamespace(stack=stack, bumps=Bumps(), failed=False)
 
@@ -239,7 +239,7 @@ def test_a_path_pick_is_taken_out_of_the_built_stack_without_a_rebuild_and_the_o
     line = Line(git_repo, two_files("1.0.0", "1.0.0"))
     line.dev("bump parent", two_files("1.1.0", "1.0.0"))  # a path pick for child
     line.dev("bump extra", two_files("1.1.0", "1.0.1"))  # a direct pick for extra, on top of the first
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     records = [*CHILD, Record("CVE-E", "extra", "lang", "HIGH", False, True, "1.0.1")]
     stack = line.run(records, parents=PARENTS)
     built = SimpleNamespace(stack=stack, bumps=Bumps(), failed=False)
@@ -262,7 +262,7 @@ def test_a_path_claim_goes_to_the_first_path_pick_that_lands_a_held_one_hands_it
 
 def test_a_kept_pick_that_does_not_replay_ends_skip_conflict_with_its_direct_ids_not_applied_and_the_lane_goes_on(git_repo):
     line = parent_line(git_repo, [("1.1.0", "1.0.0"), ("1.2.0", "1.0.0")])
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     stack = line.run([Record("CVE-C", "child", "lang", "HIGH", False, True, "1.0.5"), Record("CVE-P", "parent", "lang", "HIGH", False, True, "1.2.0")], parents={"child": {"parent"}})
     first, second = stack.picks
     assert (first.closes_by, second.closes_by, second.code) == ("path", "direct", "picked: full")
@@ -277,7 +277,7 @@ def test_a_kept_bump_that_does_not_replay_leaves_its_ids_not_applied(git_repo):
     line = Line(git_repo, two_files("1.0.0", "1.0.0"))
     line.dev("bump parent", two_files("1.1.0", "1.0.0"))
     line.dev("bump parent again", two_files("1.2.0", "1.0.0"))
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     stack = line.run([*CHILD, Record("CVE-P", "parent", "lang", "HIGH", False, True, "1.2.0")], parents=PARENTS)
     first, second = stack.picks
     bump = bumps.Bump("parent", "npm", "1.1.0", "1.2.0", ["CVE-P"], new_sha=second.new_sha)  # the second commit stands for a bump
@@ -291,7 +291,7 @@ def test_a_kept_pick_whose_lockfile_fails_the_solver_check_after_the_replay_goes
     line = Line(git_repo, two_files("1.0.0", "1.0.0"))
     line.dev("bump parent", two_files("1.1.0", "1.0.0"))
     line.dev("bump extra", two_files("1.1.0", "1.0.1"))
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     records = [*CHILD, Record("CVE-E", "extra", "lang", "HIGH", False, True, "1.0.1")]
     stack = line.run(records, parents=PARENTS)
     first, second = stack.picks
@@ -306,7 +306,7 @@ def test_a_failing_lockfile_is_matched_to_a_kept_commit_that_changed_only_the_ma
     line = Line(git_repo, two_files("1.0.0", "1.0.0"))
     line.dev("bump parent", {LOCK: two_files("1.1.0", "1.0.0")[LOCK]})  # the lockfile only: the path pick that goes out
     line.dev("range of extra", {"package.json": two_files("1.1.0", "1.0.1")["package.json"]})  # the manifest only: kept
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     stack = line.run([*CHILD, Record("CVE-E", "extra", "lang", "HIGH", False, True, "1.0.1")], parents=PARENTS)
     first, second = stack.picks
     assert first.new_sha and second.new_sha
@@ -339,7 +339,7 @@ def test_the_python_source_is_recorded_per_poetry_lockfile_also_when_it_comes_fr
     poetry = (Path(__file__).parent / "data" / "poetry-2.lock").read_text("utf-8")
     line = Line(git_repo, {"pyproject.toml": '[tool.poetry.dependencies]\npython = ">=3.11,<3.12"\n', "poetry.lock": poetry})
     line.dev("lock", {"poetry.lock": poetry + "\n# touched\n"})
-    g = Git(line.repo.path)
+    g = Git(line.repo.path, protected=())
     g("checkout", "-q", "main")
     for python, source in ((None, "tool.poetry.dependencies.python"), ("3.13", "policy")):
         assert [x["python_source"] for x in picks.lockfiles(g, "release", "main", python)[0]] == [source]

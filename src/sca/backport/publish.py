@@ -49,8 +49,8 @@ class PublishGit(Git):
     """The scratch clone of ``publish``: plumbing only, no checkout. ``credential`` (``Forge.remote``: the environment of a call that sends the read
     credential as an HTTP header) goes into the one call that passes ``auth=True``; ``allow`` names the one transport (``file`` or ``https``) a call may use."""
 
-    def __init__(self, path: Path | str, credential: Mapping[str, str] | None = None) -> None:
-        super().__init__(path)
+    def __init__(self, path: Path | str, credential: Mapping[str, str] | None = None, *, protected: tuple[str, ...]) -> None:
+        super().__init__(path, protected=protected)
         self.credential = credential
 
     def raw(self, *args: str, input: bytes | None = None, check: bool = True, allow: str | None = None, auth: bool = False,
@@ -76,9 +76,9 @@ class PublishGit(Git):
                 raise InfraError(f"{sha} is not in origin")
 
     @classmethod
-    def clone(cls, url: str, path: Path | str, credential: Mapping[str, str] | None = None) -> PublishGit:
+    def clone(cls, url: str, path: Path | str, credential: Mapping[str, str] | None = None, *, protected: tuple[str, ...]) -> PublishGit:
         """A clone without checkout over ``https`` (with the read credential) or of a local path (the test seam)."""
-        g = cls(path, credential)
+        g = cls(path, credential, protected=protected)
         done = g.raw("clone", "-q", "--no-checkout", str(url), str(path), check=False, allow="https" if str(url).startswith("https://") else "file",
                      auth=True, cwd=Path(path).parent)
         if done.returncode:
@@ -282,7 +282,7 @@ def proceed(p: Publish, doc: Mapping, pol: policy.Policy, ops: list[str], tip: s
     if not ops:
         return finish(p, doc)
     if not p.can_write:  # the document said dry run, the policy at the tip does not: no write with any other credential
-        raise InfraError("no App token: the document is a dry run, the policy at the dev tip is not")
+        raise InfraError("no write credential: the document is a dry run, the policy at the dev tip is not")
     line = doc["line"]
     if BRANCH_OPS & set(ops):
         if p.read.branch_tip(f"release-{line}") != doc["base"]["sha"]:
@@ -537,7 +537,7 @@ def write_pr(p: Publish, doc: Mapping, body: str, pr: Pr | None, held: bool = Fa
                 raise
             pr = target(p, {**doc, "planned_writes": [{"op": "create-pr"}]}, ["create-pr"])
             if pr is None:
-                raise InfraError("GitHub says the PR exists, none is open") from error
+                raise InfraError("the host says the PR exists, none is open") from error
         else:
             p.pr = {"number": made.number, "url": made.url or None, "action": "created"}
             p.writes.append({"op": "create-pr", "number": made.number, "labels": []})
