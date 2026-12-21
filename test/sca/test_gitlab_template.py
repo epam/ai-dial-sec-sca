@@ -15,7 +15,7 @@ from sca import gitlab_pipeline as launch
 yaml = pytest.importorskip("yaml")
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "gitlab" / "sca-backport.gitlab-ci.yml"
-ARGS = ["--image", "img@sha256:" + "a" * 64, "--tags", '["AWS","DockerExecutor"]', "--engine", "ai-dial-sec-sca @ git+https://example.test/e@v1", "--engine-ref", "v1",
+ARGS = ["--repo", "123", "--image", "img@sha256:" + "a" * 64, "--tags", '["AWS","DockerExecutor"]', "--engine", "ai-dial-sec-sca @ git+https://example.test/e@v1", "--engine-ref", "v1",
         "--commit-identity", "Bot <bot@example.test>", "--gitlab-bot", "backport-bot", "--dev-branch", "development", "--scan-ref", "sca-daily", "--scan-job", "sca-scan"]
 MATRIX = [{"line": "1.2", "toolchain": {"node": "20", "poetry": "2"}}, {"line": "1.1", "toolchain": {}}]
 PROTECTED = '$CI_COMMIT_REF_PROTECTED == "true"'
@@ -200,15 +200,22 @@ def test_values_are_quoted_scalars_that_cannot_break_the_yaml(tmp_path):
 
 def test_central_launch_inputs_repo_and_policy_in_the_template():
     spec, _, text = template()
-    assert spec["inputs"]["repo"]["default"] == "$CI_PROJECT_ID" and spec["inputs"]["policy"]["default"] == ""
-    assert "resource_group: sca-backport-$[[ inputs.repo ]]" in text and "inputs.repo | posix_escape" in text and "inputs.policy | posix_escape" in text
-    assert '--repo "$repo" $policy' in text and "--policy-file /tmp/policy.toml" in text
+    repo = spec["inputs"]["repo"]
+    assert repo["default"] == "$CI_PROJECT_ID" and spec["inputs"]["policy"]["default"] == ""
+    assert "resource_group: sca-backport-$[[ inputs.repo ]]" in text and "inputs.policy | posix_escape" in text and "inputs.repo | posix_escape" not in text
+    assert '--repo "$[[ inputs.repo ]]" $policy' in text and '--repo "$[[ inputs.repo ]]" --policy-file /tmp/policy.toml' in text
 
 
-def test_the_default_child_targets_its_own_project_and_has_no_policy(tmp_path):
+@pytest.mark.parametrize("value, ok", [("$CI_PROJECT_ID", True), ("123", True), ("group/sub/name", True), ("a.b-c_d/e", True), ("a;b", False), ("a b", False),
+                                       ('a"b', False), ("a'b", False), ("$(x)", False), ("$CI_PROJECT_ID;x", False), ("a/", False), ("", False), ("a`x`", False)])
+def test_the_repo_input_admits_an_id_a_path_or_the_default_only(value, ok):
+    assert bool(re.fullmatch(template()[0]["inputs"]["repo"]["regex"], value)) is ok
+
+
+def test_the_child_targets_its_repo_as_a_quoted_literal_and_has_no_policy_by_default(tmp_path):
     jobs, text = child(tmp_path)
-    assert "policy" not in text and "$CI_PROJECT_ID" in jobs["backport-1.2"]["script"][-1] and "--repo" in jobs["publish-1.2"]["script"][-1]
-    assert '--repo "$CI_PROJECT_ID"' in jobs["backport-1.2"]["script"][-1]
+    assert "policy" not in text and "$CI_PROJECT_ID" not in text
+    assert "--repo 123 " in jobs["backport-1.2"]["script"][-1] and "--repo 123 " in jobs["publish-1.2"]["script"][-1]
 
 
 POLICY = 'enabled = true\nnote = "it\'s \\"q\\" $HOME `x`"\n'
