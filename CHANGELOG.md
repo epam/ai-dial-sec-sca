@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.14.0
 
 ### Added
 
@@ -14,12 +14,20 @@
 - Security backport on GitLab: the template input `name` (default `sca-backport`, `^[a-z0-9][a-z0-9-]*$`) names the parent jobs `<name>-evaluate` and `<name>` and every reference to them, so a central project can include the template once per target; the default keeps the current names. `sca gitlab pipeline --evaluate-job` passes the parent evaluate job name to the child jobs (they fetch its artifacts).
 
 - Security backport: with `--policy` (the central launch) the policy file of the repo no longer replaces it but can only restrict it (`enabled = false` disables, `dry_run = true` forces a dry run, other fields ignored); `evaluate` and the publish check 2 share `policy.load`.
-- Security backport: the host sits behind a `Forge` port with one GitHub adapter, no change of behaviour. `--forge github` and `--repo` are now required options of `evaluate`, `run` and `publish` (the actions pass them).
+- Security backport: the host sits behind a `Forge` port with one GitHub adapter, no change of behaviour. `--forge` and `--repo` are now required options of `evaluate`, `run` and `publish` (the actions pass them).
 
 ### Fixed
 
 - Security backport: the job summary column `PR / branch` of a dry run shows the planned actions as `planned: created / created` when the dry run planned writes (it showed `created / created` although nothing was written).
 - Security backport: the JSON Schemas moved from `schema/` into the package (`src/sca/schema/`, read with `importlib.resources`), so `sca backport publish` works from a non-editable install (the GitLab template); `publish` with a relative `--artifact-dir` no longer fails the bundle fetch (git runs in the scratch clone).
+
+## v0.13.1
+
+### Fixed
+
+- Security backport: an image PR that would close no id is not opened; the job summary shows all codes (#57).
+- Security backport: closed ids are credited by versions per step, and leftovers name their step (#58).
+- Security backport: a policy dry run no longer mints a GitHub App token (G25); the image lane reports no fix for an unknown released digest (G18); a test for the Poetry target check (G16) (#59).
 
 ## v0.13.0
 
