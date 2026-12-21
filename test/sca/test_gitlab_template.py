@@ -37,6 +37,11 @@ def child(tmp_path: Path, *extra: str, matrix=MATRIX) -> tuple[dict, str]:
     return yaml.safe_load(text), text
 
 
+def test_the_template_body_is_yaml_before_the_inputs_are_filled():
+    """GitLab parses the YAML first and fills the inputs into the parsed values: an input inside a flow sequence breaks it."""
+    assert yaml.safe_load(TEMPLATE.read_text("utf-8").split("\n---\n", 1)[1])
+
+
 def test_the_template_has_the_inputs_it_uses_and_the_two_parent_jobs():
     spec, jobs, text = template()
     assert set(re.findall(r"inputs\.(\w+)", text)) <= set(spec["inputs"])

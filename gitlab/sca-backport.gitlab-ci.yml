@@ -110,7 +110,8 @@ $[[ inputs.name ]]-evaluate:
 # resource group's process mode, a project setting: set it to oldest_first (Settings, CI/CD, Resource group), see README.md
 $[[ inputs.name ]]:
   stage: $[[ inputs.stage ]]
-  needs: [$[[ inputs.name ]]-evaluate]
+  needs:
+    - $[[ inputs.name ]]-evaluate
   resource_group: sca-backport-$[[ inputs.repo ]]
   variables:
     PARENT_PIPELINE_ID: $CI_PIPELINE_ID
