@@ -15,7 +15,7 @@ from sca import gitlab_pipeline as launch
 yaml = pytest.importorskip("yaml")
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "gitlab" / "sca-backport.gitlab-ci.yml"
-ARGS = ["--repo", "123", "--image", "img@sha256:" + "a" * 64, "--tags", '["AWS","DockerExecutor"]', "--engine", "ai-dial-sec-sca @ git+https://example.test/e@v1", "--engine-ref", "v1",
+ARGS = ["--evaluate-job", "sca-backport-evaluate", "--repo", "123", "--image", "img@sha256:" + "a" * 64, "--tags", '["AWS","DockerExecutor"]', "--engine", "ai-dial-sec-sca @ git+https://example.test/e@v1", "--engine-ref", "v1",
         "--commit-identity", "Bot <bot@example.test>", "--gitlab-bot", "backport-bot", "--dev-branch", "development", "--scan-ref", "sca-daily", "--scan-job", "sca-scan"]
 MATRIX = [{"line": "1.2", "toolchain": {"node": "20", "poetry": "2"}}, {"line": "1.1", "toolchain": {}}]
 PROTECTED = '$CI_COMMIT_REF_PROTECTED == "true"'
@@ -250,6 +250,13 @@ def test_the_name_input_names_every_parent_job_and_every_reference(name):
     assert jobs[name]["trigger"]["include"][0]["job"] == f"{name}-evaluate"
     assert not re.findall(r"(?m)^\s*(?:job:|needs:).*sca-backport-evaluate", text.replace("$[[ inputs.name ]]", name)) or name == "sca-backport"
     assert spec["inputs"]["name"]["default"] == "sca-backport"
+    assert f'--evaluate-job "{name}-evaluate"' in " ".join(jobs[f"{name}-evaluate"]["script"]).replace('"X-evaluate"', f'"{name}-evaluate"')
+
+
+def test_every_child_job_takes_the_artifacts_of_the_named_parent_evaluate_job(tmp_path):
+    doc, _ = child(tmp_path, "--evaluate-job", "bp-a-evaluate")
+    needs = [n for job in doc.values() if isinstance(job, dict) for n in job.get("needs", []) if isinstance(n, dict) and "pipeline" in n]
+    assert needs and all(n["job"] == "bp-a-evaluate" for n in needs)
 
 
 def test_every_job_name_and_reference_in_the_template_comes_from_the_name_input():
