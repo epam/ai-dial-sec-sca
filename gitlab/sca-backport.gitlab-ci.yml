@@ -2,12 +2,12 @@
 # by `sca backport`. Include it from the project and run it on a pipeline schedule whose description is the `schedule` input, or by hand with
 # SCA_BACKPORT_LINE; see "Security backport on GitLab" in README.md.
 #
-# Jobs: `sca-backport-evaluate` decides the lines and their toolchains (read token); `sca-backport` runs a child pipeline with `backport-X.Y`
+# Jobs (named by the `name` input, default `sca-backport`): `sca-backport-evaluate` decides the lines and their toolchains (read token); `sca-backport` runs a child pipeline with `backport-X.Y`
 # (read token, the repo's build code runs here) and `publish-X.Y` (the only job in the protected environment `sca-backport-publish`, which holds the
 # write token; it runs no repo code and only when the line has writes) per line, and a `summary`. A failing line never stops the others.
 # The child pipeline gets no pipeline variables (the trigger forwards none), and its scripts hold the engine, the image and the identity as
 # literals. The parent `sca-backport-evaluate` job does see the pipeline variables of a manual run: restrict who may set them (README.md).
-# Central launch: a project of the security team includes this file with `repo` (and `policy`) per target; `--policy` of the CLI is then the base, and the
+# Central launch: all includes with the same `schedule` run on that schedule; give each include its own `name` (and `repo`). A project of the security team includes this file with `repo` (and `policy`) per target; `--policy` of the CLI is then the base, and the
 # policy file of the target can only restrict it (`enabled = false`, `dry_run = true`). A policy goes to the child scripts as a shell quoted literal.
 # `SCA_BACKPORT_LINE` (X.Y, comma list) narrows a manual run to those lines and acts at once.
 spec:
@@ -27,6 +27,11 @@ spec:
     gitlab_bot:
       type: string
       description: Username of the user of the write token (project access token bot); its merge request notes are the backport's own
+    name:
+      type: string
+      default: sca-backport
+      regex: '^[a-z0-9][a-z0-9-]*$'
+      description: Name of the parent jobs (`<name>-evaluate` and `<name>`); a central project that includes the template more than once gives each include its own, else GitLab merges the same named jobs and the last include wins
     schedule:
       type: string
       default: sca-backport
@@ -73,7 +78,7 @@ spec:
       type: string
       default: .post
 ---
-sca-backport-evaluate:
+$[[ inputs.name ]]-evaluate:
   stage: $[[ inputs.stage ]]
   tags: $[[ inputs.runner_tags ]]
   image: $[[ inputs.image ]]
@@ -103,9 +108,9 @@ sca-backport-evaluate:
 
 # The trigger job holds the lock for the whole child pipeline (strategy: depend), one run per project at a time. The queue order is the
 # resource group's process mode, a project setting: set it to oldest_first (Settings, CI/CD, Resource group), see README.md
-sca-backport:
+$[[ inputs.name ]]:
   stage: $[[ inputs.stage ]]
-  needs: [sca-backport-evaluate]
+  needs: [$[[ inputs.name ]]-evaluate]
   resource_group: sca-backport-$[[ inputs.repo ]]
   variables:
     PARENT_PIPELINE_ID: $CI_PIPELINE_ID
@@ -115,5 +120,5 @@ sca-backport:
   trigger:
     include:
       - artifact: child.yml
-        job: sca-backport-evaluate
+        job: $[[ inputs.name ]]-evaluate
     strategy: depend
