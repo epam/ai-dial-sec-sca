@@ -6,6 +6,7 @@ import jsonschema
 import pytest
 from worlds import NOW, REPO, TODAY, World, forge_of
 
+from sca.lib import schemas
 from sca.backport import cli, publish
 from sca.backport.cli import JOBS, run_evaluate
 from sca.backport.forge import github
@@ -17,7 +18,6 @@ def fg(w, **kwargs):
     return forge_of(w.fake, slug=None, clone_url=w.url, **kwargs)
 
 
-SCHEMAS = Path(__file__).resolve().parents[3] / "schema"
 
 
 def test_help_lists_the_subcommands(capsys):
@@ -54,7 +54,7 @@ def test_the_top_level_help_names_the_command(capsys):
 
 
 def schema(name):
-    return json.loads((SCHEMAS / name).read_text())
+    return schemas.load(name.removesuffix(".schema.json"))
 
 
 def test_schemas_are_valid_drafts():

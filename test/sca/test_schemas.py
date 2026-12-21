@@ -1,4 +1,4 @@
-"""What the engine writes validates against the schemas in ``schema/`` (the contract
+"""What the engine writes validates against the schemas in ``src/sca/schema/`` (the contract
 files shared with the consumers).
 """
 
@@ -9,6 +9,7 @@ from typing import Any
 
 import jsonschema
 import pytest
+from sca.lib import schemas
 from sca.osv import query_osv
 from sca.targets import resolve_targets as rt
 from golden_case import merged, merged_scan_tag
@@ -26,11 +27,9 @@ from test_resolve_targets import (
     tags_url,
 )
 
-SCHEMAS = Path(__file__).resolve().parents[2] / "schema"
-
 
 def check(name: str, document: Any) -> None:
-    schema = json.loads((SCHEMAS / f"{name}.schema.json").read_text(encoding="utf-8"))
+    schema = schemas.load(name)
     validator = jsonschema.Draft202012Validator(schema)
     validator.check_schema(schema)
     errors = [f"{list(e.path)}: {e.message}" for e in validator.iter_errors(document)]
@@ -117,3 +116,13 @@ def test_osv_writes_valid_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     check("outputs", load(out / "outputs.json"))
     assert load(out / "outputs.json")["command"] == "osv"
     check("annotations", load(out / "annotations.json"))
+
+
+def test_the_schemas_load_from_the_package_resources():
+    from importlib.resources import files
+
+    root = files("sca") / "schema"
+    names = sorted(p.name.removesuffix(".schema.json") for p in root.iterdir() if p.name.endswith(".schema.json"))
+    assert names == ["annotations", "backport", "backport-marker", "backport-publish", "outputs", "report", "targets"]
+    for name in names:
+        jsonschema.Draft202012Validator.check_schema(schemas.load(name))

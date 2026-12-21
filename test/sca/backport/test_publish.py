@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+from pathlib import Path
 
 import pytest
 from fakes import FakeGitHub
 from sim import APP, READ, Sim, allowed, check
 from worlds import REPO, forge_of, writer_of
 
+from sca.lib import schemas
 from sca.backport import cli, publish, state
 from sca.backport.forge import github
 from sca.backport.forge.ghapi import GitHub
@@ -502,7 +505,7 @@ def test_the_stdlib_schema_check_agrees_with_jsonschema(value, bad):
 
 
 def test_the_documents_of_the_sim_pass_the_stdlib_check(stand, closing):
-    schema = json.loads((publish.SCHEMAS / "backport.schema.json").read_text())
+    schema = schemas.load("backport")
     assert invalid(stand.doc, schema) == [] and invalid(closing.doc, schema) == []
 
 
@@ -625,7 +628,7 @@ def test_the_line_is_required_and_must_be_the_documents(stand, tmp_path):
 
 def test_a_value_with_a_trailing_newline_fails_the_anchored_patterns(stand):
     import jsonschema
-    schema = json.loads((publish.SCHEMAS / "backport.schema.json").read_text())
+    schema = schemas.load("backport")
     doc = {**stand.doc, "line": "1.2\n"}
     assert invalid(doc, schema) and not jsonschema.Draft202012Validator(schema).is_valid(doc)
     stand.edit(line="1.2\n")
@@ -669,3 +672,9 @@ def test_an_unknown_app_user_fails_before_anything_is_written(stand, capsys):
                               output_dir=w.tmp / "o", line="1.2", min_release_age_days=3)
     assert cli.publish_job(args, forge_of(w.fake, READ, slug="ghost", user_id=None), writer_of(forge_of(w.fake, READ), w.fake, APP)) == 1 and "ghost[bot]" in capsys.readouterr().err
     assert written(w, start) == []
+
+
+def test_a_relative_artifact_dir_reaches_the_bundle_fetch(stand, monkeypatch):
+    monkeypatch.chdir(stand.w.out.parent)  # git runs in the scratch clone, not here
+    out = stand.publish(artifact=Path(os.path.relpath(stand.w.out)))
+    assert (out["branch"]["action"], out["pr"]["action"]) == ("created", "created")

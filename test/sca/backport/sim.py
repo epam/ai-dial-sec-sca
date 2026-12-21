@@ -17,15 +17,14 @@ from fakes import FakeRegistry, git_time
 from hostworlds import APP, BRANCHES, LANES, NAMES, READ, WORLDS, Recording, allowed, git_bytes, trusted  # noqa: F401
 from worlds import NOW, REPO, vuln
 
+from sca.lib import schemas
 from sca.backport import cli, gitrepo, image, state
 from sca.backport.locks.solver import Locks
 from sca.backport.publish import PublishGit
 
-SCHEMAS = Path(__file__).resolve().parents[3] / "schema"
-
 
 def check(name: str, document: dict) -> None:
-    schema = json.loads((SCHEMAS / f"{name}.schema.json").read_text())
+    schema = schemas.load(name)
     errors = [f"{list(e.path)}: {e.message}" for e in jsonschema.Draft202012Validator(schema).iter_errors(document)]
     assert errors == []
 

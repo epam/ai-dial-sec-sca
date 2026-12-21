@@ -76,7 +76,8 @@ def unpack(g: PublishGit, path: Path, base_sha: str, ref: str = "refs/sca-verify
         if sha and g.raw("cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
             raise InfraError(f"{name} {sha} is missing in the scratch clone")
     strict(g, path)
-    done = g.raw("fetch", "--no-tags", "--no-recurse-submodules", "-q", str(path), f"refs/heads/{picks.BRANCH}:{ref}", check=False, allow="file")
+    done = g.raw("fetch", "--no-tags", "--no-recurse-submodules", "-q",
+                 str(path.resolve()), f"refs/heads/{picks.BRANCH}:{ref}", check=False, allow="file")  # git runs in the clone: a relative path would not be found
     if done.returncode:
         raise InfraError(f"bundle fetch failed: {done.stderr.decode('utf-8', 'replace')[-300:]}")
     return g("rev-parse", "--verify", ref)
