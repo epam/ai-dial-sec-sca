@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Security backport: a transitive package that only a lockfile holds and that the lock of Base already has at the fixed version (a constraint in `[tool.uv]`, an override) is a leftover `pending-release`, no longer `no-direct-path` (G32).
+
 ## v0.14.0
 
 ### Added
