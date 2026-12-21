@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Security backport: the job summary column `PR / branch` of a dry run shows the planned actions as `planned: create / create` (it showed `created / created` although nothing was written).
 - Security backport: the JSON Schemas moved from `schema/` into the package (`src/sca/schema/`, read with `importlib.resources`), so `sca backport publish` works from a non-editable install (the GitLab template); `publish` with a relative `--artifact-dir` no longer fails the bundle fetch (git runs in the scratch clone).
 
 ## v0.13.0

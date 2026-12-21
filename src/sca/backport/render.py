@@ -207,9 +207,9 @@ def patch(old: str, doc: Mapping, keep: Marker | None, forge: Forge, fields: Seq
 
 
 def row(doc: Mapping) -> list[str]:
-    """One row of the job summary from a ``backport.json``: line, lane, triggers, all codes in recorded order, PR and branch action, ids closed and expected, leftovers."""
+    """One row of the job summary from a ``backport.json``: line, lane, triggers, all codes in recorded order, PR and branch action (marked ``planned:`` in a dry run, which writes nothing), ids closed and expected, leftovers."""
     lane = doc["lanes"].get("deps") or doc["lanes"].get("image") or {}
-    return [doc["line"], doc.get("lane", "-"), ", ".join(doc["triggers"]) or "-", ", ".join(doc["codes"]) or "-", f"{doc['pr']['action']} / {doc['branch']['action']}",
+    return [doc["line"], doc.get("lane", "-"), ", ".join(doc["triggers"]) or "-", ", ".join(doc["codes"]) or "-", ("planned: " if doc.get("dry_run") else "") + f"{doc['pr']['action']} / {doc['branch']['action']}",
             str(len(lane.get("closed", ()))), str(len(lane.get("expected", ()))), str(len(doc["leftovers"]))]
 
 
