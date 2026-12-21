@@ -1,7 +1,7 @@
 from datetime import date
 
 import pytest
-from sca.backport.policy import DEFAULT_REGISTRIES, Policy, PolicyError, parse
+from sca.backport.policy import DEFAULT_REGISTRIES, Policy, PolicyError, load, parse
 
 FULL = """
 enabled = true
@@ -114,3 +114,27 @@ def test_base_registry_is_a_validated_host_with_no_default():
 def test_the_demotion_table_is_gone_and_an_unknown_key_is_a_policy_error(text):
     with pytest.raises(PolicyError, match="demotion"):
         parse(text)
+
+
+CENTRAL = 'enabled = true\nschedule = "fri"\n'
+
+
+def test_load_without_a_central_policy_is_the_repo_file_and_no_file_is_not_opted_in():
+    assert load(None, b"enabled = true\n") == parse("enabled = true\n") and load(None, None) == Policy()
+
+
+def test_a_central_policy_is_alone_when_the_repo_has_no_file():
+    assert load(CENTRAL, None) == parse(CENTRAL)
+
+
+def test_a_repo_file_can_only_restrict_a_central_policy():
+    assert not load(CENTRAL, b"enabled = false\n").enabled
+    assert load(CENTRAL, b"dry_run = true\n").dry_run and load(CENTRAL, b"dry_run = true\n").enabled
+    assert load(CENTRAL, b'schedule = "mon"\nassist = true\nbase_registry = "r.example.com"\n') == parse(CENTRAL)  # every other field is ignored, a missing enabled does not disable
+    assert load(CENTRAL + "dry_run = true\n", b"enabled = true\ndry_run = false\n").dry_run  # cannot loosen
+    assert not load("enabled = false\n", b"enabled = true\n").enabled
+
+
+def test_an_invalid_repo_file_is_an_error_under_a_central_policy():
+    with pytest.raises(PolicyError):
+        load(CENTRAL, b"nonsense = 1\n")

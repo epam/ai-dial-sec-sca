@@ -7,8 +7,8 @@
 # write token; it runs no repo code and only when the line has writes) per line, and a `summary`. A failing line never stops the others.
 # The child pipeline gets no pipeline variables (the trigger forwards none), and its scripts hold the engine, the image and the identity as
 # literals. The parent `sca-backport-evaluate` job does see the pipeline variables of a manual run: restrict who may set them (README.md).
-# Central launch: a project of the security team includes this file with `repo` (and `policy`) per target; `--policy` of the CLI then wins over the
-# policy file of the target. A policy goes to the child scripts as a shell quoted literal.
+# Central launch: a project of the security team includes this file with `repo` (and `policy`) per target; `--policy` of the CLI is then the base, and the
+# policy file of the target can only restrict it (`enabled = false`, `dry_run = true`). A policy goes to the child scripts as a shell quoted literal.
 # `SCA_BACKPORT_LINE` (X.Y, comma list) narrows a manual run to those lines and acts at once.
 spec:
   inputs:
@@ -23,7 +23,7 @@ spec:
     policy:
       type: string
       default: ""
-      description: TOML text of the policy of a central launch; when set it wins over the policy file of the target repo (the strings of a spec input are at most 1 KB)
+      description: TOML text of the policy of a central launch; when set it is the base, and the policy file of the target repo can only restrict it (enabled = false, dry_run = true) (the strings of a spec input are at most 1 KB)
     gitlab_bot:
       type: string
       description: Username of the user of the write token (project access token bot); its merge request notes are the backport's own

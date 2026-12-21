@@ -183,13 +183,10 @@ def dev_tip(p: Publish) -> str:
 
 
 def read_policy(p: Publish, tip: str) -> policy.Policy:
-    """Check 2: the policy of the repo at the dev branch tip ``tip`` (the read credential; ``--policy`` overrides), valid: a kill switch
+    """Check 2: the policy of the repo at the dev branch tip ``tip`` (the read credential; ``--policy`` is the base that the repo's file can only restrict), valid: a kill switch
     or an exclusion committed after the run's dev sha holds."""
     try:
-        if p.policy:
-            return policy.parse(p.policy.read_text("utf-8"))
-        data = p.read.read_file(tip, p.read.limits().policy_path)
-        return policy.parse("" if data is None else data.decode())  # no policy file: not opted in
+        return policy.load(p.policy.read_text("utf-8") if p.policy else None, p.read.read_file(tip, p.read.limits().policy_path))  # no repo file: not opted in
     except (policy.PolicyError, OSError, ValueError) as error:
         raise InfraError(f"policy: {error}") from error
 
