@@ -18,6 +18,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from sca.lib import schemas
+
 from . import bundle, evaluate, gitrepo, hygiene, job, policy, reconcile, render, state, verify
 from .forge import AHEAD, IDENTICAL, Conflict, Forge, ForgeError, ForgeWriter, NotFound, Pr
 from .gitrepo import Git
@@ -25,7 +27,6 @@ from .guard import Guarded
 from .registry import Registry
 from .verify import InfraError, Refusal, Verified
 
-SCHEMAS = Path(__file__).resolve().parents[3] / "schema"
 SCHEMA = 2  # of publish.json
 MAX_DOC = 8 << 20  # bytes of backport.json read
 PAUSE = 1.0  # seconds between two mutating calls (secondary rate limits)
@@ -159,7 +160,7 @@ def load(p: Publish) -> dict:
         raise InfraError(f"{job.DOC} is missing or not a regular file of at most {MAX_DOC} bytes")
     try:
         doc = json.loads(path.read_text("utf-8"))
-        if errors := invalid(doc, json.loads((SCHEMAS / "backport.schema.json").read_text("utf-8"))):
+        if errors := invalid(doc, schemas.load("backport")):
             raise InfraError(f"{job.DOC} does not match its schema: {'; '.join(errors)}")
     except (ValueError, OSError) as error:
         raise InfraError(f"{job.DOC}: {error}") from error

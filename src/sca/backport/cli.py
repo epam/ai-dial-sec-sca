@@ -83,7 +83,7 @@ def add_publish_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def write_outputs(directory: Path, job_name: str, code: int, message: str | None = None, **outputs: Any) -> None:
-    """``outputs.json`` of the command (``schema/outputs.schema.json``), for the adapter of the action; ``message`` is the error text."""
+    """``outputs.json`` of the command (``sca/schema/outputs.schema.json``), for the adapter of the action; ``message`` is the error text."""
     directory.mkdir(parents=True, exist_ok=True)
     dump_json(directory / "outputs.json", {"contract": CONTRACT, "command": f"backport-{job_name}", "status": "ok" if code == 0 else "error",
                                            "engine": os.environ.get("SCA_RUN_ENGINE_REF") or None, "message": message, "outputs": outputs})

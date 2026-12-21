@@ -11,6 +11,10 @@
 
 - Security backport: the host sits behind a `Forge` port with one GitHub adapter, no change of behaviour. `--forge github` and `--repo` are now required options of `evaluate`, `run` and `publish` (the actions pass them).
 
+### Fixed
+
+- Security backport: the JSON Schemas moved from `schema/` into the package (`src/sca/schema/`, read with `importlib.resources`), so `sca backport publish` works from a non-editable install (the GitLab template); `publish` with a relative `--artifact-dir` no longer fails the bundle fetch (git runs in the scratch clone).
+
 ## v0.13.0
 
 ### Added

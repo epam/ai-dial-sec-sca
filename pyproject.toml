@@ -26,4 +26,4 @@ markers = [
 ]
 
 [tool.setuptools.package-data]
-sca = ["gradle/*.gradle"]
+sca = ["gradle/*.gradle", "schema/*.json"]

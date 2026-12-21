@@ -1,5 +1,5 @@
 """What a command leaves in its output dir for the caller: ``outputs.json``
-(``schema/outputs.schema.json``) and ``annotations.json``. The engine prints no
+(``sca/schema/outputs.schema.json``) and ``annotations.json``. The engine prints no
 platform syntax; an adapter renders these files.
 """
 

@@ -95,7 +95,7 @@ A script writes the following into its output directory, also when it fails:
 
 The last step of each action (`actions/_github/github_adapter.py render`) turns these files into GitHub: the step outputs (`GITHUB_OUTPUT`), the job summary (`GITHUB_STEP_SUMMARY`, cut to its 1 MiB limit) and one workflow command per annotation. It is the only code that knows these syntaxes, and it does not change the exit status of the action.
 
-The files are described by the JSON Schemas in `schema/` (`targets`, `report`, `outputs`, `annotations`); the tests validate what the engine writes against them.
+The files are described by the JSON Schemas in `src/sca/schema/` (`targets`, `report`, `outputs`, `annotations`); the tests validate what the engine writes against them.
 
 ## Job summary
 

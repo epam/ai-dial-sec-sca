@@ -1,5 +1,5 @@
 """``backport.json`` (RK3, schema 4): the result of one lane of a line, built from what the lane did. Validated by the tests against
-``schema/backport.schema.json`` (the engine's contract files)."""
+``sca/schema/backport.schema.json`` (the engine's contract files)."""
 
 from __future__ import annotations
 

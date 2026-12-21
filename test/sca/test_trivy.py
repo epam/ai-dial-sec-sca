@@ -11,6 +11,7 @@ import pytest
 from github_adapter import output_text
 from test_merge_results import Run, target
 
+from sca.lib import schemas
 from sca import cli
 
 DB_INFO = {
@@ -20,7 +21,7 @@ DB_INFO = {
 RESULT = {"SchemaVersion": 2, "Results": []}
 SECRET = "s3cret"
 IMAGE_REF = "ghcr.io/epam/ai-dial-chat:1.0.0"
-SCHEMA = json.loads((Path(__file__).resolve().parents[2] / "schema" / "outputs.schema.json").read_text("utf-8"))
+SCHEMA = schemas.load("outputs")
 
 
 class FakeTrivy:
