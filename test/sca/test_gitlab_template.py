@@ -21,10 +21,11 @@ MATRIX = [{"line": "1.2", "toolchain": {"node": "20", "poetry": "2"}}, {"line": 
 PROTECTED = '$CI_COMMIT_REF_PROTECTED == "true"'
 
 
-def template() -> tuple[dict, dict, str]:
-    """The spec, the jobs (the inputs filled with placeholders) and the text."""
+def template(name: str = "sca-backport") -> tuple[dict, dict, str]:
+    """The spec, the jobs (the inputs filled with placeholders, `name` with the given value) and the text."""
     text = TEMPLATE.read_text("utf-8")
     spec, jobs = text.split("\n---\n", 1)
+    jobs = jobs.replace("$[[ inputs.name ]]", name)
     return yaml.safe_load(spec)["spec"], yaml.safe_load(re.sub(r"\$\[\[ inputs\.\w+(?: \| \w+)? \]\]", "X", jobs)), text
 
 
@@ -34,6 +35,11 @@ def child(tmp_path: Path, *extra: str, matrix=MATRIX) -> tuple[dict, str]:
     assert launch.main(["pipeline", "--evaluate-dir", str(tmp_path / "ev"), "--output", str(tmp_path / "child.yml"), "--output-dir", str(tmp_path / "o"), *ARGS, *extra]) == 0
     text = (tmp_path / "child.yml").read_text("utf-8")
     return yaml.safe_load(text), text
+
+
+def test_the_template_body_is_yaml_before_the_inputs_are_filled():
+    """GitLab parses the YAML first and fills the inputs into the parsed values: an input inside a flow sequence breaks it."""
+    assert yaml.safe_load(TEMPLATE.read_text("utf-8").split("\n---\n", 1)[1])
 
 
 def test_the_template_has_the_inputs_it_uses_and_the_two_parent_jobs():
@@ -234,3 +240,25 @@ def test_a_path_repo_and_a_policy_are_shell_literals_in_both_child_jobs(tmp_path
 def test_an_empty_policy_file_changes_nothing(tmp_path):
     (tmp_path / "e.toml").write_text("")
     assert child(tmp_path, "--policy-file", str(tmp_path / "e.toml"))[0] == child(tmp_path)[0]
+
+
+@pytest.mark.parametrize("name", ["sca-backport", "sca-backport-b", "a1"])
+def test_the_name_input_names_every_parent_job_and_every_reference(name):
+    spec, jobs, text = template(name)
+    assert set(jobs) == {f"{name}-evaluate", name}
+    assert jobs[name]["needs"] == [f"{name}-evaluate"]
+    assert jobs[name]["trigger"]["include"][0]["job"] == f"{name}-evaluate"
+    assert not re.findall(r"(?m)^\s*(?:job:|needs:).*sca-backport-evaluate", text.replace("$[[ inputs.name ]]", name)) or name == "sca-backport"
+    assert spec["inputs"]["name"]["default"] == "sca-backport"
+
+
+def test_every_job_name_and_reference_in_the_template_comes_from_the_name_input():
+    _, _, text = template()
+    body = text.split("\n---\n", 1)[1]
+    assert not re.search(r"(?m)^sca-backport(-evaluate)?:|needs: \[sca-backport|job: sca-backport", body)
+
+
+@pytest.mark.parametrize("name,ok", [("sca-backport", True), ("a", True), ("0x-1", True), ("", False), ("-a", False), ("A", False), ("a_b", False), ("a b", False), ("a.b", False)])
+def test_the_name_regex_accepts_job_names_only(name, ok):
+    regex = template()[0]["inputs"]["name"]["regex"]
+    assert bool(re.fullmatch(regex, name)) is ok

@@ -11,6 +11,8 @@
 
 ### Changed
 
+- Security backport on GitLab: the template input `name` (default `sca-backport`, `^[a-z0-9][a-z0-9-]*$`) names the parent jobs `<name>-evaluate` and `<name>` and every reference to them, so a central project can include the template once per target; the default keeps the current names.
+
 - Security backport: with `--policy` (the central launch) the policy file of the repo no longer replaces it but can only restrict it (`enabled = false` disables, `dry_run = true` forces a dry run, other fields ignored); `evaluate` and the publish check 2 share `policy.load`.
 - Security backport: the host sits behind a `Forge` port with one GitHub adapter, no change of behaviour. `--forge github` and `--repo` are now required options of `evaluate`, `run` and `publish` (the actions pass them).
 
