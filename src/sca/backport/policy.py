@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 import tomllib
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any
 
@@ -127,3 +127,23 @@ def parse(text: str) -> Policy:
         base_registry=base,
         lines={line: parse_line(line, entry) for line, entry in lines.items()},
     )
+
+
+def ignored(central: str | None, repo: bytes | None) -> list[str]:
+    """The keys of the repo's policy file that a central policy ignores (all but ``enabled`` and ``dry_run``)."""
+    return sorted(set(tomllib.loads(repo.decode())) - {"enabled", "dry_run"}) if central is not None and repo is not None else []
+
+
+def load(central: str | None, repo: bytes | None) -> Policy:
+    """The policy of a run: the repo's file (``repo``; None = no file, not opted in), or, for a central launch, the ``central`` text as the base
+    that the repo's file can only restrict: its explicit ``enabled = false`` disables, its ``dry_run = true`` forces a dry run, all else is ignored.
+    A repo file that is present but invalid is an error either way."""
+    text = "" if repo is None else repo.decode()
+    own = parse(text)
+    if central is None:
+        return own
+    base = parse(central)
+    if repo is None:
+        return base
+    table = tomllib.loads(text)
+    return replace(base, enabled=base.enabled and table.get("enabled", True), dry_run=base.dry_run or own.dry_run)

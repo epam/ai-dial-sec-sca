@@ -117,6 +117,20 @@ def test_evaluate_writes_one_entry_per_line_and_lane_and_nothing_to_github(tmp_p
     assert run_evaluate(args, fg(w), NOW) == 1
 
 
+def test_a_central_policy_is_the_base_and_the_repo_file_only_restricts_it_in_evaluate(tmp_path, capsys):
+    from sca.backport.cli import prepare
+    central = tmp_path / "central.toml"
+    central.write_text("enabled = true\n")
+    w = World(lines=("1.2",))
+    args = argparse.Namespace(forge="github", repo=REPO, lines=None, force=False, dev_branch="development", scan_workflow="sca-scan.yml", scan_artifact="sca-report",
+                              scan_max_age_hours=48, policy=central, app_slug=None, output=tmp_path / "e.json", output_dir=tmp_path, clone_url=w.url)
+    for toml, enabled, dry in (("enabled = false\n", False, False), ("dry_run = true\nschedule = 'mon'\n", True, True)):
+        w.fake.contents[".github/sca-backport.toml"] = toml
+        pol = prepare(args, fg(w), NOW)[0]
+        assert (pol.enabled, pol.dry_run) == (enabled, dry)
+    assert "ignored keys: schedule" in capsys.readouterr().err
+
+
 def args_for(tmp_path, **over):
     base = {"forge": "github", "repo": REPO, "lines": None, "force": False, "dev_branch": "development", "scan_workflow": "sca-scan.yml",
             "scan_artifact": "sca-report", "scan_max_age_hours": 48, "policy": None, "app_slug": None,

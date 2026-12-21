@@ -17,6 +17,7 @@ from sca.lib.context import CommandError, UsageError
 from sca.lib.outputs import Annotations, execute
 
 LINE = re.compile(r"\d+\.\d+")
+POLICY = "/tmp/policy.toml"
 ENVIRONMENT = "sca-backport-publish"  # the protected environment that holds the write token: only the publish job declares it
 # a shell executor ignores `image:` and runs repo-controlled steps on the runner host: refuse unless the job runs in a container or a pod
 EXECUTOR_CHECK = (
@@ -59,7 +60,10 @@ def command(*parts: str) -> str:
 
 def pipeline(matrix: list[dict[str, Any]], a: argparse.Namespace) -> dict[str, Any]:
     tags = parse_tags(a.tags)
-    forge = ["--forge", "gitlab", "--repo", '"$CI_PROJECT_ID"', "--gitlab-api", '"$CI_API_V4_URL"', "--commit-identity", shlex.quote(a.commit_identity)]
+    policy = a.policy_file.read_text(encoding="utf-8") if a.policy_file else ""
+    write_policy = [f"printf '%s' {shlex.quote(policy)} > {POLICY}"] if policy else []  # an explicit policy is the base; the file of the repo can only restrict it
+    use_policy = ["--policy", POLICY] if policy else []
+    forge = ["--forge", "gitlab", "--repo", shlex.quote(a.repo), "--gitlab-api", '"$CI_API_V4_URL"', "--commit-identity", shlex.quote(a.commit_identity)]
     narrow = ["--lines", shlex.quote(a.lines), "--force"] if a.lines else []
     base = {"tags": tags, "image": a.image, "rules": [{"if": '$CI_PIPELINE_SOURCE == "parent_pipeline" && $CI_COMMIT_REF_PROTECTED == "true"'}]}
     variables = {"GIT_STRATEGY": "none", "SCA_RUN_ENGINE_REF": a.engine_ref, **RUN_CONTEXT}
@@ -77,7 +81,8 @@ def pipeline(matrix: list[dict[str, Any]], a: argparse.Namespace) -> dict[str, A
                 "sca tools install --tools trivy,crane --dir /tmp/sca-tools --output-dir /tmp/sca-step && export PATH=/tmp/sca-tools/bin:$PATH",
                 command("sca toolchain install --toolchain", shlex.quote(json.dumps(toolchain)), "--dir /tmp/sca-toolchain --output-dir /tmp/sca-toolchain-out && . /tmp/sca-toolchain/env.sh"),
                 "sca db --cache-dir /tmp/trivy-cache --output-dir /tmp/sca-db",
-                command("sca backport run", *forge, "--line", line, *narrow, "--dev-branch", shlex.quote(a.dev_branch), "--gitlab-scan-ref", shlex.quote(a.scan_ref),
+                *write_policy,
+                command("sca backport run", *forge, *use_policy, "--line", line, *narrow, "--dev-branch", shlex.quote(a.dev_branch), "--gitlab-scan-ref", shlex.quote(a.scan_ref),
                         "--gitlab-scan-job", shlex.quote(a.scan_job), "--min-release-age-days", str(a.min_release_age_days), "--cache-dir /tmp/trivy-cache --output-dir", out),
             ],
             "artifacts": {"when": "always", "expire_in": "14 days", "paths": [out + "/"]},
@@ -90,7 +95,8 @@ def pipeline(matrix: list[dict[str, Any]], a: argparse.Namespace) -> dict[str, A
                 f"go=$(python -I -c 'import json, sys; print(json.load(open(sys.argv[1]))[\"outputs\"][\"go\"])' {out}/outputs.json)",
                 f'[ "$go" = true ] || {{ echo "no writes planned for line {line}"; exit 0; }}',
                 *engine_steps(a.engine)[1:],
-                command("sca backport publish", *forge, "--gitlab-bot", shlex.quote(a.gitlab_bot), "--artifact-dir", out, "--line", line, "--dev-branch", shlex.quote(a.dev_branch),
+                *write_policy,
+                command("sca backport publish", *forge, *use_policy, "--gitlab-bot", shlex.quote(a.gitlab_bot), "--artifact-dir", out, "--line", line, "--dev-branch", shlex.quote(a.dev_branch),
                         "--min-release-age-days", str(a.min_release_age_days), "--output-dir", f"publish-out/{line}"),
             ],
             "artifacts": {"when": "always", "expire_in": "14 days", "paths": [f"publish-out/{line}/"]},
@@ -135,8 +141,9 @@ def parse_args(argv: Sequence[str] | None, prog: str | None) -> argparse.Namespa
     p.add_argument("--evaluate-dir", required=True, type=Path, help="the output dir of `sca backport evaluate` (outputs.json: matrix)")
     p.add_argument("--output", default=Path("child.yml"), type=Path)
     p.add_argument("--output-dir", default=Path("out"), type=Path, help="outputs.json of this command")
-    for name in ("image", "tags", "engine", "engine-ref", "commit-identity", "gitlab-bot", "dev-branch", "scan-ref", "scan-job"):
+    for name in ("repo", "image", "tags", "engine", "engine-ref", "commit-identity", "gitlab-bot", "dev-branch", "scan-ref", "scan-job"):
         p.add_argument(f"--{name}", required=True)
+    p.add_argument("--policy-file", type=Path, help="TOML policy text for every job (a central launch); an empty file: the policy file of the target repo alone")
     p.add_argument("--lines", default="", help="comma list of X.Y (SCA_BACKPORT_LINE): the lines are narrowed and the run is forced")
     p.add_argument("--min-release-age-days", type=int, default=3)
     return parser.parse_args(argv)

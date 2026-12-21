@@ -50,7 +50,7 @@ def add_inputs(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--scan-workflow", default="sca-scan.yml")
     parser.add_argument("--scan-artifact", default="sca-report")
     parser.add_argument("--scan-max-age-hours", type=float, default=48)
-    parser.add_argument("--policy", type=Path, help="a local policy file instead of the policy file of the repo at Dev")
+    parser.add_argument("--policy", type=Path, help="a local policy file (a central launch) as the base; the policy file of the repo at Dev can only restrict it (enabled = false, dry_run = true)")
     parser.add_argument("--clone-url", help="where to clone from (default: the repo on the host)")
 
 
@@ -77,7 +77,7 @@ def add_publish_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--line", required=True, help="the line X.Y the run built; the documents must be of it")
     parser.add_argument("--dev-branch", default="development", help="the dev sha of the document must be on it")
     parser.add_argument("--dry-run", action="store_true", help="verify and list the planned writes in publish.json, write nothing")
-    parser.add_argument("--policy", type=Path, help="a local policy file instead of the policy file of the repo at the dev branch tip")
+    parser.add_argument("--policy", type=Path, help="a local policy file (a central launch) as the base; the policy file of the repo at the dev branch tip can only restrict it (enabled = false, dry_run = true)")
     parser.add_argument("--min-release-age-days", type=int, default=3, help="as given to `sca backport run`: the min-age hold is judged again")
     parser.add_argument("--output-dir", type=Path, default=Path("publish-out"), help="publish.json of each lane (deps/, image/) and outputs.json (status, pr-urls)")
 
@@ -108,12 +108,10 @@ def prepare(args: argparse.Namespace, forge: Forge | None, now: datetime | None,
     except ForgeError as error:
         raise Stop(1, f"dev branch {args.dev_branch}: {error}") from error
     try:
-        if args.policy:
-            text = args.policy.read_text()
-        else:
-            data = forge.read_file(dev, forge.limits().policy_path)
-            text = "" if data is None else data.decode()  # no policy file: not opted in
-        pol = policy.parse(text)
+        central, repo = args.policy.read_text() if args.policy else None, forge.read_file(dev, forge.limits().policy_path)  # no repo file: not opted in
+        pol = policy.load(central, repo)
+        if extra := policy.ignored(central, repo):
+            print(f"note: the policy file of the repo can only restrict the central policy, ignored keys: {', '.join(extra)}", file=sys.stderr)
     except (policy.PolicyError, ForgeError) as error:
         raise Stop(1, str(error)) from error
     registry = registry or Registry(base_registry=pol.base_registry, env=os.environ)

@@ -7,12 +7,16 @@
 - Security backport: the GitLab adapter (`--forge gitlab`, `--repo` = the project id or path, `--gitlab-api`, `--commit-identity`, `--gitlab-bot`, `--gitlab-scan-ref`, `--gitlab-scan-job`; tokens `SCA_GITLAB_READ_TOKEN` for every job and `SCA_GITLAB_WRITE_TOKEN` for `publish`). Reads use REST v4 and git on the clone (`list_tree`, `commit_tree`, `commits_above`, `relation`); the branch is written by a push under a lease (`--force-with-lease`) of commits built by plumbing from the verified trees in a fresh repo, never retried; the merge request is a draft by the `Draft: ` title prefix, which an update never sends again; the CI record is the head pipeline of the merge request. Protected paths are `.gitlab-ci.yml`, `.gitlab/` and the project's `ci_config_path`; the policy file is `.gitlab/sca-backport.toml`. 
 - Security backport on GitLab: the launch template `gitlab/sca-backport.gitlab-ci.yml` (a schedule named by the `schedule` input or a manual run with `SCA_BACKPORT_LINE`, on a protected ref; `evaluate`, then a child pipeline with `backport-X.Y`, `publish-X.Y` and `summary`; the write token only in the protected environment `sca-backport-publish`; every job refuses a runner that is not a container) and the commands it runs: `sca gitlab pipeline` (writes the child pipeline from the evaluate matrix) and `sca toolchain install` (node, npm, python, poetry, uv, java and the Gradle JDKs of a line on a stock Linux image, every download checked against a pinned or vendor published sha256). See Security backport on GitLab in the README.
 
+- Security backport on GitLab: central launch. The template inputs `repo` (target project id or path, default `$CI_PROJECT_ID`) and `policy` (TOML text, the base policy; the policy file of the target can only restrict it, default empty); `sca gitlab pipeline` gets `--repo` and `--policy-file`.
+
 ### Changed
 
+- Security backport: with `--policy` (the central launch) the policy file of the repo no longer replaces it but can only restrict it (`enabled = false` disables, `dry_run = true` forces a dry run, other fields ignored); `evaluate` and the publish check 2 share `policy.load`.
 - Security backport: the host sits behind a `Forge` port with one GitHub adapter, no change of behaviour. `--forge github` and `--repo` are now required options of `evaluate`, `run` and `publish` (the actions pass them).
 
 ### Fixed
 
+- Security backport: the job summary column `PR / branch` of a dry run shows the planned actions as `planned: created / created` when the dry run planned writes (it showed `created / created` although nothing was written).
 - Security backport: the JSON Schemas moved from `schema/` into the package (`src/sca/schema/`, read with `importlib.resources`), so `sca backport publish` works from a non-editable install (the GitLab template); `publish` with a relative `--artifact-dir` no longer fails the bundle fetch (git runs in the scratch clone).
 
 ## v0.13.0

@@ -421,7 +421,21 @@ def test_the_policy_is_the_one_at_the_dev_tip_and_a_local_file_overrides_it(stan
     local = tmp_path / "off.toml"
     local.write_text("enabled = false\n")
     out = stand.publish(policy=local)
-    assert "not enabled" in out["note"] and [m for m, _ in stand.calls] == ["GET"] and stand.writes == []  # the dev tip only
+    assert "not enabled" in out["note"] and [m for m, _ in stand.calls] == ["GET", "GET"] and stand.writes == []  # the dev tip and the repo's policy file only
+
+
+def test_a_local_policy_is_the_base_and_the_policy_file_of_the_repo_at_the_tip_only_restricts_it(stand, tmp_path):
+    local = tmp_path / "central.toml"
+    local.write_text("enabled = true\n")
+    stand.policy("")  # a repo file without fields does not disable
+    assert stand.publish(policy=local, dry_run=True)["branch"]["action"] == "noop"
+    stand.policy("enabled = false\n")
+    assert "not enabled" in stand.publish(policy=local)["note"] and stand.writes == []
+    stand.policy("dry_run = true\n")
+    out = stand.publish(policy=local)
+    assert out["writes"] in ([], stand.doc["planned_writes"]) and stand.writes == []
+    stand.policy("enabled = true\nnonsense = 1\n")
+    failed(stand.publish(policy=local), "policy")
 
 
 @pytest.mark.parametrize(("flag", "toml", "doc_flag"), [(True, "enabled = true\n", False), (False, "enabled = true\ndry_run = true\n", False), (True, "enabled = true\n", True),

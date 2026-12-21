@@ -15,7 +15,7 @@ from sca import gitlab_pipeline as launch
 yaml = pytest.importorskip("yaml")
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "gitlab" / "sca-backport.gitlab-ci.yml"
-ARGS = ["--image", "img@sha256:" + "a" * 64, "--tags", '["AWS","DockerExecutor"]', "--engine", "ai-dial-sec-sca @ git+https://example.test/e@v1", "--engine-ref", "v1",
+ARGS = ["--repo", "123", "--image", "img@sha256:" + "a" * 64, "--tags", '["AWS","DockerExecutor"]', "--engine", "ai-dial-sec-sca @ git+https://example.test/e@v1", "--engine-ref", "v1",
         "--commit-identity", "Bot <bot@example.test>", "--gitlab-bot", "backport-bot", "--dev-branch", "development", "--scan-ref", "sca-daily", "--scan-job", "sca-scan"]
 MATRIX = [{"line": "1.2", "toolchain": {"node": "20", "poetry": "2"}}, {"line": "1.1", "toolchain": {}}]
 PROTECTED = '$CI_COMMIT_REF_PROTECTED == "true"'
@@ -70,7 +70,7 @@ def test_inputs_go_into_the_scripts_shell_escaped_and_the_child_tags_are_a_strin
 def test_the_trigger_job_holds_the_lock_and_runs_the_child_pipeline_from_the_artifact():
     _, jobs, _ = template()
     trigger = jobs["sca-backport"]
-    assert trigger["resource_group"] == "sca-backport-$CI_PROJECT_ID" and trigger["needs"] == ["sca-backport-evaluate"]
+    assert trigger["resource_group"] == "sca-backport-X" and trigger["needs"] == ["sca-backport-evaluate"]
     assert trigger["trigger"] == {"include": [{"artifact": "child.yml", "job": "sca-backport-evaluate"}], "strategy": "depend"}
     assert "resource_group" not in jobs["sca-backport-evaluate"] and trigger["variables"] == {"PARENT_PIPELINE_ID": "$CI_PIPELINE_ID"}
     assert jobs["sca-backport-evaluate"]["needs"] == [] and "child.yml" in jobs["sca-backport-evaluate"]["artifacts"]["paths"]
@@ -196,3 +196,41 @@ def test_values_are_quoted_scalars_that_cannot_break_the_yaml(tmp_path):
     assert launch.main(["pipeline", "--evaluate-dir", str(tmp_path / "ev"), "--output", str(tmp_path / "c.yml"), "--output-dir", str(tmp_path / "o"), *args]) == 0
     jobs = yaml.safe_load((tmp_path / "c.yml").read_text("utf-8"))
     assert "evil" not in jobs["publish-1.2"] and "evil" not in jobs
+
+
+def test_central_launch_inputs_repo_and_policy_in_the_template():
+    spec, _, text = template()
+    repo = spec["inputs"]["repo"]
+    assert repo["default"] == "$CI_PROJECT_ID" and spec["inputs"]["policy"]["default"] == ""
+    assert "resource_group: sca-backport-$[[ inputs.repo ]]" in text and "inputs.policy | posix_escape" in text and "inputs.repo | posix_escape" not in text
+    assert '--repo "$[[ inputs.repo ]]" $policy' in text and '--repo "$[[ inputs.repo ]]" --policy-file /tmp/policy.toml' in text
+
+
+@pytest.mark.parametrize("value, ok", [("$CI_PROJECT_ID", True), ("123", True), ("group/sub/name", True), ("a.b-c_d/e", True), ("a;b", False), ("a b", False),
+                                       ('a"b', False), ("a'b", False), ("$(x)", False), ("$CI_PROJECT_ID;x", False), ("a/", False), ("", False), ("a`x`", False)])
+def test_the_repo_input_admits_an_id_a_path_or_the_default_only(value, ok):
+    assert bool(re.fullmatch(template()[0]["inputs"]["repo"]["regex"], value)) is ok
+
+
+def test_the_child_targets_its_repo_as_a_quoted_literal_and_has_no_policy_by_default(tmp_path):
+    jobs, text = child(tmp_path)
+    assert "policy" not in text and "$CI_PROJECT_ID" not in text
+    assert "--repo 123 " in jobs["backport-1.2"]["script"][-1] and "--repo 123 " in jobs["publish-1.2"]["script"][-1]
+
+
+POLICY = 'enabled = true\nnote = "it\'s \\"q\\" $HOME `x`"\n'
+
+
+def test_a_path_repo_and_a_policy_are_shell_literals_in_both_child_jobs(tmp_path):
+    (tmp_path / "p.toml").write_text(POLICY, encoding="utf-8")
+    jobs, _ = child(tmp_path, "--repo", "group/sub/name", "--policy-file", str(tmp_path / "p.toml"))
+    for name in ("backport-1.2", "publish-1.2"):
+        script = jobs[name]["script"]
+        write, run = script[-2], script[-1]
+        assert "--repo group/sub/name " in run and "--policy /tmp/policy.toml" in run and "$CI_PROJECT_ID" not in run
+        assert shlex.split(write) == ["printf", "%s", POLICY, ">", "/tmp/policy.toml"]
+
+
+def test_an_empty_policy_file_changes_nothing(tmp_path):
+    (tmp_path / "e.toml").write_text("")
+    assert child(tmp_path, "--policy-file", str(tmp_path / "e.toml"))[0] == child(tmp_path)[0]
