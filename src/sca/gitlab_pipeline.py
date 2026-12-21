@@ -68,7 +68,7 @@ def pipeline(matrix: list[dict[str, Any]], a: argparse.Namespace) -> dict[str, A
     base = {"tags": tags, "image": a.image, "rules": [{"if": '$CI_PIPELINE_SOURCE == "parent_pipeline" && $CI_COMMIT_REF_PROTECTED == "true"'}]}
     variables = {"GIT_STRATEGY": "none", "SCA_RUN_ENGINE_REF": a.engine_ref, **RUN_CONTEXT}
     jobs: dict[str, Any] = {"stages": ["backport", "publish", "summary"]}
-    needs: list[Any] = [{"pipeline": "$PARENT_PIPELINE_ID", "job": "sca-backport-evaluate"}]  # the artifacts of this form are always downloaded
+    needs: list[Any] = [{"pipeline": "$PARENT_PIPELINE_ID", "job": a.evaluate_job}]  # the artifacts of this form are always downloaded
     for entry in matrix:
         line, toolchain = entry["line"], entry["toolchain"]
         if not LINE.fullmatch(line):
@@ -140,6 +140,7 @@ def parse_args(argv: Sequence[str] | None, prog: str | None) -> argparse.Namespa
     p = commands.add_parser("pipeline", description="Write the child pipeline file from the evaluate outputs.")
     p.add_argument("--evaluate-dir", required=True, type=Path, help="the output dir of `sca backport evaluate` (outputs.json: matrix)")
     p.add_argument("--output", default=Path("child.yml"), type=Path)
+    p.add_argument("--evaluate-job", required=True, help="the name of the parent job that ran `sca backport evaluate` (its artifacts reach every child job)")
     p.add_argument("--output-dir", default=Path("out"), type=Path, help="outputs.json of this command")
     for name in ("repo", "image", "tags", "engine", "engine-ref", "commit-identity", "gitlab-bot", "dev-branch", "scan-ref", "scan-job"):
         p.add_argument(f"--{name}", required=True)
