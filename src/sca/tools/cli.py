@@ -27,6 +27,7 @@ DOWNLOADS, BIN = "downloads", "bin"
 CHUNK = 1 << 20
 TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+EXTRA_TOOLS = ("node", "uv", "snyk-to-html")  # not in the pin table, installed by sca.snyk.tools in this order (snyk-to-html needs node)
 ARCHITECTURES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
 
 
@@ -146,8 +147,13 @@ def resolve(
     """Per tool the ``(tag, sha256, url)`` to install. The pinned sha256 of a Trivy
     version wins over ``trivy_sha256``, which is for a version not pinned.
     """
+    from sca.snyk import tools as snyk_tools  # imports toolchain.kinds, which imports this module
+
     resolved = {}
     for name in tools:
+        if name in EXTRA_TOOLS:
+            resolved[name] = snyk_tools.resolve(name, system)
+            continue
         tool = pins.TOOLS[name]
         tag = (trivy_version if name == "trivy" else None) or tool.default
         sha256 = tool.sha256.get(tag, {}).get(system) or (
@@ -169,6 +175,8 @@ def install(resolved: dict[str, tuple[str, str, str]], directory: Path) -> dict[
     recreated empty, so only what was just placed from a verified artifact is in it.
     The version of each tool.
     """
+    from sca.snyk import tools as snyk_tools
+
     downloads, binaries = directory / DOWNLOADS, directory / BIN
     if not downloads.is_dir():
         clear(downloads)
@@ -176,7 +184,10 @@ def install(resolved: dict[str, tuple[str, str, str]], directory: Path) -> dict[
     clear(binaries)
     binaries.mkdir(parents=True)
     for name, (_, sha256, url) in resolved.items():
-        place(name, pins.TOOLS[name].member, verified_download(url, sha256, downloads), binaries)
+        if name in pins.TOOLS:
+            place(name, pins.TOOLS[name].member, verified_download(url, sha256, downloads), binaries)
+    if extras := [name for name in EXTRA_TOOLS if name in resolved]:
+        snyk_tools.install(extras, current_platform(), directory)
     return {name: tag for name, (tag, _, _) in resolved.items()}
 
 
@@ -192,7 +203,12 @@ def parse_args(argv: Sequence[str] | None, prog: str | None) -> argparse.Namespa
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--tools", default=",".join(pins.TOOLS), help="comma separated; default: all")
+    common.add_argument(
+        "--tools",
+        default=",".join(pins.default_tools()),
+        help="comma separated; default: all but the ones of the Snyk scan, which are named to be installed "
+        f"({', '.join([name for name, tool in pins.TOOLS.items() if tool.optional] + list(EXTRA_TOOLS))})",
+    )
     common.add_argument("--output-dir", default=Path("out"), type=Path)
     common.add_argument("--trivy-version", help="a tag vX.Y.Z; default: the pinned one")
     common.add_argument(
@@ -220,8 +236,8 @@ def main(argv: Sequence[str] | None = None, prog: str | None = None) -> int:
     tools = list(dict.fromkeys(name.strip() for name in args.tools.split(",") if name.strip()))
 
     def body(_notes: Annotations) -> tuple[str, dict[str, Any]]:
-        if unknown := [name for name in tools if name not in pins.TOOLS]:
-            raise UsageError(f"unknown tools {', '.join(unknown)}; known: {', '.join(pins.TOOLS)}")
+        if unknown := [name for name in tools if name not in pins.TOOLS and name not in EXTRA_TOOLS]:
+            raise UsageError(f"unknown tools {', '.join(unknown)}; known: {', '.join([*pins.TOOLS, *EXTRA_TOOLS])}")
         if args.trivy_version is not None and not TAG.fullmatch(args.trivy_version):
             raise UsageError(
                 f"--trivy-version must be a release tag of the form vX.Y.Z, got {args.trivy_version!r}"
