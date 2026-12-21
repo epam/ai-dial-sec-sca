@@ -61,7 +61,7 @@ def command(*parts: str) -> str:
 def pipeline(matrix: list[dict[str, Any]], a: argparse.Namespace) -> dict[str, Any]:
     tags = parse_tags(a.tags)
     policy = a.policy_file.read_text(encoding="utf-8") if a.policy_file else ""
-    write_policy = [f"printf '%s' {shlex.quote(policy)} > {POLICY}"] if policy else []  # an explicit policy wins over the file of the repo
+    write_policy = [f"printf '%s' {shlex.quote(policy)} > {POLICY}"] if policy else []  # an explicit policy is the base; the file of the repo can only restrict it
     use_policy = ["--policy", POLICY] if policy else []
     forge = ["--forge", "gitlab", "--repo", shlex.quote(a.repo), "--gitlab-api", '"$CI_API_V4_URL"', "--commit-identity", shlex.quote(a.commit_identity)]
     narrow = ["--lines", shlex.quote(a.lines), "--force"] if a.lines else []
@@ -143,7 +143,7 @@ def parse_args(argv: Sequence[str] | None, prog: str | None) -> argparse.Namespa
     p.add_argument("--output-dir", default=Path("out"), type=Path, help="outputs.json of this command")
     for name in ("repo", "image", "tags", "engine", "engine-ref", "commit-identity", "gitlab-bot", "dev-branch", "scan-ref", "scan-job"):
         p.add_argument(f"--{name}", required=True)
-    p.add_argument("--policy-file", type=Path, help="TOML policy text for every job (a central launch); empty or missing file: the policy file of the target repo")
+    p.add_argument("--policy-file", type=Path, help="TOML policy text for every job (a central launch); an empty file: the policy file of the target repo alone")
     p.add_argument("--lines", default="", help="comma list of X.Y (SCA_BACKPORT_LINE): the lines are narrowed and the run is forced")
     p.add_argument("--min-release-age-days", type=int, default=3)
     return parser.parse_args(argv)

@@ -231,6 +231,6 @@ def test_a_path_repo_and_a_policy_are_shell_literals_in_both_child_jobs(tmp_path
         assert shlex.split(write) == ["printf", "%s", POLICY, ">", "/tmp/policy.toml"]
 
 
-def test_an_empty_or_missing_policy_file_changes_nothing(tmp_path):
+def test_an_empty_policy_file_changes_nothing(tmp_path):
     (tmp_path / "e.toml").write_text("")
     assert child(tmp_path, "--policy-file", str(tmp_path / "e.toml"))[0] == child(tmp_path)[0]

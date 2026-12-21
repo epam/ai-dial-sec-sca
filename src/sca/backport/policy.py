@@ -129,6 +129,11 @@ def parse(text: str) -> Policy:
     )
 
 
+def ignored(central: str | None, repo: bytes | None) -> list[str]:
+    """The keys of the repo's policy file that a central policy ignores (all but ``enabled`` and ``dry_run``)."""
+    return sorted(set(tomllib.loads(repo.decode())) - {"enabled", "dry_run"}) if central is not None and repo is not None else []
+
+
 def load(central: str | None, repo: bytes | None) -> Policy:
     """The policy of a run: the repo's file (``repo``; None = no file, not opted in), or, for a central launch, the ``central`` text as the base
     that the repo's file can only restrict: its explicit ``enabled = false`` disables, its ``dry_run = true`` forces a dry run, all else is ignored.

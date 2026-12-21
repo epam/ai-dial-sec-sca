@@ -2,6 +2,7 @@ from datetime import date
 
 import pytest
 from sca.backport.policy import DEFAULT_REGISTRIES, Policy, PolicyError, load, parse
+from sca.backport.policy import ignored as policy_ignored
 
 FULL = """
 enabled = true
@@ -138,3 +139,8 @@ def test_a_repo_file_can_only_restrict_a_central_policy():
 def test_an_invalid_repo_file_is_an_error_under_a_central_policy():
     with pytest.raises(PolicyError):
         load(CENTRAL, b"nonsense = 1\n")
+
+
+def test_ignored_names_the_repo_keys_a_central_policy_does_not_take():
+    assert policy_ignored(CENTRAL, b'enabled = false\nschedule = "mon"\nassist = true\n') == ["assist", "schedule"]
+    assert policy_ignored(CENTRAL, b"dry_run = true\n") == policy_ignored(CENTRAL, None) == policy_ignored(None, b"assist = true\n") == []

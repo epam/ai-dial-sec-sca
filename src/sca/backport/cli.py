@@ -108,7 +108,10 @@ def prepare(args: argparse.Namespace, forge: Forge | None, now: datetime | None,
     except ForgeError as error:
         raise Stop(1, f"dev branch {args.dev_branch}: {error}") from error
     try:
-        pol = policy.load(args.policy.read_text() if args.policy else None, forge.read_file(dev, forge.limits().policy_path))  # no repo file: not opted in
+        central, repo = args.policy.read_text() if args.policy else None, forge.read_file(dev, forge.limits().policy_path)  # no repo file: not opted in
+        pol = policy.load(central, repo)
+        if extra := policy.ignored(central, repo):
+            print(f"note: the policy file of the repo can only restrict the central policy, ignored keys: {', '.join(extra)}", file=sys.stderr)
     except (policy.PolicyError, ForgeError) as error:
         raise Stop(1, str(error)) from error
     registry = registry or Registry(base_registry=pol.base_registry, env=os.environ)

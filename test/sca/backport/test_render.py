@@ -146,7 +146,8 @@ def test_a_summary_row_shows_the_triggers_and_every_code_in_recorded_order_and_a
 
 def test_a_dry_run_row_marks_the_pr_and_branch_actions_as_planned_and_a_live_row_does_not():
     live = render.row(document())[4]
-    assert not live.startswith("planned") and render.row(document(dry_run=True))[4] == "planned: " + live
+    assert not live.startswith("planned") and render.row(document(dry_run=True, planned_writes=[{"op": "create-pr"}]))[4] == "planned: " + live
+    assert render.row(document(dry_run=True, planned_writes=[]))[4] == live and render.row(document(planned_writes=[{"op": "create-pr"}]))[4] == live
 
 
 def test_the_summary_command_reads_backport_files_and_the_evaluate_entries_of_lines_that_ended_there(tmp_path, capsys):
