@@ -225,7 +225,7 @@ def finish(p: Publish, doc: Mapping | None, codes=(), *, refusal: Refusal | None
     written last, on every exit."""
     d = doc or {}
     b = d.get("branch") or {}
-    out = {"schema": SCHEMA, "repo": p.read.repo, "line": d.get("line"), "lane": p.lane, "codes": list(dict.fromkeys([*d.get("codes", []), *codes, *p.codes])),
+    out = {"schema": SCHEMA, "repo": p.read.repo, "line": d.get("line", p.line), "lane": p.lane, "codes": list(dict.fromkeys([*d.get("codes", []), *codes, *p.codes])),
            "branch": {"name": b.get("name"), "action": "noop", "prev_sha": b.get("prev_sha"), "head_sha": b.get("head_sha"), **p.branch},
            "pr": {"number": (d.get("pr") or {}).get("number"), "url": (d.get("pr") or {}).get("url"), "action": "none", **p.pr},
            "writes": list(p.writes if writes is None else writes), "refusal": refusal and {"rule": refusal.rule, "detail": scrub(p, refusal.detail[:500])},

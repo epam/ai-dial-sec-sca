@@ -141,6 +141,11 @@ def test_a_missing_or_unreadable_document_is_failed(stand):
     failed(stand.publish(), "missing")
 
 
+def test_a_failed_publish_without_a_document_still_names_its_line(stand):
+    stand.path.unlink()
+    assert stand.publish()["line"] == stand.doc["line"]
+
+
 @pytest.mark.parametrize("plan", [[{"op": "close-pr"}], [{"op": "close-pr", "number": 1}, {"op": "create-pr"}], [{"op": "create-branch"}, {"op": "update-branch"}], [{"op": "create-pr"}, {"op": "create-pr"}]])
 def test_an_unexpected_plan_is_failed(stand, plan):
     stand.edit(planned_writes=plan)
