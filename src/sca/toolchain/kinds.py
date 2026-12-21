@@ -25,6 +25,16 @@ UV = {  # platform -> (arch in the url, sha256 of the artifact)
     "linux-amd64": ("x86_64", "aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c"),
     "linux-arm64": ("aarch64", "2eefc2d3869caf3d37b709ac7c06b5edf41fedae286a0c0d98f62ee20f8980b4"),
 }
+UV_BINARY = {  # platform -> sha256 of the uv binary in the artifact (re-checked by sca snyk run)
+    "linux-amd64": "0a0d172cc9167018d012b0e13f05046a25b7993c5aaf6bb95de3c8a3bcec60e3",
+    "linux-arm64": "72de6d41a8fd3a45f766f9912d1298a208ab43815fc024c7809e617acbc4d779",
+}
+NODE_VERSION = "v22.23.5"  # the pinned Node.js of the Snyk scan (sca tools install --tools node)
+NODE_URL = "https://nodejs.org/dist/{version}/node-{version}-linux-{arch}.tar.xz"
+NODE = {  # platform -> (sha256 of the artifact, sha256 of its bin/node); the artifact sums are the SHASUMS256.txt of the release
+    "linux-amd64": ("cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8", "2f822d544601dfff107f57d945b649d15c5bf6302595735a6bd9cdc7ee9669bd"),
+    "linux-arm64": ("2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09", "bb71f797d1b3d156d012c59b152c413cf7d4940156cafcde28f1731201ceaf1c"),
+}
 NODE_ARCH = {"linux-amd64": "x64", "linux-arm64": "arm64"}
 JAVA_ARCH = {"linux-amd64": "x64", "linux-arm64": "aarch64"}
 GRADLE_JDKS = ("11", "17", "21", "25")  # as the JDKs of the action: the generator picks the one of the wrapper
@@ -99,6 +109,13 @@ def node(spec: str, system: str, directory: Path, cache: Path) -> str:
         raise CommandError(f"SHASUMS256.txt of Node.js {version} has no checksum for {name}")
     unpack(downloads.verified_download(f"{base}/{name}", sha256, cache), directory)
     return version
+
+
+def node_pinned(system: str, directory: Path, cache: Path) -> str:
+    """The pinned Node.js (with its npm) into ``directory``; the version."""
+    url = NODE_URL.format(version=NODE_VERSION, arch=NODE_ARCH[system])
+    unpack(downloads.verified_download(url, NODE[system][0], cache), directory)
+    return NODE_VERSION
 
 
 def npm(major: str, node_dir: Path) -> None:

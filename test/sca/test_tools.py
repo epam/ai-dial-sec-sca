@@ -91,7 +91,8 @@ def outputs(tmp_path: Path) -> dict:
 
 
 def test_the_table_has_every_tool_for_both_platforms() -> None:
-    assert set(pins.TOOLS) == {"trivy", "osv-scanner", "oras", "crane"}
+    assert set(pins.TOOLS) == {"snyk", "trivy", "osv-scanner", "oras", "crane"}
+    assert pins.default_tools() == ["trivy", "osv-scanner", "oras", "crane"]  # snyk is installed only when named
     for name, tool in pins.TOOLS.items():
         assert set(tool.arch) == set(pins.PLATFORMS), name
         assert tool.default in tool.sha256, name
@@ -101,7 +102,7 @@ def test_the_table_has_every_tool_for_both_platforms() -> None:
             assert all(len(s) == 64 and int(s, 16) >= 0 for s in by_platform.values()), name
         for platform_name in pins.PLATFORMS:
             url = tool.url.format(tag=tool.default, version=tool.default[1:], arch=tool.arch[platform_name])
-            assert url.startswith("https://github.com/"), name
+            assert url.startswith("https://github.com/" if name != "snyk" else "https://downloads.snyk.io/cli/v"), name
 
 
 def test_install_puts_executable_binaries_and_writes_outputs(tmp_path, served) -> None:
