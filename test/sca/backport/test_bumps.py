@@ -576,6 +576,18 @@ def test_a_transitive_package_moves_by_the_lock_only_update_with_no_manifest_cha
     assert result.deps_lane(None, None, out, SimpleNamespace(closed={}))["bumps"][0]["transitive"] is True
 
 
+def test_a_transitive_package_the_lock_of_base_already_has_fixed_is_pending_release_in_uv(git_repo):
+    uv = ('[project]\nname = "app"\nversion = "0.1"\ndependencies = ["fastapi"]\n[tool.uv]\nconstraint-dependencies = ["authlib>=1.9.1"]\n')
+    lock = '[[package]]\nname = "authlib"\nversion = "1.9.3"\n[[package]]\nname = "fastapi"\nversion = "0.1.0"\n'
+    _, _, out = bump(Line(git_repo, {"pyproject.toml": uv, "uv.lock": lock, "src/a.py": "a\n"}), [rec("CVE-1", "authlib", "1.9.1", ("1.7.0",))], locks=Locks(Runner({}, {}), env={}))
+    assert out.bumps == [] and out.leftovers == {"CVE-1": "pending-release"}  # the finding is of the released version: Base has the fix
+
+
+def test_a_transitive_npm_package_the_lock_of_base_already_has_fixed_is_pending_release(git_repo):
+    _, _, out = bump(Line(git_repo, {"package.json": parent_manifest(), LOCK: tree_lock("1.2.0"), "src/a.js": "a\n"}), [rec("CVE-2", "lib")], locks=Locks(Runner({"npm": "10.9.2"}, {}), env={}))
+    assert out.bumps == [] and out.leftovers == {"CVE-2": "pending-release"}
+
+
 def test_an_unaffected_instance_in_another_major_does_not_block_the_update(git_repo):
     r = lib_runner(tree_lock("1.2.0", nested="2.0.0"))
     _, _, out = bump(transitive_line(git_repo, nested="2.0.0"), [rec("CVE-1", "lib")], locks=Locks(r, env={}))

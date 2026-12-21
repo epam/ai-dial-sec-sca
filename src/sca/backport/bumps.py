@@ -559,7 +559,9 @@ def run(g: Git, stack: Stack, records: list[Record], poms: Poms, locks: Locks | 
         if not found:
             continue  # a direct bump dropped the package: the closure by versions decides (RD16)
         if (old := lowest_of(v for vs in found.values() for v in vs)) and compare(old, to) >= 0:
-            continue  # the picks took it
+            if (b := lowest_of(v for vs in locked(g, base, tree, key).values() for v in vs)) and compare(b, to) >= 0:
+                leave(ids, "pending-release")  # Base already locks the fixed version: the finding is of the released one
+            continue  # else the picks took it
         name = next(e.name for p in found for e in parse(p, g.show("HEAD", p)).entries if norm(e.name) == key)
         bump = Bump(name, "npm" if matches(next(iter(found)), LOCKFILES[:2]) else "python", old or "unknown", to, ids, transitive=True)
         if held and (key in held or "*" in held):
