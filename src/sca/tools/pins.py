@@ -17,9 +17,23 @@ class Tool:
     default: str  # the tag installed unless another one is asked for
     sha256: dict[str, dict[str, str]]  # tag -> platform -> sha256 of the artifact
     member: str | None  # the binary in a tar.gz artifact; None: the artifact is the binary
+    optional: bool = False  # installed only when named in --tools, not by the default
 
 
 TOOLS = {
+    "snyk": Tool(  # the Snyk scan of the central job (sca snyk run); the artifact is the binary
+        url="https://downloads.snyk.io/cli/{tag}/snyk-linux{arch}",
+        arch={"linux-amd64": "", "linux-arm64": "-arm64"},
+        default="v1.1308.4",
+        sha256={
+            "v1.1308.4": {
+                "linux-amd64": "979172ee128903f50e43fff221f22a0689579f22c086dabaa0d1a5416485b9ba",
+                "linux-arm64": "9cf3e55e4bd216138a86a08f6d4235d5a014459cf0df7150818421fd8e044d48",
+            }
+        },
+        member=None,
+        optional=True,
+    ),
     "trivy": Tool(
         url="https://github.com/aquasecurity/trivy/releases/download/{tag}/trivy_{version}_Linux-{arch}.tar.gz",
         arch={"linux-amd64": "64bit", "linux-arm64": "ARM64"},
@@ -69,3 +83,8 @@ TOOLS = {
         member="crane",
     ),
 }
+
+
+def default_tools() -> list[str]:
+    """The tools ``sca tools install`` installs when ``--tools`` is not given."""
+    return [name for name, tool in TOOLS.items() if not tool.optional]

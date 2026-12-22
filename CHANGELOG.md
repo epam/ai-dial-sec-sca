@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- `sca snyk plan` and `sca snyk run`: the Snyk scan of a central CI job, ported from the notifier. `plan` reads a list of repos (`snyk-repos.json`) and the latest engine report of each (GitHub and GitLab) and writes `plan.json`; `run` scans every planned version with the Snyk CLI as an unprivileged build user in an empty environment (allowlist: `PATH`, `HOME`, `JAVA_HOME`, `SNYK_TOKEN`, `SNYK_DISABLE_ANALYTICS`, `GPR_USERNAME`, `GPR_PASSWORD`), cleans up after each version, re-checks the single-binary tools against the engine's pins before each repo (exit 3 on a mismatch), keeps a version timeout and a run deadline, and writes `run.json`, `report.json` and the Snyk files per repo. See Snyk scan in the README.
+- `sca tools install --tools snyk,node,uv,snyk-to-html`: the Snyk CLI v1.1308.4 (pin table entry), Node.js v22.23.5, uv and snyk-to-html 3.7.11 (`npm ci` from a lock file with integrity hashes). They are installed only when named; the default is still trivy, osv-scanner, oras and crane.
+
 ### Fixed
 
 - Security backport: a transitive package that only a lockfile holds and that the lock of Base already has at the fixed version (a constraint in `[tool.uv]`, an override) is a leftover `pending-release`, no longer `no-direct-path` (G32).

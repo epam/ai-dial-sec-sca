@@ -17,6 +17,7 @@ COMMANDS = {
     "merge": ("sca.merge.merge_results", "merge the scan parts into report.json"),
     "import": ("sca.imports.cli", "convert the report of another scanner (import snyk)"),
     "java": ("sca.java", "choose the JDK that runs the Gradle wrapper of a checkout"),
+    "snyk": ("sca.snyk.cli", "the Snyk scan of the central job (plan, run)"),
     "tools": ("sca.tools.cli", "install the tools of the scan (tools install)"),
     "toolchain": ("sca.toolchain.cli", "install the toolchain of a backport line (toolchain install)"),
     "gitlab": ("sca.gitlab_pipeline", "the GitLab launch of the backport (gitlab pipeline)"),
