@@ -298,13 +298,14 @@ def test_a_link_as_the_archive_member_is_refused(tmp_path, served, kind) -> None
     assert not (tmp_path / BIN / "trivy").exists()
 
 
-def test_a_stray_entry_never_reaches_the_bin_directory(tmp_path, served) -> None:
+def test_a_stray_download_never_reaches_the_bin_directory_and_only_the_installed_entries_are_replaced(tmp_path, served) -> None:
     assert run(tmp_path) == 0
     stray = tmp_path / DOWNLOADS / "evil"
     stray.write_bytes(b"#!evil\n")
-    (tmp_path / BIN / "evil").write_bytes(b"#!evil\n")
-    assert run(tmp_path) == 0
-    assert sorted(p.name for p in (tmp_path / BIN).iterdir()) == ["osv-scanner", "trivy"]
+    (tmp_path / BIN / "trivy").write_bytes(b"#!evil\n")
+    (tmp_path / BIN / "other").write_bytes(b"#!other\n")
+    assert run(tmp_path, "--tools", "trivy") == 0
+    assert sorted(p.name for p in (tmp_path / BIN).iterdir()) == ["osv-scanner", "other", "trivy"] and (tmp_path / BIN / "trivy").read_bytes() != b"#!evil\n"
     assert stray.exists()
 
 

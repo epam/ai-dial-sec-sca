@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import sys
+import types
 from pathlib import Path
 from typing import Any
 
@@ -30,12 +31,14 @@ ALLOWED = {"PATH", "HOME", "JAVA_HOME", "SNYK_TOKEN", "SNYK_DISABLE_ANALYTICS", 
 class Hosts:
     def __init__(self, fail: str | None = None) -> None:
         self.checkouts: list[tuple[str, str, str]] = []
+        self.timeouts: list[float] = []
         self.fail = fail
 
     def require(self, hosts: Any) -> None:
         self.required = set(hosts)
 
-    def checkout(self, host: str, repo: str, commit: str, tree: Path) -> None:
+    def checkout(self, host: str, repo: str, commit: str, tree: Path, timeout: float) -> None:
+        self.timeouts.append(timeout)
         self.checkouts.append((host, repo, commit))
         if self.fail:
             raise CommandError(self.fail)
@@ -56,6 +59,7 @@ def fakes(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     monkeypatch.setattr(tools_cli, "current_platform", lambda: "linux-amd64")
     monkeypatch.setattr(snyk_tools, "verify", lambda directory, system: [])
+    monkeypatch.setattr(snyk_tools, "writable", lambda directory: [])
     monkeypatch.setattr(scan, "launch", launch)
     monkeypatch.setattr(scan.Job, "html", lambda self, folder: (folder / "snyk.html").write_text("<html/>", encoding="utf-8"))
     return seen
@@ -97,6 +101,31 @@ def test_the_log_never_holds_the_token(tmp_path: Path, fakes: dict) -> None:
     j = job(tmp_path)
     scanned(j)
     assert (j.out / "a" / "development" / "snyk.log").read_text(encoding="utf-8") == "calling with *** now"
+
+
+def test_the_log_masks_every_secret_of_the_job_and_skips_empty_ones(tmp_path: Path, fakes: dict) -> None:
+    fakes["answer"] = (1, NPM, "token s3cret user user1 pass pw-9")
+    j = job(tmp_path, env={**ENV, "GPR_USERNAME": "user1", "GPR_PASSWORD": "pw-9", "SNYK_TOKEN": "s3cret"} | {"EMPTY": ""})
+    scanned(j)
+    assert (j.out / "a" / "development" / "snyk.log").read_text(encoding="utf-8") == "token *** user *** pass ***"
+    scan.write_log(tmp_path, None, {"GPR_USERNAME": ""})
+    assert (tmp_path / "snyk.log").read_text(encoding="utf-8") == ""
+
+
+def test_the_log_of_a_timed_out_snyk_is_kept(tmp_path: Path, fakes: dict) -> None:
+    fakes["answer"] = subprocess.TimeoutExpired("snyk", 1, "", "building s3cret")
+    j = job(tmp_path, env={"SNYK_TOKEN": "s3cret"}, timeout=5)
+    assert scanned(j)[:2] == ("failed", "timeout")
+    assert (j.out / "a" / "development" / "snyk.log").read_text(encoding="utf-8") == "building ***"
+
+
+def test_a_checkout_or_jdk_download_that_outlives_the_deadline_is_time_budget_and_gets_the_time_left(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hosts = Hosts()
+    j = job(tmp_path, hosts, remaining=60)
+    scanned(j)
+    assert 1 <= hosts.timeouts[0] <= 60
+    monkeypatch.setattr(Hosts, "checkout", lambda *a: (_ for _ in ()).throw(subprocess.TimeoutExpired("git", 1)))
+    assert scanned(job(tmp_path))[:2] == ("failed", scan.BUDGET) and not (tmp_path / "work" / "a" / "development").exists()
 
 
 def test_a_snyk_error_fails_the_version_with_the_first_error(tmp_path: Path, fakes: dict) -> None:
@@ -332,6 +361,10 @@ def test_verify_compares_the_binaries_with_the_pins_of_the_engine_not_with_the_t
         [entry("o/a"), entry("p/a")],
         [entry() | {"status": "done"}],
         [entry() | {"host": "a b"}],
+        [entry() | {"host": 1}],
+        [entry(versions=[version() | {"ref": 7}])],
+        [entry(versions=[version() | {"reason": None}])],
+        [entry(versions=[version() | {"commit": None}])],
     ],
 )
 def test_a_bad_plan_is_a_usage_error(tmp_path: Path, plan: Any) -> None:
@@ -379,3 +412,96 @@ def test_the_plan_of_the_plan_command_runs(tmp_path: Path) -> None:
     path.write_text(json.dumps(plan), encoding="utf-8")
     code, runs = run(tmp_path, path.read_text(encoding="utf-8"))
     assert code == 0 and runs["a"]["status"] == "ok"
+
+
+def test_the_plan_checks_survive_python_dash_o(tmp_path: Path) -> None:
+    plan = args(tmp_path, [entry(versions=[version() | {"commit": "--upload-pack=x"}])]).plan
+    code = "import sys; from pathlib import Path; from sca.snyk import scan; from sca.lib.context import UsageError\ntry: scan.read_plan(Path(sys.argv[1]))\nexcept UsageError: sys.exit(0)\nsys.exit(1)"
+    assert subprocess.run([sys.executable, "-O", "-c", code, str(plan)], check=False).returncode == 0
+
+
+def fake_user(monkeypatch: pytest.MonkeyPatch, home: Path, uid: int) -> None:
+    entry = types.SimpleNamespace(pw_uid=uid, pw_gid=1, pw_dir=str(home))
+    monkeypatch.setitem(sys.modules, "pwd", types.SimpleNamespace(getpwnam=lambda name: entry))
+
+
+def test_the_home_of_the_build_user_must_be_a_directory_of_its_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, uid = tmp_path / "home", tmp_path.stat().st_uid
+    home.mkdir()
+    fake_user(monkeypatch, home, uid)
+    assert scan.lookup_user("builder") == (uid, 1, str(home))
+    for bad, owner in ((tmp_path / "none", uid), (Path(tmp_path.anchor), uid), (home, uid + 1)):  # missing, the root, somebody else's
+        fake_user(monkeypatch, bad, owner)
+        with pytest.raises(UsageError, match="not a directory of its own"):
+            scan.lookup_user("builder")
+
+
+@pytest.fixture
+def fake_proc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    monkeypatch.setattr(scan, "PROC", str(proc))
+    return proc
+
+
+def make_process(proc: Path, pid: int, state: str) -> None:
+    (proc / str(pid)).mkdir()
+    (proc / str(pid) / "stat").write_text(f"{pid} (a b) {state} 1 1", encoding="utf-8")
+
+
+def test_processes_of_skips_zombies_and_a_process_that_vanished(fake_proc: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    uid = fake_proc.stat().st_uid
+    make_process(fake_proc, 11, "S")
+    make_process(fake_proc, 12, "Z")
+    make_process(fake_proc, 13, "R")
+    (fake_proc / "self").mkdir()
+    real_stat = scan.os.stat
+    monkeypatch.setattr(scan.os, "stat", lambda path, *a, **k: (_ for _ in ()).throw(FileNotFoundError(path)) if str(path).endswith("/13") else real_stat(path, *a, **k))
+    assert scan.processes_of(uid) == [11] and scan.processes_of(uid + 1) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGKILL")
+def test_cleanup_kills_the_processes_wipes_the_home_and_the_own_files_of_the_temporary_dirs(tmp_path: Path, fake_proc: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    uid = tmp_path.stat().st_uid
+    home, tmp, shm = tmp_path / "home", tmp_path / "tmp", tmp_path / "shm"
+    for d in (home, tmp, shm):
+        d.mkdir()
+    (home / ".gradle").mkdir()
+    (home / ".gradle" / "x").write_text("x", encoding="utf-8")
+    (home / "link").symlink_to(tmp_path)
+    for d in (tmp, shm):
+        (d / "mine").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(scan, "TMPS", (tmp, shm))
+    make_process(fake_proc, 21, "S")
+    make_process(fake_proc, 22, "Z")  # never killed, never waited for
+    killed: list[int] = []
+    monkeypatch.setattr(scan.os, "kill", lambda pid, sig: (killed.append(pid), shutil.rmtree(fake_proc / str(pid))))
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    job(tmp_path, user=("builder", uid, uid, str(home))).cleanup(tree)
+    assert killed == [21] and list(home.iterdir()) == [] and list(tmp.iterdir()) == list(shm.iterdir()) == [] and not tree.exists() and tmp_path.exists()
+    monkeypatch.setattr(scan.os, "kill", lambda pid, sig: None)
+    make_process(fake_proc, 23, "S")
+    with pytest.raises(scan.Failed, match="survive"):
+        monkeypatch.setattr(scan.time, "sleep", lambda s: None)
+        job(tmp_path, user=("builder", uid, uid, str(home))).cleanup(tree)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs a shell script, kills a process group")
+def test_a_descendant_that_keeps_the_output_open_does_not_hold_the_exit_of_snyk(tmp_path: Path) -> None:
+    (tmp_path / "w").mkdir()
+    tree = tmp_path / "w" / "tree"
+    tree.mkdir()
+    snyk = tmp_path / "snyk"
+    snyk.write_text('#!/bin/sh\nsleep 30 &\necho "[]"\necho warn >&2\n', encoding="utf-8")
+    snyk.chmod(0o755)
+    started = scan.monotonic()
+    assert LAUNCH([str(snyk)], tree, 20) == (0, "[]\n", "warn\n") and scan.monotonic() - started < 10
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs a shell script, kills a process group")
+def test_a_killed_snyk_gives_what_it_wrote(tmp_path: Path) -> None:
+    (tmp_path / "tree").mkdir()
+    with pytest.raises(subprocess.TimeoutExpired) as raised:
+        LAUNCH(["sh", "-c", "echo partial >&2; sleep 30"], tmp_path / "tree", 0.5)
+    assert raised.value.stderr == "partial\n"

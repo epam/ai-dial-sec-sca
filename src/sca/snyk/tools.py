@@ -82,3 +82,8 @@ def verify(directory: Path, system: str) -> list[str]:
         "uv": (directory / downloads.BIN / "uv", kinds.UV_BINARY[system]),
     }
     return [name for name, (path, sha256) in pinned.items() if sha256_of(path) != sha256]
+
+
+def writable(directory: Path) -> list[str]:
+    """The tools dir, its ``bin`` and its Node.js that group or others can write to: what the build user could swap (rule H4)."""
+    return [str(path) for path in (directory, directory / downloads.BIN, directory / NODE_DIR) if path.exists() and path.stat().st_mode & 0o022]

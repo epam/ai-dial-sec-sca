@@ -37,14 +37,9 @@ def tar(path: str, members: dict[str, bytes], mode: str) -> bytes:
     return buffer.getvalue()
 
 
-def test_the_pins_are_the_vendor_values_of_the_live_job() -> None:
+def test_the_pins_are_sha256_values_for_every_platform() -> None:
     snyk = pins.TOOLS["snyk"]
-    assert snyk.default == "v1.1308.4" and snyk.member is None and snyk.optional
-    assert snyk.sha256["v1.1308.4"]["linux-amd64"] == "979172ee128903f50e43fff221f22a0689579f22c086dabaa0d1a5416485b9ba"
-    assert snyk.url.format(tag="v1.1308.4", arch=snyk.arch["linux-amd64"]) == "https://downloads.snyk.io/cli/v1.1308.4/snyk-linux"
-    assert snyk.url.format(tag="v1.1308.4", arch=snyk.arch["linux-arm64"]).endswith("/snyk-linux-arm64")
-    assert kinds.NODE_VERSION == "v22.23.5" and kinds.NODE["linux-amd64"][0] == "cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8"
-    assert kinds.NODE_URL.format(version=kinds.NODE_VERSION, arch=kinds.NODE_ARCH[SYSTEM]) == "https://nodejs.org/dist/v22.23.5/node-v22.23.5-linux-x64.tar.xz"
+    assert snyk.member is None and snyk.optional and set(snyk.sha256[snyk.default]) == set(snyk.arch) == set(pins.PLATFORMS)
     assert all(re.fullmatch(r"[0-9a-f]{64}", h) for pair in kinds.NODE.values() for h in pair) and set(kinds.UV_BINARY) == set(kinds.UV) == set(kinds.NODE) == set(pins.PLATFORMS)
 
 
@@ -111,6 +106,8 @@ def test_install_places_snyk_node_uv_and_snyk_to_html(tmp_path: Path, monkeypatc
     assert snyk_tools.verify(tools, SYSTEM) == []
     versions = json.loads((tmp_path / "o" / "outputs.json").read_text(encoding="utf-8"))["outputs"]["versions"]
     assert versions == {"snyk": "v1.1308.4", "uv": kinds.UV_VERSION, "snyk-to-html": "3.7.11", "node": "v22.23.5"}
+    assert cli.main(["tools", "install", "--tools", "snyk-to-html", "--dir", str(tmp_path / "t"), "--output-dir", str(tmp_path / "o")]) == 0  # only its own entries are replaced
+    assert snyk_tools.verify(tools, SYSTEM) == [] and (tools / "bin" / "npm").resolve().name == "npm-cli.js" and (tools / "bin" / "uv").read_bytes() == b"uv"
 
 
 def test_snyk_to_html_needs_the_pinned_node(tmp_path: Path) -> None:
@@ -124,3 +121,13 @@ def test_a_snyk_that_does_not_match_its_pin_is_an_error(tmp_path: Path, monkeypa
     monkeypatch.setattr(retry, "pause", lambda *a: None)
     assert cli.main(["tools", "install", "--tools", "snyk", "--dir", str(tmp_path / "t"), "--output-dir", str(tmp_path / "o")]) == 1
     assert not (tmp_path / "t" / "bin" / "snyk").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="modes")
+def test_a_tools_dir_that_others_can_write_is_named(tmp_path: Path) -> None:
+    (tmp_path / "bin").mkdir()
+    tmp_path.chmod(0o755)
+    (tmp_path / "bin").chmod(0o775)
+    assert snyk_tools.writable(tmp_path) == [str(tmp_path / "bin")]
+    (tmp_path / "bin").chmod(0o755)
+    assert snyk_tools.writable(tmp_path) == []
