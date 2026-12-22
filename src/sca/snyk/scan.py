@@ -231,12 +231,9 @@ class Job:
             return self.env.get("JAVA_HOME")
         home = self.tools / f"jdk-{version}"
         if not home.exists():
-            signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(subprocess.TimeoutExpired("jdk", 0)))
-            signal.setitimer(signal.ITIMER_REAL, max(1, self.remaining()))  # a download that outlives the deadline
-            try:
-                kinds.java(version, self.system, home, self.tools / downloads.DOWNLOADS)
-            finally:
-                signal.setitimer(signal.ITIMER_REAL, 0)
+            if self.remaining() <= 0:
+                raise subprocess.TimeoutExpired("jdk", 0)  # no time left for the download
+            kinds.java(version, self.system, home, self.tools / downloads.DOWNLOADS)
         return str(home)
 
     def command(self, java_home: str | None) -> list[str]:
@@ -276,10 +273,10 @@ def scan_version(job: Job, repo: str, host: str, v: Mapping[str, Any], folder: P
         folder.mkdir(parents=True, exist_ok=True)
         try:
             try:
-                job.hosts.checkout(host, repo, v["commit"], tree, max(1, job.remaining()))
+                job.hosts.checkout(host, repo, v["commit"], tree, job.remaining())
                 command = job.command(job.java_home(tree))
             except subprocess.TimeoutExpired:
-                raise Failed(BUDGET) from None  # the checkout or the JDK download outlived the deadline
+                raise Failed(BUDGET) from None  # the checkout or the JDK download outlived or met the deadline
             job.own(tree)
             try:
                 rc, out, err = launch(command, tree, limit)

@@ -128,6 +128,16 @@ def test_a_checkout_or_jdk_download_that_outlives_the_deadline_is_time_budget_an
     assert scanned(job(tmp_path))[:2] == ("failed", scan.BUDGET) and not (tmp_path / "work" / "a" / "development").exists()
 
 
+def test_no_time_left_is_a_timeout_before_the_jdk_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tree := tmp_path / "tree").mkdir()
+    (tree / "gradle" / "wrapper").mkdir(parents=True)
+    (tree / "gradle" / "wrapper" / "gradle-wrapper.properties").write_text("distributionUrl=https://x/gradle-7.6-bin.zip\n", encoding="utf-8")
+    monkeypatch.setattr(scan.kinds, "java", lambda *a: pytest.fail("downloaded"))
+    monkeypatch.setattr(scan.java, "choose", lambda *a: 17)
+    with pytest.raises(subprocess.TimeoutExpired):
+        job(tmp_path, remaining=-1).java_home(tree)
+
+
 def test_a_snyk_error_fails_the_version_with_the_first_error(tmp_path: Path, fakes: dict) -> None:
     fakes["answer"] = (2, json.dumps({"ok": False, "code": "SNYK-0005", "error": "Nope"}), "")
     j = job(tmp_path)
