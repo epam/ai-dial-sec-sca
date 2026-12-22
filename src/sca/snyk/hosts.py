@@ -65,9 +65,10 @@ class Hosts:
             return github_report(client, entry["repo"], daily)
         return gitlab_report(client, entry["repo"], entry["ref"], entry["job"], daily)
 
-    def checkout(self, host: str, repo: str, commit: str, tree: Path) -> None:
+    def checkout(self, host: str, repo: str, commit: str, tree: Path, timeout: float) -> None:
         """``commit`` of ``repo`` in the new folder ``tree``. GitHub: a shallow fetch without credentials and ``git lfs pull`` (core keeps
-        gradle-wrapper.jar in LFS). GitLab: the repository archive, read with the token (``read_repository``)."""
+        gradle-wrapper.jar in LFS), all within ``timeout`` seconds (``subprocess.TimeoutExpired``). GitLab: the repository archive, read with the token
+        (``read_repository``)."""
         tree.mkdir(parents=True)
         if host != GITHUB:
             client = self.client(host)
@@ -79,6 +80,7 @@ class Hosts:
                 raise
             return
         env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""), "GIT_TERMINAL_PROMPT": "0"}
+        end = time.monotonic() + timeout
         for command in (
             ["git", "init", "-q"],
             ["git", "lfs", "install", "--local"],
@@ -86,7 +88,7 @@ class Hosts:
             ["git", "checkout", "-q", "FETCH_HEAD"],
             ["git", "lfs", "pull"],
         ):
-            if (p := subprocess.run(command, cwd=tree, env=env, text=True, capture_output=True, check=False)).returncode:
+            if (p := subprocess.run(command, cwd=tree, env=env, text=True, capture_output=True, check=False, timeout=max(1, end - time.monotonic()))).returncode:
                 raise CommandError(f"{' '.join(command[:2])} failed: {p.stderr.strip()[:150]}")
 
 

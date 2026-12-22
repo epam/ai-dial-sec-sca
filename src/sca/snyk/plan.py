@@ -51,6 +51,8 @@ def read_list(path: Path) -> list[dict[str, Any]]:
         versions = entry["versions"]
         if not isinstance(entry["host"], str) or not HOST.fullmatch(entry["host"]):
             raise UsageError(f"{path}: {item['repo']}: bad host {entry['host']!r}")
+        if not isinstance(entry["ref"], str | None) or not isinstance(entry["job"], str):
+            raise UsageError(f"{path}: {item['repo']}: ref and job must be strings")
         if versions is not None and (not isinstance(versions, list) or not versions or not set(versions) <= set(SLOTS)):
             raise UsageError(f"{path}: {item['repo']}: versions must be a non-empty subset of {', '.join(SLOTS)}")
         if any(e["repo"] == entry["repo"] for e in entries):

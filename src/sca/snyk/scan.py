@@ -7,6 +7,7 @@ Per repo ``run.json`` and ``report.json``, per version ``snyk.json``, ``snyk.htm
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -39,6 +40,8 @@ SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 SECRETS = ("SNYK_TOKEN", "GPR_USERNAME", "GPR_PASSWORD")  # the variables of the job that reach the build
 GRADLE_COVERAGE = 0.5  # sound Gradle scans see 0.84-0.98 of the engine packages, a broken one 0.19
 BUDGET = "time budget"
+PROC = "/proc"
+TMPS = tuple(Path(p) for p in ("/tmp", "/var/tmp", "/dev/shm"))  # where the build user can leave files besides its home
 STATUSES = ("planned", "no_base", "failed")
 
 
@@ -104,13 +107,16 @@ def read_plan(path: Path) -> list[dict[str, Any]]:
         repos = plan["repos"]
         names = [display_name(r["repo"]) for r in repos]
         for r in repos:
-            assert REPO.fullmatch(r["repo"]) and HOST.fullmatch(r["host"]) and r["status"] in STATUSES and isinstance(r["reason"], str)
+            if not (REPO.fullmatch(r["repo"]) and HOST.fullmatch(r["host"]) and r["status"] in STATUSES and isinstance(r["reason"], str)):
+                raise ValueError(f"bad repo {r['repo']}")
             for v in r["versions"]:
-                assert isinstance(v["ref"], str) and v["slot"] in SLOTS and isinstance(v["reason"], str)
-                assert v["status"] in STATUSES[:2] and (v["status"] == "no_base" or COMMIT.fullmatch(v["commit"]))
-                assert v["engine_packages"] is None or isinstance(v["engine_packages"], int)
-        assert len(names) == len(set(names))
-    except (OSError, ValueError, KeyError, TypeError, AssertionError) as error:
+                if not (isinstance(v["ref"], str) and v["slot"] in SLOTS and isinstance(v["reason"], str) and v["status"] in STATUSES[:2]):
+                    raise ValueError(f"bad version of {r['repo']}")
+                if not (v["status"] == "no_base" or COMMIT.fullmatch(v["commit"])) or not (v["engine_packages"] is None or isinstance(v["engine_packages"], int)):
+                    raise ValueError(f"bad version of {r['repo']}")
+        if len(names) != len(set(names)):
+            raise ValueError("two repos with the same name")
+    except (OSError, ValueError, KeyError, TypeError) as error:
         raise UsageError(f"bad plan {path}: {type(error).__name__} {error}"[:300]) from error
     return repos
 
@@ -123,22 +129,43 @@ def lookup_user(name: str) -> tuple[int, int, str]:
         entry = pwd.getpwnam(name)
     except KeyError:
         raise UsageError(f"--build-user: no user {name}") from None
+    home = Path(entry.pw_dir)
+    if not home.is_dir() or home.resolve().parent == home.resolve() or home.stat().st_uid != entry.pw_uid:  # cleanup wipes it as root
+        raise UsageError(f"--build-user: the home {home} of {name} is not a directory of its own")
     return entry.pw_uid, entry.pw_gid, entry.pw_dir
 
 
 def launch(command: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str, str]:
-    """``(exit code, stdout, stderr)`` of ``command``; after ``timeout`` seconds its process group is killed and ``TimeoutExpired`` raised."""
-    with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", start_new_session=True) as process:
+    """``(exit code, stdout, stderr)`` of ``command``; after ``timeout`` seconds its process group is killed and ``TimeoutExpired`` raised, with
+    what was written so far. The output goes to files, not pipes: a descendant that keeps them open (a Gradle daemon) does not hold the exit.
+    The process group is killed after the exit too."""
+    with tempfile.TemporaryFile(dir=cwd.parent) as out, tempfile.TemporaryFile(dir=cwd.parent) as err, subprocess.Popen(command, cwd=cwd, stdout=out, stderr=err, start_new_session=True) as process:
+        expired = False
         try:
-            out, err = process.communicate(timeout=timeout)
+            process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
+            expired = True
+        with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
-            raise
-    return process.returncode, out, err
+        process.wait()
+        texts = [f.seek(0) or f.read().decode("utf-8", "replace") for f in (out, err)]
+    if expired:
+        raise subprocess.TimeoutExpired(command, timeout, *texts)
+    return process.returncode, *texts
+
+
+def zombie(pid: str) -> bool:
+    return Path(f"{PROC}/{pid}/stat").read_text(encoding="utf-8", errors="replace").rpartition(")")[2].split()[0] == "Z"
 
 
 def processes_of(uid: int) -> list[int]:
-    return [int(p) for p in os.listdir("/proc") if p.isdigit() and os.stat(f"/proc/{p}").st_uid == uid]
+    """The live processes of ``uid`` (a zombie cannot be killed, its parent has to reap it)."""
+    found = []
+    for pid in os.listdir(PROC):
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):  # gone since the listing
+            if pid.isdigit() and os.stat(f"{PROC}/{pid}").st_uid == uid and not zombie(pid):
+                found.append(int(pid))
+    return found
 
 
 def wipe(path: Path) -> None:
@@ -172,7 +199,7 @@ class Job:
                     os.lchown(name, uid, gid)
 
     def cleanup(self, tree: Path) -> None:
-        """Rule H3: the processes of the build user killed, its home and its files in ``/tmp`` wiped, the tree removed. Without a build user
+        """Rule H3: the processes of the build user killed, its home and its files in the temporary directories wiped, the tree removed. Without a build user
         (local use) only the tree."""
         if self.user:
             _, uid, _, home = self.user
@@ -187,7 +214,7 @@ class Job:
                 time.sleep(0.1)
             else:
                 raise Failed("cleanup: processes of the build user survive")
-            for parent in (Path(home), Path("/tmp")):
+            for parent in (Path(home), *TMPS):
                 for entry in parent.iterdir() if parent.is_dir() else ():
                     if parent == Path(home) or entry.lstat().st_uid == uid:
                         wipe(entry)
@@ -204,7 +231,12 @@ class Job:
             return self.env.get("JAVA_HOME")
         home = self.tools / f"jdk-{version}"
         if not home.exists():
-            kinds.java(version, self.system, home, self.tools / downloads.DOWNLOADS)
+            signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(subprocess.TimeoutExpired("jdk", 0)))
+            signal.setitimer(signal.ITIMER_REAL, max(1, self.remaining()))  # a download that outlives the deadline
+            try:
+                kinds.java(version, self.system, home, self.tools / downloads.DOWNLOADS)
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
         return str(home)
 
     def command(self, java_home: str | None) -> list[str]:
@@ -225,6 +257,15 @@ class Job:
         return self.deadline_at - monotonic()
 
 
+def write_log(folder: Path, text: str | bytes | None, env: Mapping[str, str]) -> None:
+    """``snyk.log``: the stderr of Snyk with the values of the job's secrets masked."""
+    log = text.decode("utf-8", "replace") if isinstance(text, bytes) else text or ""
+    for name in SECRETS:
+        if env.get(name):
+            log = log.replace(env[name], "***")
+    (folder / "snyk.log").write_text(log, encoding="utf-8")
+
+
 def scan_version(job: Job, repo: str, host: str, v: Mapping[str, Any], folder: Path, tree: Path) -> tuple[str, str, int, dict[str, Any] | None]:
     """Scan one version; ``(status, reason, tests, report)``. A Gradle graph much smaller than the engine's packages fails the version
     (``coverage``). Never raises."""
@@ -234,18 +275,21 @@ def scan_version(job: Job, repo: str, host: str, v: Mapping[str, Any], folder: P
             raise Failed(BUDGET)
         folder.mkdir(parents=True, exist_ok=True)
         try:
-            job.hosts.checkout(host, repo, v["commit"], tree)
-            command = job.command(job.java_home(tree))
+            try:
+                job.hosts.checkout(host, repo, v["commit"], tree, max(1, job.remaining()))
+                command = job.command(job.java_home(tree))
+            except subprocess.TimeoutExpired:
+                raise Failed(BUDGET) from None  # the checkout or the JDK download outlived the deadline
             job.own(tree)
             try:
                 rc, out, err = launch(command, tree, limit)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as expired:
+                write_log(folder, expired.stderr, job.env)  # a hung build stays diagnosable
                 raise Failed("timeout" if limit == job.version_timeout else BUDGET) from None
         finally:
             job.cleanup(tree)
         (folder / "snyk.json").write_text(out, encoding="utf-8")
-        token = job.env.get("SNYK_TOKEN")
-        (folder / "snyk.log").write_text(err.replace(token, "***") if token else err, encoding="utf-8")  # the log never holds the token
+        write_log(folder, err, job.env)
         try:
             data = json.loads(out)
         except ValueError:
@@ -300,6 +344,7 @@ def scan_repo(job: Job, entry: Mapping[str, Any]) -> str:
 
 
 def run(args: Any, env: Mapping[str, str], hosts: Hosts) -> int:
+    os.umask(0o022)  # the files of the tools, the checkouts and the output are not group or world writable, whatever the runner's umask
     repos = read_plan(args.plan)
     system = downloads.current_platform()
     user = None
@@ -318,9 +363,9 @@ def run(args: Any, env: Mapping[str, str], hosts: Hosts) -> int:
     try:
         for entry in repos:
             if entry["status"] == "planned" and not broken:
-                broken = snyk_tools.verify(job.tools, system)  # rule H4: before each repo
+                broken = [*snyk_tools.verify(job.tools, system), *snyk_tools.writable(job.tools)]  # rule H4: before each repo
                 if broken:
-                    print(f"error: tool integrity: {', '.join(broken)} is not the pinned binary; the remaining repos are failed", file=sys.stderr)
+                    print(f"error: tool integrity: {', '.join(broken)} (not the pinned binary, or writable by others); the remaining repos are failed", file=sys.stderr)
             if broken and entry["status"] == "planned":
                 entry = {**entry, "status": "failed", "reason": "tool integrity", "versions": []}
             print(f"{entry['repo']}: {scan_repo(job, entry)}")

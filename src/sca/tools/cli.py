@@ -28,6 +28,7 @@ CHUNK = 1 << 20
 TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 EXTRA_TOOLS = ("node", "uv", "snyk-to-html")  # not in the pin table, installed by sca.snyk.tools in this order (snyk-to-html needs node)
+BINS = {"node": ("node", "npm", "npx"), "snyk-to-html": ()}  # the entries of bin of a tool that is not named like it
 ARCHITECTURES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
 
 
@@ -171,18 +172,24 @@ def resolve(
 
 def install(resolved: dict[str, tuple[str, str, str]], directory: Path) -> dict[str, str]:
     """Install the resolved tools: the verified downloads stay in ``directory/downloads``
-    (the only part to cache), the binaries are placed in ``directory/bin``, which is
-    recreated empty, so only what was just placed from a verified artifact is in it.
+    (the only part to cache), the binaries are placed in ``directory/bin`` after the entries
+    of these tools were removed, so what is in ``bin`` for them was just placed from a verified artifact.
     The version of each tool.
     """
     from sca.snyk import tools as snyk_tools
+
+    os.umask(0o022)  # runners have 0000
 
     downloads, binaries = directory / DOWNLOADS, directory / BIN
     if not downloads.is_dir():
         clear(downloads)
         downloads.mkdir(parents=True)
-    clear(binaries)
-    binaries.mkdir(parents=True)
+    if not binaries.is_dir():
+        clear(binaries)
+        binaries.mkdir(parents=True)
+    for name in resolved:
+        for entry in BINS.get(name, (name,)):
+            clear(binaries / entry)
     for name, (_, sha256, url) in resolved.items():
         if name in pins.TOOLS:
             place(name, pins.TOOLS[name].member, verified_download(url, sha256, downloads), binaries)
