@@ -69,6 +69,8 @@ class Hosts:
         """``commit`` of ``repo`` in the new folder ``tree``. GitHub: a shallow fetch without credentials and ``git lfs pull`` (core keeps
         gradle-wrapper.jar in LFS), all within ``timeout`` seconds (``subprocess.TimeoutExpired``). GitLab: the repository archive, read with the token
         (``read_repository``)."""
+        if timeout <= 0:
+            raise subprocess.TimeoutExpired("checkout", 0)
         tree.mkdir(parents=True)
         if host != GITHUB:
             client = self.client(host)
@@ -78,6 +80,8 @@ class Hosts:
                 if error.status in (401, 403, 404):
                     raise CommandError(f"{TOKENS.get(host, 'SCA_GITLAB_TOKEN')} cannot read {repo} (HTTP {error.status}): no such project or no access") from error
                 raise
+            except OSError as error:  # the socket timeout of the transport, a refused connection
+                raise CommandError(f"no answer from {host} for the archive of {repo}: {error}") from error
             return
         env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""), "GIT_TERMINAL_PROMPT": "0"}
         end = time.monotonic() + timeout

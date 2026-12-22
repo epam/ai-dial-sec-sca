@@ -62,7 +62,7 @@ def test_a_git_step_gets_what_is_left_of_the_timeout_and_a_hung_one_raises_timeo
 
     monkeypatch.setattr(snyk_hosts.subprocess, "run", run)
     with pytest.raises(subprocess.TimeoutExpired):
-        hosts(Transport({})).checkout("github.com", "o/a", SHA["development"], tmp_path / "tree", 0)
+        hosts(Transport({})).checkout("github.com", "o/a", SHA["development"], tmp_path / "tree", 0.5)
     assert seen == [1, 1, 1]  # init, lfs install, fetch: at least a second each
 
 
@@ -95,3 +95,15 @@ def test_a_gitlab_token_that_cannot_read_the_repo_is_named(tmp_path: Path, statu
 def test_a_github_checkout_needs_no_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(snyk_hosts.subprocess, "run", lambda command, **kw: subprocess.CompletedProcess(command, 0, "", ""))
     snyk_hosts.Hosts({}).checkout("github.com", "o/a", SHA["development"], tmp_path / "tree", 60)
+
+
+def test_no_time_left_is_a_timeout_before_any_download_and_a_socket_timeout_of_gitlab_is_a_named_error(tmp_path: Path) -> None:
+    with pytest.raises(subprocess.TimeoutExpired):
+        hosts(Transport({})).checkout("gl.test", "g/doc", SHA["development"], tmp_path / "tree", 0)
+    assert not (tmp_path / "tree").exists()
+
+    def hung(method: str, url: str, headers: object, body: object) -> Response:
+        raise TimeoutError("timed out")
+
+    with pytest.raises(CommandError, match="no answer from gl.test for the archive of g/doc: timed out"):
+        snyk_hosts.Hosts({"SCA_GITLAB_TOKEN": "t"}, hung, sleep=lambda _: None).checkout("gl.test", "g/doc", SHA["development"], tmp_path / "tree2", 60)
