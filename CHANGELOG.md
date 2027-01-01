@@ -1,11 +1,15 @@
 # Changelog
 
-## Unreleased
+## v0.14.1
 
 ### Fixed
 
 - Security backport: a transitive package that only a lockfile holds and that the lock of Base already has at the fixed version (a constraint in `[tool.uv]`, an override) is a leftover `pending-release`, no longer `no-direct-path` (G32).
 - Security backport: a lane publish that fails before it reads `backport.json` keeps its line in `publish.json` (it was `null`, the summary printed `None deps failed`) (G29).
+
+### Changed
+
+- Pinned actions bumped: `gradle/actions/setup-gradle` v6.5.0 (`sca_backport`), `actions/create-github-app-token` v3.5.0 (`sca_backport_publish`).
 
 ## v0.14.0
 
