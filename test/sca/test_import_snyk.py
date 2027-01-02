@@ -82,3 +82,16 @@ def test_an_input_that_is_not_snyk_json_is_a_usage_error(tmp_path, capsys):
     assert sca_main([*argv, "--out", str(tmp_path / "r.json")]) == 2
     assert "cannot convert" in capsys.readouterr().err
     assert sca_main(["import"]) == 2
+
+
+def test_identifier_order_in_the_snyk_output_does_not_change_the_report():
+    def project(cves, ghsas, cwes):
+        v = {"id": "SNYK-JAVA-X-1", "packageName": "a:b", "version": "1", "severity": "high",
+             "identifiers": {"CVE": cves, "GHSA": ghsas, "CWE": cwes}}
+        return {"packageManager": "maven", "displayTargetFile": "pom.xml", "vulnerabilities": [v]}
+
+    one = convert([project(["CVE-2-2", "CVE-1-1"], ["GHSA-b", "GHSA-a"], ["CWE-9", "CWE-1"])], *ARGS, now=NOW)
+    two = convert([project(["CVE-1-1", "CVE-2-2"], ["GHSA-a", "GHSA-b"], ["CWE-1", "CWE-9"])], *ARGS, now=NOW)
+    assert one == two
+    (vuln,) = one["versions"][0]["vulns"]
+    assert (vuln["id"], vuln["cwe"]) == ("CVE-1-1", ["CWE-1", "CWE-9"])

@@ -52,7 +52,7 @@ def fold(
     (a vulnerability is listed once per dependency path)."""
     ids = v.get("identifiers") or {}
     cves, ghsas = ids.get("CVE") or [], ids.get("GHSA") or []
-    names = list(dict.fromkeys([*cves, *ghsas, v["id"]]))
+    names = list(dict.fromkeys([*sorted(cves), *sorted(ghsas), v["id"]]))  # Snyk lists identifiers in no stable order
     severity = (v.get("severity") or "").upper()
     severity = severity if severity in SEVERITIES else "UNKNOWN"
     r = records.setdefault(
@@ -76,7 +76,7 @@ def fold(
             "ecosystem": ECOSYSTEMS.get(project.get("packageManager") or ""),
             "title": v.get("title"),
             "exploit": v.get("exploit"),
-            "cwe": ids.get("CWE") or [],
+            "cwe": sorted(ids.get("CWE") or []),
         },
     )
     r["severity"] = min(r["severity"], severity, key=SEVERITIES.index)
